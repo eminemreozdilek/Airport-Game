@@ -2,9 +2,11 @@
 // cleaning, boarding and the pushback tug; the service vehicles and how they drive; the passengers
 // and crews walking between the aircraft and the terminal; the airline contracts; the rules text.
 #include "sim.h"
+#include "aircraft3d.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
@@ -123,11 +125,43 @@ Vec2 polyAt(const std::vector<Vec2>& p, const std::vector<float>& cum, float s) 
     return lerp(p[i - 1], p[i], seg > 1e-4f ? (s - cum[i - 1]) / seg : 0.0f);
 }
 
-void setPath(SimVehicle& v, const std::vector<Vec2>& p) {
+void setPath(SimVehicle& v, const std::vector<Vec2>& p, const std::vector<unsigned char>& anc = {}) {
     v.path = p;
     v.cum.assign(p.size(), 0);
     for (size_t i = 1; i < p.size(); i++) v.cum[i] = v.cum[i - 1] + dist(p[i - 1], p[i]);
     v.s = 0;
+    v.anchor = anc;
+    v.anchor.resize(p.size(), 1);   // without word, every point is a fixed one
+    v.blocked = 0;
+    v.revFrom = 1e9f;
+}
+
+float vehLength(int kind) { return kind == V_BUS ? 12.5f : kind == V_FUEL ? 9.6f : kind == V_STAIRS ? 7.2f : kind == V_BAGS ? 3.2f : 5.0f; }
+
+// Where the vehicles stand while they work at an aircraft of this type on this stand (the same
+// places jobPath() sends them to), as boxes: stairs at the door, the bus beside them, the baggage
+// train at the forward hold, the fuel truck behind the right wing, the tug at the nose.
+void jobSpots(const Stand& s, const AircraftInfo* ac, std::vector<GroundBox>& out, float grow) {
+    Vec2 n = s.nose(), sd = s.side();
+    float fwd, side, sill;
+    aircraftDoor(ac, fwd, side, sill);
+    Vec2 P = s.parkPos(ac->L);
+    float off = dot(P - s.pos, n), run = std::max(3.0f, sill * 1.5f);
+    Vec2 door = P + n * fwd + sd * side;
+    out.push_back({door + sd * (run - 0.2f), sd, 3.6f + grow, 1.2f + grow});                      // stairs
+    out.push_back({door + sd * (run + 7.0f) + n * kBusAhead, n, 6.25f + grow, 1.3f + grow});        // bus
+    Vec2 bags = s.pos - sd * (ac->W * 0.5f + 3.5f) + n * (off + ac->L * 0.22f);
+    out.push_back({bags + n * 5.4f, n, 7.0f + grow, 1.0f + grow});                                  // baggage train and carts
+    out.push_back({P - sd * (ac->W * 0.5f + 6.0f) - n * (ac->L * 0.30f), n, 4.8f + grow, 1.25f + grow});   // fuel truck
+    out.push_back({P + n * (ac->L * 0.5f + 3.4f), n, 2.5f + grow, 1.2f + grow});                   // tug
+}
+
+// A baggage train standing still: its carts straight behind it.
+void cartsBehind(SimVehicle& v) {
+    for (int c = 0; c < 3; c++) {
+        v.cart[c] = v.pos - dirOf(v.rot) * (3.6f + 3.4f * c);
+        v.cartRot[c] = v.rot;
+    }
 }
 
 // Parking bays of a vehicle park, lined up along its longest edge.
@@ -140,7 +174,7 @@ void baySlots(const PolyArea& vp, float vl, float bay, int cap, std::vector<Vec2
         if (len(e) > best) { best = len(e); ax = normalize(e); }
     }
     Vec2 ay = perp(ax), o = polyCentroid(vp.pts);
-    float row = vl + 4.0f;
+    float row = vl + 14.0f;   // an aisle between the rows wide enough to turn round in, then back into the bay
     rot = atan2f(ay.y, ay.x);
     for (int j = -6; j <= 6 && (int)out.size() < cap; j++)
         for (int i = -20; i <= 20 && (int)out.size() < cap; i++) {
@@ -207,7 +241,7 @@ void walkApron(const Airport& ap, const Stand& s, const AircraftInfo* ac, const 
     float fwd, side, sill;
     aircraftDoor(ac, fwd, side, sill);
     Vec2 n = s.nose(), sd = s.side();
-    Vec2 door = s.pos + n * fwd + sd * side;
+    Vec2 door = s.parkPos(ac->L) + n * fwd + sd * side;
     if (m.jet) {
         JetGeom g = jetGeom(ap, s, ac);
         w.push_back({g.door, sill, -2});
@@ -230,7 +264,7 @@ void walkApron(const Airport& ap, const Stand& s, const AircraftInfo* ac, const 
         w.push_back({foot, 0, -1});
     }
     if (m.bus) {
-        Vec2 busC = door + sd * (run + 7.0f) + n * 4.0f;
+        Vec2 busC = door + sd * (run + 7.0f) + n * kBusAhead;
         w.push_back({busC - sd * 1.7f, 0, -1});
         w.push_back({busC, 0.4f, -2});
         return;
@@ -275,7 +309,7 @@ JetGeom jetGeom(const Airport& ap, const Stand& s, const AircraftInfo* ac) {
     if (ac) {
         float fwd, side;
         aircraftDoor(ac, fwd, side, sill);
-        g.door = s.pos + s.nose() * fwd + s.side() * side;
+        g.door = s.parkPos(ac->L) + s.nose() * fwd + s.side() * side;
     }
     g.hDoor = sill;
     jetwayLayout(g.gate, g.out, g.door, s.side(), g.rotunda, g.cab);
@@ -302,7 +336,7 @@ std::string Sim::offerProblem(int i, int* conflicts, int* downgrades) const {
         const Stand& s = ap->stands[si];
         if (s.use != 0 || ac->span > s.width - 0.1f || ac->L > s.length - 1.0f) continue;
         size = true;
-        if (o.intl != (si < standIntl.size() && standIntl[si] != 0)) continue;
+        if (!((si < standServe.size() && standServe[si] ? standServe[si] : 1) & (o.intl ? 2 : 1))) continue;
         zoneOk = true;
         if (standNode[si] >= 0) linked = true;
     }
@@ -413,13 +447,18 @@ void Sim::spawnGA() {
 
 void Sim::buildVehicles() {
     vehicles.clear();
+    drive.build(*ap);
+    offroad = 0;
+    offroadWhy.clear();
     bool have[V_KINDS] = {false, false, false, false, false};
-    auto addV = [&](int kind, Vec2 home, float rot, int local) {
+    auto addV = [&](int kind, Vec2 home, float rot, int local, float front, float back) {
         SimVehicle v;
         v.kind = kind;
         v.home = v.pos = home;
         v.homeRot = v.rot = v.finalRot = rot;
         v.localStand = local;
+        v.bayFront = front;
+        v.bayBack = back;
         for (int c = 0; c < 3; c++) {
             v.cart[c] = home - dirOf(rot) * (3.6f + 3.4f * c);
             v.cartRot[c] = rot;
@@ -431,26 +470,62 @@ void Sim::buildVehicles() {
         std::vector<Vec2> slots;
         float rot = 0;
         bool gse = vp.kind == VP_GSE;
-        baySlots(vp, gse ? 13.0f : vp.kind == VP_FUEL ? 9.6f : 13.0f, gse ? 3.6f : 4.4f, gse ? 18 : vp.kind == VP_FUEL ? 6 : 4, slots, rot);
+        baySlots(vp, gse ? 16.0f : vp.kind == VP_FUEL ? 9.6f : 13.0f, gse ? 3.6f : 4.4f, gse ? 18 : vp.kind == VP_FUEL ? 6 : 4, slots, rot);   // a baggage train with its carts is 15 m
+        float half = gse ? 8.0f : vp.kind == VP_FUEL ? 4.8f : 6.5f;   // half the depth of a row of bays
         for (size_t k = 0; k < slots.size(); k++) {
             int kind = vp.kind == VP_FUEL ? V_FUEL : vp.kind == VP_BUS ? V_BUS : k % 3 == 0 ? V_TUG : k % 3 == 1 ? V_BAGS : V_STAIRS;
-            addV(kind, gse ? slots[k] + dirOf(rot) * 4.0f : slots[k], rot, -1);
+            float fwd = gse ? 4.0f : 0.0f;
+            addV(kind, slots[k] + dirOf(rot) * fwd, rot, -1, half - fwd, half + fwd);
         }
     }
-    // an airport without a vehicle park keeps the equipment next to each stand
+    // An airport without a vehicle park of a kind keeps that equipment at each stand: in the front
+    // corners of the stand itself, beside the nose of the aircraft - not on the stand next door.
     bool parkHas[V_KINDS];
     for (int k = 0; k < V_KINDS; k++) parkHas[k] = have[k];
     for (size_t si = 0; si < ap->stands.size(); si++) {
         const Stand& s = ap->stands[si];
-        int slot = 0;
-        for (int kind : {V_TUG, V_BAGS, V_STAIRS, V_FUEL, V_BUS}) {
+        // what the aircraft that fit this stand take up, parked (and, for the back corners, on the way in)
+        std::vector<GroundBox> acBox, acSwept, taken, acOnly;
+        for (int i = 0; i < aircraftTypeCount(); i++) {
+            const AircraftInfo* a = aircraftType(i);
+            if (a->span > s.width - 0.1f || a->L > s.length - 1.0f) continue;
+            aircraftBoxes(a, s.parkPos(a->L), s.rot, acBox, 0.8f);
+            aircraftBoxes(a, s.parkPos(a->L), s.rot, acOnly, 0.8f);
+            jobSpots(s, a, acBox, 1.0f);   // and the places the vehicles work at
+            for (float u = -s.length * 0.5f; u < 0; u += 3.0f) aircraftBoxes(a, s.pos + s.nose() * u, s.rot, acSwept, 0.8f);
+        }
+        for (int kind : {V_BUS, V_BAGS, V_FUEL, V_STAIRS, V_TUG}) {   // the biggest first: they get the outer corners
             if (parkHas[kind]) continue;
             if (kind == V_STAIRS && s.boarding != Boarding::StairCar && s.boarding != Boarding::Bus) continue;
             if (kind == V_BUS && s.boarding != Boarding::Bus) continue;
-            Vec2 home = s.pos - s.side() * (s.width * 0.5f + 5.0f + 3.8f * slot++) + s.nose() * (s.length * 0.5f - 6.0f);
-            addV(kind, home, s.rot, (int)si);
+            // a baggage train is 14 m with its carts; it parks facing the tail, carts towards the front edge
+            float vl = kind == V_BAGS ? 14.0f : vehLength(kind), vw = kind == V_BUS ? 2.6f : 2.4f;
+            // the corners of the stand, front first (beside the nose, where no wing comes), facing its tail
+            Vec2 home = s.pos - s.side() * (s.width * 0.5f + 5.0f);
+            bool found = false;
+            for (int pass = 0; pass < 2 && !found; pass++)   // pass 1: it may stand where a vehicle works (rather than on the next stand)
+            for (int rear = 0; rear < 2 && !found; rear++)
+                for (int col = 0; col < 3 && !found; col++)
+                    for (float side : {1.0f, -1.0f}) {
+                        float u = (s.length * 0.5f - vl * 0.5f - 1.0f) * (rear ? -1.0f : 1.0f);
+                        float lat = side * (s.width * 0.5f - vw * 0.5f - 0.4f - 3.2f * col);
+                        Vec2 c = s.pos + s.nose() * u + s.side() * lat;
+                        GroundBox b = {c, s.nose(), vl * 0.5f, vw * 0.5f};
+                        bool clear = fabsf(lat) + vw * 0.5f <= s.width * 0.5f;
+                        for (auto& o : taken) if (clear && boxesOverlap(o, b)) clear = false;
+                        for (auto& o : pass ? acOnly : acBox) if (clear && boxesOverlap(o, b)) clear = false;
+                        if (rear) for (auto& o : acSwept) if (clear && boxesOverlap(o, b)) clear = false;
+                        if (!clear) continue;
+                        taken.push_back({c, s.nose(), vl * 0.5f + 0.5f, vw * 0.5f + 0.5f});
+                        home = kind == V_BAGS ? c - s.nose() * (vl * 0.5f - 1.6f) : c;   // the tractor at the tail end of its box
+                        found = true;
+                        break;
+                    }
+            float half = vehLength(kind) * 0.5f;
+            addV(kind, home, s.rot + kPi, (int)si, half + 2.0f, kind == V_BAGS ? 12.5f : half + 1.0f);
         }
     }
+    for (auto& v : vehicles) cartsBehind(v);
 }
 
 int Sim::vehiclesFree(int kind) const {
@@ -466,53 +541,110 @@ void Sim::jobPath(const Flight& f, int kind, std::vector<Vec2>& via, float& rot)
     Vec2 n = s.nose(), sd = s.side();
     float fwd, side, sill;
     aircraftDoor(ac, fwd, side, sill);
-    Vec2 door = s.pos + n * fwd + sd * side;
+    Vec2 P = s.parkPos(ac->L);                 // the middle of the parked aircraft
+    float off = dot(P - s.pos, n);             // ... ahead of the middle of the stand
+    Vec2 door = P + n * fwd + sd * side;
     float hl = s.length * 0.5f, hw = s.width * 0.5f, run = std::max(3.0f, sill * 1.5f);
     via.clear();
     switch (kind) {
         case V_STAIRS:   // from the left, straight at the door
-            via = {s.pos + n * fwd + sd * (hw + 4.5f), door + sd * (run - 0.2f)};
+            via = {P + n * fwd + sd * (hw + 4.5f), door + sd * (run - 0.2f)};
             rot = atan2f(-sd.y, -sd.x);
             break;
         case V_BUS: {    // beside the foot of the stairs, facing the way the aircraft faces
-            Vec2 svc = door + sd * (run + 7.0f) + n * 4.0f;
+            Vec2 svc = door + sd * (run + 7.0f) + n * kBusAhead;
             via = {svc - n * 9.0f + sd * (hw + 4.5f - dot(svc - s.pos, sd)), svc - n * 9.0f, svc};
             rot = s.rot;
             break;
         }
         case V_FUEL: {   // behind the right wing, driven in from the back of the stand
-            Vec2 svc = s.pos - sd * (ac->W * 0.5f + 6.0f) - n * (ac->L * 0.30f);
+            Vec2 svc = P - sd * (ac->W * 0.5f + 6.0f) - n * (ac->L * 0.30f);
             via = {s.pos - sd * (ac->W * 0.5f + 6.0f) - n * (hl + 4.5f), svc};
             rot = s.rot;
             break;
         }
         case V_BAGS: {   // along the right side of the nose to the forward hold
-            float lat = ac->W * 0.5f + 3.5f, stn = ac->L * 0.22f;
+            float lat = ac->W * 0.5f + 3.5f, stn = off + ac->L * 0.22f;
             via = {s.pos - sd * (hw + 4.5f) + n * (hl - 1.0f), s.pos - sd * lat + n * std::min(hl - 1.0f, stn + 14.0f), s.pos - sd * lat + n * stn};
             rot = s.rot + kPi;
             break;
         }
         default: {       // the tug couples to the nose gear
-            Vec2 svc = s.pos + n * (ac->L * 0.5f + 3.4f);
+            Vec2 svc = P + n * (ac->L * 0.5f + 3.4f);
             via = {svc - sd * (hw + 4.5f), svc};
             rot = s.rot + kPi;
             break;
         }
+    }
+    // Stands side by side leave no way in from the side: then along the edge of the stand from its
+    // tail end (clear of the wings), and across to the job from there.
+    int si = standIndex(f.stand);
+    int c0 = drive.cellAt(via[0]);
+    if (drive.w > 0 && si >= 0 && !(c0 >= 0 && drive.open(c0, si, si))) {
+        float lat = dot(via[0] - s.pos, sd) >= 0 ? hw - 2.0f : -(hw - 2.0f);
+        Vec2 tail = s.pos - n * (hl + 4.5f) + sd * lat;
+        int ct = drive.cellAt(tail);
+        if (ct >= 0 && drive.open(ct, si, si)) {
+            Vec2 side0 = s.pos + n * dot(via[0] - s.pos, n) + sd * lat;   // the first point, moved in onto the edge of the stand
+            std::vector<Vec2> nv = {tail, s.pos - n * (hl - 3.0f) + sd * lat, side0};
+            for (size_t k = 1; k < via.size(); k++) nv.push_back(via[k]);
+            via = nv;
+        }
+    }
+}
+
+// The way over aprons and service roads; when there is none, straight over the grass (and that is noted).
+void Sim::driveLeg(int vi, Vec2 from, Vec2 to, std::vector<Vec2>& p, std::vector<unsigned char>& anc) const {
+    auto push = [&](Vec2 q, unsigned char a) {
+        if (!p.empty() && dist(p.back(), q) < 0.3f) { if (a) anc.back() = 1; return; }
+        p.push_back(q);
+        anc.push_back(a);
+    };
+    std::vector<GroundBox> avoid;   // vehicles that stand still: parked, or at work
+    for (size_t i = 0; i < vehicles.size(); i++) {
+        const SimVehicle& o = vehicles[i];
+        if ((int)i == vi || (o.state != 0 && o.state != 2 && !o.atPause)) continue;
+        vehicleBoxes(o, avoid, 1.0f);
+    }
+    int sa = -1, sb = -1;
+    if (int c = drive.cellAt(from); c >= 0) sa = drive.stand[c];
+    if (int c = drive.cellAt(to); c >= 0) sb = drive.stand[c];
+    std::vector<Vec2> r;
+    if (drive.route(from, to, sa, sb, avoid, r) || drive.route(from, to, sa, sb, {}, r)) {
+        for (size_t k = 1; k + 1 < r.size(); k++) push(r[k], 0);
+        return;
+    }
+    // no way on aprons and roads: the old straight way, around the stands
+    std::vector<Vec2> s = {from};
+    apronRoute(*ap, from, to, s);
+    for (size_t k = 1; k + 1 < s.size(); k++) push(s[k], 0);
+    if (drive.w > 0) {
+        Sim* self = const_cast<Sim*>(this);
+        self->offroad++;
+        char b[200];
+        snprintf(b, sizeof b, "%.0f,%.0f TO %.0f,%.0f (KIND %d STATE %d FLIGHT %d)", from.x, from.y, to.x, to.y, vehicles[vi].kind, vehicles[vi].state, vehicles[vi].flight);
+        self->offroadWhy = b;
     }
 }
 
 void Sim::sendVeh(int vi, const std::vector<Vec2>& via, float finalRot) {
     SimVehicle& v = vehicles[vi];
     std::vector<Vec2> p = {v.pos};
-    apronRoute(*ap, v.pos, via.front(), p);
-    for (size_t k = 1; k < via.size(); k++) p.push_back(via[k]);
+    std::vector<unsigned char> anc = {1};
+    if (v.state == 0) {   // at home: out of the bay forwards first, into the aisle
+        p.push_back(v.pos + dirOf(v.rot) * (v.bayFront + 5.0f));
+        anc.push_back(1);
+    }
+    driveLeg(vi, p.back(), via.front(), p, anc);
+    for (auto& q : via) { p.push_back(q); anc.push_back(1); }
     v.exitPath.assign(via.rbegin(), via.rend());
     v.finalRot = finalRot;
     v.pauseIdx = -1;
     v.atPause = false;
+    v.hasStop = false;
     v.revUntil = 0;
     v.state = 1;
-    setPath(v, p);
+    setPath(v, p, anc);
 }
 
 // Takes the nearest free vehicle of a kind and sends it to the aircraft. -1 = none free.
@@ -544,26 +676,44 @@ int Sim::acquire(int kind, Flight& f) {
 }
 
 // The job is done: back out of the stand the way it came and drive home.
-void Sim::releaseVeh(int& vi) {
-    if (vi < 0) return;
+void Sim::releaseVeh(int& slot) {
+    if (slot < 0) return;
+    int vi = slot;   // the flight's hold on it goes; the index is still needed below
     SimVehicle& v = vehicles[vi];
-    vi = -1;
+    slot = -1;
     v.flight = -1;
     v.attached = false;
     if (v.state == 0) return;
     std::vector<Vec2> p = {v.pos};
+    std::vector<unsigned char> anc = {1};
     v.revUntil = 0;
     if (v.state == 2 && v.exitPath.size() > 1) {
-        for (size_t k = 1; k < v.exitPath.size(); k++) p.push_back(v.exitPath[k]);
+        for (size_t k = 1; k < v.exitPath.size(); k++) { p.push_back(v.exitPath[k]); anc.push_back(1); }
         v.revUntil = dist(p[0], p[1]);
     }
-    apronRoute(*ap, p.back(), v.home, p);
+    homeLeg(vi, p, anc);
     v.exitPath.clear();
     v.state = 3;
     v.finalRot = v.homeRot;
     v.pauseIdx = -1;
     v.atPause = false;
-    setPath(v, p);
+    v.hasStop = false;
+    setPath(v, p, anc);
+    v.revFrom = p.size() >= 2 ? v.cum[p.size() - 2] : 1e9f;
+}
+
+// The way home: to just in front of its bay, then backing into it.
+void Sim::homeLeg(int vi, std::vector<Vec2>& p, std::vector<unsigned char>& anc) const {
+    const SimVehicle& v = vehicles[vi];
+    // far enough out in the aisle that turning round there sweeps none of the neighbours; from
+    // there it backs straight in
+    float out = v.bayFront + 5.0f + (v.kind == V_BAGS ? 6.0f : vehLength(v.kind) * 0.6f);
+    Vec2 front = v.home + dirOf(v.homeRot) * out;
+    driveLeg(vi, p.back(), front, p, anc);
+    p.push_back(front);
+    anc.push_back(1);
+    p.push_back(v.home);
+    anc.push_back(1);
 }
 
 // The apron bus calls at the terminal's bus gate: before it comes to the stand (departing
@@ -572,40 +722,130 @@ void Sim::busRun(int vi, const Flight& f, bool toStand) {
     SimVehicle& v = vehicles[vi];
     const Stand& s = ap->stands[standIndex(f.stand)];
     Door d = standDoorOf(*ap, s);
+    // its place at the bus gate: the first one along the wall that no other bus has taken
     Vec2 stop = d.pos + d.out * 6.0f;
+    if (d.ok) {
+        Vec2 along = perp(d.out);
+        for (int k : {0, 1, -1, 2, -2, 3, -3}) {
+            Vec2 c = d.pos + d.out * 6.0f + along * (16.0f * k);
+            bool taken = false;
+            for (size_t i = 0; i < vehicles.size(); i++)
+                if ((int)i != vi && vehicles[i].kind == V_BUS && vehicles[i].hasStop && dist(vehicles[i].stopAt, c) < 10.0f) taken = true;
+            int cc = drive.cellAt(c);
+            if (taken || (drive.w > 0 && k != 0 && !(cc >= 0 && drive.open(cc, -1, -1)))) continue;
+            stop = c;
+            break;
+        }
+    }
     std::vector<Vec2> p = {v.pos};
+    std::vector<unsigned char> anc = {1};
     v.pauseIdx = -1;
     v.atPause = false;
     v.revUntil = 0;
+    v.hasStop = d.ok;
+    v.stopAt = stop;
+    if (toStand && v.state == 0) {   // at home: out of the bay forwards first
+        p.push_back(v.pos + dirOf(v.rot) * (v.bayFront + 5.0f));
+        anc.push_back(1);
+    }
     if (toStand) {
         std::vector<Vec2> via;
         float rot = 0;
         jobPath(f, V_BUS, via, rot);
         if (d.ok) {
-            apronRoute(*ap, p.back(), stop, p);
+            driveLeg(vi, p.back(), stop, p, anc);
+            p.push_back(stop);
+            anc.push_back(1);
             v.pauseIdx = (int)p.size() - 1;
             v.pause = 70;
         }
-        apronRoute(*ap, p.back(), via[0], p);
-        for (size_t k = 1; k < via.size(); k++) p.push_back(via[k]);
+        driveLeg(vi, p.back(), via[0], p, anc);
+        for (auto& q : via) { p.push_back(q); anc.push_back(1); }
         v.exitPath.assign(via.rbegin(), via.rend());
         v.finalRot = rot;
         v.state = 1;
     } else {
-        for (size_t k = 1; k < v.exitPath.size(); k++) p.push_back(v.exitPath[k]);
+        for (size_t k = 1; k < v.exitPath.size(); k++) { p.push_back(v.exitPath[k]); anc.push_back(1); }
         if (p.size() > 1) v.revUntil = dist(p[0], p[1]);
         if (d.ok) {
-            apronRoute(*ap, p.back(), stop, p);
+            driveLeg(vi, p.back(), stop, p, anc);
+            p.push_back(stop);
+            anc.push_back(1);
             v.pauseIdx = (int)p.size() - 1;
             v.pause = 45;
         }
-        apronRoute(*ap, p.back(), v.home, p);
+        homeLeg(vi, p, anc);
         v.exitPath.clear();
         v.finalRot = v.homeRot;
         v.state = 3;
     }
-    setPath(v, p);
+    bool home = !toStand;
+    setPath(v, p, anc);
+    if (home && p.size() >= 2) v.revFrom = v.cum[p.size() - 2];
     if (v.pauseIdx <= 0) v.pauseIdx = -1;
+}
+
+// Another vehicle right in front of this one, in the way it is going.
+int Sim::vehicleAhead(const SimVehicle& v, int self) const {
+    if (v.ghost > 0) return -1;
+    bool rev = v.s < v.revUntil - 0.05f || v.s > v.revFrom + 0.05f;
+    Vec2 t = {cosf(v.rot), sinf(v.rot)};
+    if (rev) t = t * -1.0f;
+    float hl = vehLength(v.kind) * 0.5f, hw = v.kind == V_BUS ? 1.3f : 1.2f;
+    static std::vector<GroundBox> ob, mine;
+    mine.clear();
+    vehicleBoxes(v, mine, 0);
+    for (size_t i = 0; i < vehicles.size(); i++) {
+        if ((int)i == self) continue;
+        const SimVehicle& o = vehicles[i];
+        if (dist(o.pos, v.pos) > 30) continue;
+        // the crew of one stand without a vehicle park waits in its corners: they do not wait for each other
+        if (v.localStand >= 0 && v.localStand == o.localStand) continue;
+        ob.clear();
+        vehicleBoxes(o, ob, 0);
+        bool inside = false;   // already in each other's space: driving on is the way out
+        for (auto& b : ob) for (auto& m : mine) if (!inside && boxesOverlap(b, m)) inside = true;
+        if (inside) continue;
+        for (auto& b : ob) {
+            Vec2 d = b.c - v.pos;
+            float along = dot(d, t), lat = fabsf(cross(t, d));
+            float reach = std::fabs(dot(b.ax, t)) * b.hl + std::fabs(cross(b.ax, t)) * b.hw;   // how far the box reaches along t
+            float side = std::fabs(cross(b.ax, t)) * b.hl + std::fabs(dot(b.ax, t)) * b.hw;    // ... and across
+            if (along > 0 && along - reach < hl + 3.5f && lat < hw + side + 0.6f) return (int)i;
+        }
+    }
+    return -1;
+}
+
+// The way to its next fixed point, again, around every other vehicle.
+void Sim::replanLeg(int vi) {
+    SimVehicle& v = vehicles[vi];
+    size_t n = v.path.size();
+    if (n < 2 || v.s < v.revUntil) return;
+    size_t i = 1;
+    while (i < n && v.cum[i] <= v.s) i++;   // the point it drives to
+    size_t k = i;
+    while (k < n && !(k < v.anchor.size() && v.anchor[k])) k++;
+    if (k >= n) k = n - 1;
+    std::vector<GroundBox> avoid;
+    for (size_t j = 0; j < vehicles.size(); j++)
+        if (j != (size_t)vi && dist(vehicles[j].pos, v.pos) < 120) vehicleBoxes(vehicles[j], avoid, 1.0f);
+    int sa = -1, sb = -1;
+    if (int c = drive.cellAt(v.pos); c >= 0) sa = drive.stand[c];
+    if (int c = drive.cellAt(v.path[k]); c >= 0) sb = drive.stand[c];
+    std::vector<Vec2> r;
+    if (!drive.route(v.pos, v.path[k], sa, sb, avoid, r)) return;
+    std::vector<Vec2> np(r.begin(), r.end() - 1);
+    std::vector<unsigned char> na(np.size(), 0);
+    na[0] = 1;
+    int shift = (int)np.size() - (int)k;
+    for (size_t j = k; j < n; j++) { np.push_back(v.path[j]); na.push_back(j < v.anchor.size() ? v.anchor[j] : 1); }
+    int pause = v.pauseIdx >= (int)k ? v.pauseIdx + shift : -1;
+    float waited = v.blocked;
+    setPath(v, np, na);
+    v.blocked = waited;   // a new way does not undo the wait: after long enough it goes through
+    v.pauseIdx = pause;
+    v.revUntil = 0;
 }
 
 void Sim::updVehicle(SimVehicle& v, float h) {
@@ -627,6 +867,7 @@ void Sim::updVehicle(SimVehicle& v, float h) {
     };
     v.working = v.state == 1 || v.state == 3 || v.attached;
     if (v.attached) { trail({0, 0}, false); return; }
+    if (v.state == 0 || v.state == 2 || v.atPause) v.blockedBy = -1;
     if (v.state == 0 || v.state == 2) {
         float dr = angDiff(v.finalRot, v.rot);
         v.rot += clampf(dr, -1.4f * h, 1.4f * h);
@@ -636,14 +877,14 @@ void Sim::updVehicle(SimVehicle& v, float h) {
     if (v.atPause) {
         v.pause -= h;
         v.v = 0;
-        if (v.pause <= 0) { v.atPause = false; v.pauseIdx = -1; }
+        if (v.pause <= 0) { v.atPause = false; v.pauseIdx = -1; v.hasStop = false; }   // its place at the gate is free again
         return;
     }
     if (v.path.size() < 2) { v.state = v.state == 1 ? 2 : 0; return; }
     float total = v.cum.back();
     float stopS = v.pauseIdx >= 0 && v.pauseIdx < (int)v.cum.size() ? v.cum[v.pauseIdx] : total;
     float remaining = stopS - v.s;
-    bool rev = v.s < v.revUntil - 0.05f;
+    bool rev = v.s < v.revUntil - 0.05f || v.s > v.revFrom + 0.05f;   // backing out of a stand / into its bay
     Vec2 ahead = polyAt(v.path, v.cum, std::min(total, v.s + 2.5f));
     Vec2 dv = ahead - v.pos;
     float dr = 0;
@@ -664,6 +905,26 @@ void Sim::updVehicle(SimVehicle& v, float h) {
         if (dist(v.pos, g.pose.pos) < R) continue;   // already beside it: keep going and clear
         if (dist(look, g.pose.pos) < R + 7.0f) vmax = 0;
     }
+    // vehicles keep their distance: wait for the one in front; after a few seconds take another way
+    // round it; when that does not help either (two facing each other in a lane), one goes through
+    if (v.ghost > 0) v.ghost -= h;
+    int self = (int)(&v - vehicles.data());
+    v.blockedBy = vehicleAhead(v, self);
+    if (v.blockedBy >= 0) {
+        const SimVehicle& o = vehicles[v.blockedBy];
+        bool mutual = o.blockedBy == self;
+        bool following = o.v > 0.5f && dot(dirOf(o.rot), dirOf(v.rot)) > 0.5f;   // behind one that drives on the same way
+        if (mutual && self < v.blockedBy && v.blocked > 1.5f) {
+            v.ghost = 5.0f;   // the other one takes another way round: this one goes on
+            v.blocked = 0;
+        } else {
+            vmax = 0;
+            if (!following) v.blocked += h;
+            if (mutual && self > v.blockedBy && v.blocked > h && v.blocked < 2 * h + 1e-3f) replanLeg(self);   // give way at once
+            if (v.blocked > 3.0f && fmodf(v.blocked, 4.0f) < h) replanLeg(self);
+            if (v.blocked > 14.0f) { v.ghost = 6.0f; v.blocked = 0; }
+        }
+    } else v.blocked = std::max(0.0f, v.blocked - h);
     vmax = std::min(vmax, sqrtf(2 * 1.6f * std::max(0.0f, remaining)) + 0.2f);
     v.v += clampf(vmax - v.v, -3.5f * h, 1.4f * h);
     if (v.v < 0) v.v = 0;
@@ -671,6 +932,7 @@ void Sim::updVehicle(SimVehicle& v, float h) {
     v.s = std::min(stopS, v.s + v.v * h);
     v.pos = polyAt(v.path, v.cum, v.s);
     trail(v.pos - before, rev);
+    if (rev && v.kind == V_BAGS && v.s > v.revFrom) cartsBehind(v);   // backing into its bay: the carts straight behind it
     if (stopS - v.s < 0.15f) {
         v.v = 0;
         if (v.pauseIdx >= 0) { v.atPause = true; return; }
@@ -679,7 +941,7 @@ void Sim::updVehicle(SimVehicle& v, float h) {
         else {
             v.rot = v.finalRot;
             v.state = v.state == 1 ? 2 : 0;
-            if (v.state == 0) v.pos = v.home;
+            if (v.state == 0) { v.pos = v.home; cartsBehind(v); }
         }
     }
 }
@@ -695,6 +957,7 @@ int Sim::addStream(Flight& f, bool boarding, int count, double t0, float gap, in
     std::vector<WP> w;
     if (part == 2) {   // between the bus at the bus gate and the door
         Vec2 busStop = d.ok ? d.pos + d.out * 6.0f : s.pos;
+        if (f.vBus >= 0 && vehicles[f.vBus].hasStop) busStop = vehicles[f.vBus].stopAt;
         w.push_back({busStop, 0.4f, -2});
         w.push_back({d.pos + d.out * 4.2f, 0, -1});
         w.push_back({d.pos + d.out * 0.6f, 0, -1});
@@ -830,12 +1093,13 @@ void Sim::people(std::vector<SimPerson>& out) const {
             out.push_back(sp);
         };
         bool parked = f.ph == Phase::Parked || f.ph == Phase::PushWait;
+        Vec2 P = s.parkPos(L);
         if ((f.ph == Phase::TaxiIn && dist(f.pose.pos, s.pos) < 170) || (f.ph == Phase::Parked && now - f.tPark < 12))
-            add(s.pos + n * (L * 0.5f + 7.0f), s.rot + kPi, R_RAMP, false, 1, 1);      // the marshaller with the wands
+            add(P + n * (L * 0.5f + 7.0f), s.rot + kPi, R_RAMP, false, 1, 1);      // the marshaller with the wands
         if (parked) {
-            add(s.pos + n * (L * 0.5f - 3.0f) + sd * (W * 0.5f + 5.0f), s.rot - 2.2f, R_RAMP, false, 0, 2);   // the ramp agent
+            add(P + n * (L * 0.5f - 3.0f) + sd * (W * 0.5f + 5.0f), s.rot - 2.2f, R_RAMP, false, 0, 2);   // the ramp agent
             if (f.vBags >= 0 && vehicles[f.vBags].state == 2 && (f.bagOff < 1 || (f.bagOn > 0 && f.bagOn < 1))) {
-                Vec2 hold = s.pos - sd * (W * 0.5f + 0.9f) + n * (L * 0.22f - 1.5f);
+                Vec2 hold = P - sd * (W * 0.5f + 0.9f) + n * (L * 0.22f - 1.5f);
                 for (int k = 0; k < 2; k++) {
                     Vec2 cart = vehicles[f.vBags].cart[k] + sd * 1.3f;
                     float ph = (float)fmod(now * 0.16 + k * 0.5, 1.0), u = ph < 0.5f ? ph * 2 : 2 - ph * 2;
@@ -995,7 +1259,7 @@ void Sim::updParked(Flight& f, float h) {
     if (!f.brdOpen && now >= f.tBoardPlan && debDone && f.clean >= 1 && f.connected) {
         f.brdOpen = true;
         f.tBoard = now;
-        if (agents) f.streamGate = addStream(f, true, 0, now, 1, -1, m.bus ? 2 : 0, true);
+        if (agents && !m.bus) f.streamGate = addStream(f, true, 0, now, 1, -1, 0, true);   // by bus: when the bus stands at the gate
         if (!m.bus) f.streamBrd = agents ? f.streamGate : addStream(f, true, seats, now + 5, 3.3f, -1, 0);
     }
     if (f.brdOpen && m.bus && !f.busIn) {
@@ -1008,6 +1272,7 @@ void Sim::updParked(Flight& f, float h) {
             SimVehicle& bus = vehicles[f.vBus];
             if (agents && bus.atPause) {
                 // the bus waits at the bus gate until everybody is through the gate and aboard
+                if (f.streamGate < 0) f.streamGate = addStream(f, true, 0, now, 1, -1, 2, true);   // from the door to where this bus stands
                 f.gateOpen = true;
                 bool all = f.paxInit && f.paxGate >= booked && (f.streamGate < 0 || streamCount(f.streamGate, true) >= f.paxGate);
                 bus.pause = all ? std::min(bus.pause, 6.0f) : 600.0f;

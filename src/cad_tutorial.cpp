@@ -8,18 +8,8 @@
 #include <algorithm>
 #include <functional>
 
-struct CadEditor::TutStep {
-    const char* title = "";
-    std::vector<std::string> text;
-    std::vector<Vec2> marks;          // numbered click targets on the map
-    bool anyOrder = false;            // marks are independent spots, not a click sequence
-    std::function<bool()> done;       // the airport now has what this step builds
-    std::function<void()> setup;      // arms the tool for the step
-    std::function<bool()> armed;      // the right tool is still active
-    Vec2 vmn, vmx;                    // map area to show
-};
-
-void CadEditor::startTutorial() {
+void CadEditor::startTutorial(int which) {
+    tutWhich = which == 2 ? 2 : 1;
     if (termId >= 0) leaveTerminal();
     setTool(Tool::Select);
     rectMode = true;
@@ -35,7 +25,14 @@ void CadEditor::startTutorial() {
     needFit = false;
     tutStep = 0;
     tutShown = -1;
-    say("TUTORIAL started. Follow the numbered marks on the map; the panel at the bottom left explains each step.");
+    if (tutWhich == 2) say("TUTORIAL 2 started: a full airport. Follow the numbered marks; the panel at the bottom left explains each step.");
+    else say("TUTORIAL started. Follow the numbered marks on the map; the panel at the bottom left explains each step.");
+}
+
+bool CadEditor::tutWants3D() {
+    if (tutStep < 0) return false;
+    std::vector<TutStep> st = tutSteps();
+    return tutStep < (int)st.size() && st[tutStep].to3D;
 }
 
 // Shows the given map area in the part of the canvas that is not covered by the left-hand panels.
@@ -49,7 +46,7 @@ void CadEditor::tutView(Vec2 mn, Vec2 mx) {
     needFit = false;
 }
 
-std::vector<CadEditor::TutStep> CadEditor::tutSteps() {
+std::vector<TutStep> CadEditor::tutSteps1() {
     // ---- what the airport has right now
     struct Have {
         int item[(int)ItemType::Count] = {0};
@@ -332,17 +329,13 @@ std::vector<CadEditor::TutStep> CadEditor::tutSteps() {
         [this, goInside]() { goInside(); if (termId >= 0) { floorIdx = 1; setTTool(TTool::Secured); rectMode = true; } },
         [this]() { return termId >= 0 && floorIdx == 1 && ttool == TTool::Secured; });
 
-    add("STAIRS: GROUND FLOOR",
-        {"Floors are joined by STAIRS, ESCALATORS", "or LIFTS that stand at the same spot on",
-         "both floors. First the ground floor (F0", "is shown again): click mark 1, inside",
-         "the secured zone."},
+    add("STAIRS BETWEEN THE FLOORS",
+        {"Floors are joined by STAIRS, ESCALATORS", "or LIFTS. Each has one end on each floor,",
+         "at the same spot. The ground floor (F0)", "is shown again: click mark 1, inside the",
+         "secured zone. Its other end on F1 is", "added by itself - both ends move, turn",
+         "and erase together."},
         {stairsAt}, teMn, teMx,
-        [hv]() { return hv.stairs0 >= 1; }, itemSetup(ItemType::Stairs, 0, 0), itemArmed(ItemType::Stairs, 0));
-
-    add("STAIRS: UPPER FLOOR",
-        {"The same stairs again on F1, at the", "same spot: click mark 1."},
-        {stairsAt}, teMn, teMx,
-        [hv]() { return hv.stairsUp >= 1; }, itemSetup(ItemType::Stairs, 0, 1), itemArmed(ItemType::Stairs, 1));
+        [hv]() { return hv.stairs0 >= 1 && hv.stairsUp >= 1; }, itemSetup(ItemType::Stairs, 0, 0), itemArmed(ItemType::Stairs, 0));
 
     add("JETWAY GATE",
         {"JETWAY GATE is picked. It snaps into the", "outer wall. Put it a little to the left",
@@ -414,7 +407,7 @@ void CadEditor::tutUpdate() {
     TutStep& s = st[tutStep];
     if (tutShown != tutStep) {
         tutShown = tutStep;
-        s.setup();
+        if (s.setup) s.setup();
         Vec2 mn = s.vmn, mx = s.vmx;
         tutView(mn, mx);
         return;
@@ -433,8 +426,9 @@ void CadEditor::drawTutorialMarks() {
     const TutStep& s = st[tutStep];
     int n = (int)s.marks.size();
     if (!n) return;
-    int cur = std::min((int)pend.size(), n - 1);
-    if (termId >= 0 && (ttool == TTool::Jetway || ttool == TTool::Link)) cur = jetGate < 0 ? 0 : std::min(1, n - 1);
+    int base = s.progress ? s.progress() : 0;   // marks of this step already done
+    int cur = std::min(base + (int)pend.size(), n - 1);
+    if (termId >= 0 && (ttool == TTool::Jetway || ttool == TTool::Link)) cur = std::min(base + (jetGate < 0 ? 0 : 1), n - 1);
     bool blink = fmod(GetTime(), 0.8) < 0.5;
     if (!s.anyOrder)
         for (int i = 0; i + 1 < n; i++) {
@@ -447,6 +441,7 @@ void CadEditor::drawTutorialMarks() {
                            (float)U, Fade(cDosYel, 0.45f));
         }
     for (int i = 0; i < n; i++) {
+        if (i < base && !s.anyOrder) continue;   // done: no mark any more
         Vector2 q = w2s(s.marks[i]);
         bool hot = s.anyOrder || i == cur;
         Color c = hot ? cDosYel : Fade(cDosCyan, 0.7f);
@@ -485,7 +480,7 @@ void CadEditor::drawTutorial() {
     txt(s.title, x, y, cDosYel);
     y += lh + 3.0f * U;
     for (auto& l : s.text) { txt(l.c_str(), x, y, WHITE); y += lh; }
-    if (tutShown == tutStep && !s.armed()) {
+    if (tutShown == tutStep && s.armed && !s.armed()) {
         y += 2.0f * U;
         txt("Tool is not active - click RE-ARM TOOL (F5).", x, y, cWarn);
     }
@@ -497,6 +492,7 @@ void CadEditor::drawTutorial() {
     auto button = [&](const char* label) {
         float w = txtW(label) + 14.0f * U;
         Rectangle b = {bxx, by, w, bh};
+        uiNote(label, b);
         bool hov = CheckCollisionPointRec(m, b);
         DrawRectangleRec(b, hov ? cDosCyan : Color{0, 0, 90, 255});
         DrawRectangleLinesEx(b, (float)U, cDosCyan);

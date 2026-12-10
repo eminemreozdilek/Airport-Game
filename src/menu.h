@@ -2,7 +2,7 @@
 #pragma once
 #include "airport.h"
 
-enum class MenuAction { None, Resume, New, Tutorial, Load, Demo, Quit };
+enum class MenuAction { None, Resume, New, Tutorial, Tutorial2, Load, Demo, Quit };
 
 class MainMenu {
 public:

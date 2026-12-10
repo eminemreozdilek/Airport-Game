@@ -233,9 +233,10 @@ void Airport::resolve() {
             if (!g2 || g2->type != ItemType::Gate || t2 != gt || f2 == gf || f2 < 1 || f2 > kJetwayMaxFloor || s.gate2Id == s.gateId) s.gate2Id = -1;
         }
     }
-    // a jetway gate through which only arriving passengers come: the lower gate of a two-floor bridge
+    // a jetway gate through which only arriving passengers come: the arrival gate of a two-floor
+    // bridge that splits arrivals and departures (domestic / international bridges board at both)
     for (auto& s : stands) {
-        if (s.gate2Id < 0) continue;
+        if (s.gate2Id < 0 || s.bridgeUse == BU_DOM_INTL) continue;
         const TermItem* dep = gateOfStand(s, nullptr, nullptr, false);
         const TermItem* arr = gateOfStand(s, nullptr, nullptr, true);
         if (!dep || !arr || dep == arr) continue;
@@ -359,7 +360,8 @@ bool Airport::save(const std::string& path) const {
     }
     for (auto& s : stands)
         f << "STAND " << s.id << ' ' << san(s.name) << ' ' << s.pos.x << ' ' << s.pos.y << ' ' << s.width << ' '
-          << s.length << ' ' << deg(s.rot) << ' ' << s.code << ' ' << (int)s.boarding << ' ' << s.gateId << ' ' << s.use << ' ' << s.gate2Id << "\n";
+          << s.length << ' ' << deg(s.rot) << ' ' << s.code << ' ' << (int)s.boarding << ' ' << s.gateId << ' ' << s.use << ' ' << s.gate2Id << ' '
+          << s.bridgeUse << "\n";
     for (auto& p : paths) {
         f << "TAXIPATH " << p.id << ' ' << san(p.name) << ' ' << p.width << ' '
           << (int)p.start.type << ' ' << p.start.ref << ' ' << p.start.seg << ' ' << p.start.t << ' '
@@ -408,6 +410,8 @@ bool Airport::load(const std::string& path) {
                     if (in >> u) s.use = u == 1 ? 1 : 0;
                     int g2 = -1;
                     if (in >> g2) s.gate2Id = g2;
+                    int bu = 0;
+                    if (in >> bu) s.bridgeUse = bu >= 0 && bu <= 2 ? bu : 0;
                 }
                 a.stands.push_back(s);
             }
@@ -806,7 +810,7 @@ Airport Airport::demo() {
     vpark("VP2", VP_GSE, rect(480, 358, 545, 400));
     vpark("VP3", VP_FUEL, rect(500, 220, 560, 268));
     vpark("VP4", VP_GSE, rect(968, 205, 1026, 247));    // equipment for the remote apron
-    vpark("VP5", VP_FUEL, rect(968, 256, 1000, 304));
+    vpark("VP5", VP_FUEL, rect(960, 256, 1000, 304));   // against the remote apron: the trucks drive out onto it
     ap.normalizeJoins();
     return ap;
 }
@@ -1022,6 +1026,20 @@ const char* boardingName(Boarding b) {
 
 const char* standClassName(int c) { return c == SC_JETWAY ? "JETWAY" : c == SC_CONTACT ? "CONTACT" : "REMOTE"; }
 
+const char* bridgeUseName(int u) {
+    return u == BU_DOM_INTL ? "DOMESTIC / INTERNATIONAL" : u == BU_DEP_DOWN ? "DEPARTURES BELOW, ARRIVALS ABOVE" : "DEPARTURES ABOVE, ARRIVALS BELOW";
+}
+
+char standCodeForSize(float width, float length) {
+    char best = 'A';
+    for (char c = 'A'; c <= 'F'; c++) {
+        float w, l;
+        standSizeForCode(c, w, l);
+        if (w <= width + 0.01f && l <= length + 0.01f) best = c;
+    }
+    return best;
+}
+
 const char* paxZoneName(PaxZone z) {
     switch (z) {
         case PaxZone::Secured: return "SECURED";
@@ -1216,6 +1234,332 @@ std::string itemProblem(const PolyArea& term, const Floor& f, const TermItem& it
     return "";
 }
 
+// ---------------------------------------------------------------- floor links
+
+int floorLinkPartner(const PolyArea& t, int floor, const TermItem& it, int other) {
+    int n = (int)t.floors.size();
+    if (!isFloorLink(it.type) || floor < 0 || floor >= n || other < 0 || other >= n) return -1;
+    if (other == floor + 1) {
+        const std::vector<TermItem>& up = t.floors[other].items;
+        int best = -1;
+        float bd = kFloorLinkReach;
+        for (size_t i = 0; i < up.size(); i++)
+            if (isFloorLink(up[i].type) && dist(up[i].pos, it.pos) < bd) { bd = dist(up[i].pos, it.pos); best = (int)i; }
+        return best;
+    }
+    if (other != floor - 1) return -1;
+    const std::vector<TermItem>& below = t.floors[other].items;
+    const std::vector<TermItem>& here = t.floors[floor].items;
+    int best = -1;
+    float bd = 1e9f;
+    for (size_t i = 0; i < below.size(); i++) {
+        if (!isFloorLink(below[i].type)) continue;
+        int up = floorLinkPartner(t, other, below[i], floor);
+        if (up >= 0 && here[up].id == it.id && dist(below[i].pos, it.pos) < bd) { bd = dist(below[i].pos, it.pos); best = (int)i; }
+    }
+    return best;
+}
+
+std::vector<std::pair<int, int>> floorLinkStack(const PolyArea& t, int floor, int itemId) {
+    std::vector<std::pair<int, int>> out;
+    int n = (int)t.floors.size();
+    if (floor < 0 || floor >= n) return out;
+    std::vector<std::pair<int, int>> open;   // (floor, item index)
+    for (size_t i = 0; i < t.floors[floor].items.size(); i++)
+        if (t.floors[floor].items[i].id == itemId) open.push_back({floor, (int)i});
+    if (open.empty()) return out;
+    if (!isFloorLink(t.floors[floor].items[open[0].second].type)) return {{floor, itemId}};
+    std::vector<std::pair<int, int>> seen;
+    while (!open.empty()) {
+        std::pair<int, int> e = open.back();
+        open.pop_back();
+        if (std::find(seen.begin(), seen.end(), e) != seen.end()) continue;
+        seen.push_back(e);
+        const TermItem& it = t.floors[e.first].items[e.second];
+        out.push_back({e.first, it.id});
+        if (e.first + 1 < n) {
+            int up = floorLinkPartner(t, e.first, it, e.first + 1);
+            if (up >= 0) open.push_back({e.first + 1, up});
+        }
+        if (e.first > 0) {   // everything below that reaches up to this end
+            const std::vector<TermItem>& below = t.floors[e.first - 1].items;
+            for (size_t i = 0; i < below.size(); i++)
+                if (isFloorLink(below[i].type) && floorLinkPartner(t, e.first - 1, below[i], e.first) == e.second) open.push_back({e.first - 1, (int)i});
+        }
+    }
+    return out;
+}
+
+bool floorLinkOrphan(const PolyArea& t, int floor, const TermItem& it) {
+    if (!isFloorLink(it.type) || t.floors.size() < 2) return false;
+    return floorLinkPartner(t, floor, it, floor + 1) < 0 && floorLinkPartner(t, floor, it, floor - 1) < 0;
+}
+
+int floorLinkTarget(const PolyArea& t, int floor) {
+    int n = (int)t.floors.size();
+    if (n < 2 || floor < 0 || floor >= n) return -1;
+    return floor + 1 < n ? floor + 1 : floor - 1;
+}
+
+std::string floorTitle(const PolyArea& t, int floor) {
+    std::string s = "F" + std::to_string(floor);
+    if (floor >= 0 && floor < (int)t.floors.size() && !t.floors[floor].label.empty()) s += " " + t.floors[floor].label;
+    return s;
+}
+
+// force: add the ends even when another new end close by already joins it (LINKFLOORS gives every
+// lonely end its own partner, also where several stand side by side)
+static int addEnds(Airport& ap, PolyArea& t, int floor, int itemId, std::vector<int>* floors, bool force) {
+    int n = (int)t.floors.size();
+    if (floor < 0 || floor >= n) return 0;
+    const TermItem* src = nullptr;
+    for (auto& it : t.floors[floor].items) if (it.id == itemId) src = &it;
+    if (!src || !isFloorLink(src->type) || n < 2 || (!force && !floorLinkOrphan(t, floor, *src))) return 0;
+    TermItem proto = *src;
+    std::vector<int> targets;
+    if (proto.type == ItemType::Elevator) {   // a lift shaft stops on every floor
+        for (int f = 0; f < n; f++) if (f != floor) targets.push_back(f);
+    } else targets.push_back(floorLinkTarget(t, floor));
+    int added = 0;
+    for (int f : targets) {
+        if (f < 0) continue;
+        bool taken = false;   // something already stands there
+        for (auto& o : t.floors[f].items) if (isFloorLink(o.type) && dist(o.pos, proto.pos) < 1.0f) taken = true;
+        if (taken) continue;
+        TermItem c = proto;
+        c.id = ap.newId();
+        for (int i = 0;; i++) {   // keep its name when that floor does not use it yet
+            c.name = i == 0 ? proto.name : std::string(itemCode(proto.type)) + std::to_string(i);
+            bool used = false;
+            for (auto& o : t.floors[f].items) if (o.name == c.name) used = true;
+            if (!used) break;
+        }
+        t.floors[f].items.push_back(c);
+        if (floors) floors->push_back(f);
+        added++;
+    }
+    return added;
+}
+
+int addFloorLinkEnds(Airport& ap, PolyArea& t, int floor, int itemId, std::vector<int>* floors) {
+    return addEnds(ap, t, floor, itemId, floors, false);
+}
+
+int addMissingFloorLinkEnds(Airport& ap, PolyArea& t) {
+    std::vector<std::pair<int, int>> orphans;   // found first: every one of them gets its own other end
+    for (size_t f = 0; f < t.floors.size(); f++)
+        for (auto& it : t.floors[f].items)
+            if (floorLinkOrphan(t, (int)f, it)) orphans.push_back({(int)f, it.id});
+    int added = 0;
+    for (auto& o : orphans) added += addEnds(ap, t, o.first, o.second, nullptr, true);
+    return added;
+}
+
+// ---------------------------------------------------------------- building a terminal interior
+
+bool snapOpening(const Floor& f, TermItem& it, bool autoFace) {
+    Vec2 q, al;
+    if (!itemOpening(it.type) || !nearestInnerWall(f, it.pos, q, al) || dist(q, it.pos) > 4.0f) return false;
+    Vec2 n = perp(al);
+    float sg = dot(Vec2{std::cos(it.rot), std::sin(it.rot)}, n) >= 0 ? 1.0f : -1.0f;
+    if (autoFace && (it.type == ItemType::Security || it.type == ItemType::ExitDoor)) {
+        // security is walked into the secured side, a one-way exit out of it
+        int za = (int)zoneAt(f, q + n * 3.0f), zb = (int)zoneAt(f, q - n * 3.0f);
+        if (za != zb) sg = ((za > zb) == (it.type == ItemType::Security)) ? 1.0f : -1.0f;
+    }
+    it.pos = q;
+    it.rot = std::atan2(n.y * sg, n.x * sg);
+    return true;
+}
+
+// A name for a new object: its code and the first free number. Gates are numbered through the whole
+// terminal (G1 upstairs and G1 downstairs would be two gates of one name).
+static std::string freeItemName(const PolyArea& t, int fi, ItemType type) {
+    bool wide = isGate(type);
+    for (int i = 1;; i++) {
+        std::string n = std::string(itemCode(type)) + std::to_string(i);
+        bool used = false;
+        for (int f = 0; f < (int)t.floors.size(); f++) {
+            if (f != fi && !wide) continue;
+            for (auto& o : t.floors[f].items) if (o.name == n && (f == fi || isGate(o.type))) used = true;
+        }
+        if (!used) return n;
+    }
+}
+
+int placeItem(Airport& ap, PolyArea& t, int fi, ItemType type, Vec2 at, float rot, std::string* why, std::vector<std::string>* notes) {
+    char b[256];
+    auto refuse = [&](const char* s) { if (why) *why = s; return -1; };
+    auto note = [&](const std::string& s) { if (notes) notes->push_back(s); };
+    if (t.floors.empty() || t.pts.size() < 3) return refuse("The terminal has no floor yet.");
+    fi = std::max(0, std::min(fi, (int)t.floors.size() - 1));
+    // two kinds of gate: jetway gates upstairs, ground gates on the ground floor
+    if (type == ItemType::Gate && (fi < 1 || fi > kJetwayMaxFloor))
+        return refuse(fi < 1 ? "A JETWAY GATE goes on floor 1 or 2, above the ground. Down here place a GROUND GATE (bus or walk) - or add a floor first."
+                             : "A JETWAY GATE goes on floor 1 or 2: a bridge does not reach higher.");
+    if (type == ItemType::BusGate && fi != 0) return refuse("A GROUND GATE goes on the ground floor (F0). Up here place a JETWAY GATE.");
+    Vec2 ipos = at, wallOut{0, 0};
+    float irot = rot;
+    if (itemOnWall(type)) {   // doors and gates jump into the nearest outer wall and face outwards
+        Vec2 q;
+        if (!nearestWall(t, at, q, wallOut) || dist(q, at) > 30.0f) {
+            snprintf(b, sizeof b, "%s goes into the outer wall: click near the red terminal outline.", itemName(type));
+            return refuse(b);
+        }
+        ipos = q;
+        irot = std::atan2(wallOut.y, wallOut.x);
+    } else if (!insideOrOn(at, t.pts)) {
+        snprintf(b, sizeof b, "%s must be placed inside the terminal boundary.", itemName(type));
+        return refuse(b);
+    } else if (itemOpening(type)) {   // doors and checkpoints go into an interior wall and make the opening in it
+        TermItem probe;
+        probe.type = type;
+        probe.pos = at;
+        probe.rot = rot;
+        if (snapOpening(t.floors[fi], probe, true)) { ipos = probe.pos; irot = probe.rot; }
+        else if (type == ItemType::Door || type == ItemType::ExitDoor) {
+            snprintf(b, sizeof b, "%s goes into an interior wall: draw the WALL first, then click on it.", itemName(type));
+            return refuse(b);
+        }
+    }
+    if (isFloorLink(type))   // its ends are added by themselves: one placed by hand on top of one would be a second stair
+        for (auto& o : t.floors[fi].items)
+            if (isFloorLink(o.type) && dist(o.pos, ipos) < 1.5f) {
+                snprintf(b, sizeof b, "%s already stands here%s. Stairs, escalators and lifts get their other end by themselves.", o.name.c_str(),
+                         floorLinkOrphan(t, fi, o) ? "" : " - it is the end of one that joins this floor to the next");
+                return refuse(b);
+            }
+    TermItem it;
+    it.id = ap.newId();
+    it.type = type;
+    it.pos = ipos;
+    it.rot = irot;
+    it.name = freeItemName(t, fi, type);
+    t.floors[fi].items.push_back(it);
+    if (isFloorLink(type)) {
+        // a stair, escalator or lift has an end on two floors: the other one comes with it
+        std::vector<int> fl;
+        addFloorLinkEnds(ap, t, fi, it.id, &fl);
+        std::string list;
+        for (int k : fl) list += (list.empty() ? "" : ", ") + floorTitle(t, k);
+        if (!fl.empty()) {
+            std::string s = "Its other end was added on " + list + " at the same spot. Both ends move, turn and erase together.";
+            int za = (int)zoneAt(t.floors[fi], ipos), zb = (int)zoneAt(t.floors[fl[0]], ipos);
+            bool zoned = false;   // the other floor has its passenger zones drawn already
+            for (auto& z : t.floors[fl[0]].zones) if (!isRoom(z.type)) zoned = true;
+            if (za != zb && zoned)
+                s += std::string("  WARNING: it joins the ") + paxZoneName((PaxZone)za) + " zone here to the " + paxZoneName((PaxZone)zb) +
+                     " zone there - both ends must be in the same kind of zone.";
+            else if (za != zb)
+                s += std::string("  No zone is drawn on ") + floorTitle(t, fl[0]) + " yet: its end must be in the " + paxZoneName((PaxZone)za) + " zone there too.";
+            note(s);
+        } else if (t.floors.size() < 2) note("It joins two floors: add a floor (+ ADD FLOOR), then type LINKFLOORS to give it its other end.");
+        else
+            for (int of : {fi - 1, fi + 1}) {
+                int p = floorLinkPartner(t, fi, it, of);
+                if (p >= 0) note("It is the other end of " + t.floors[of].items[p].name + " on " + floorTitle(t, of) + ": the floors are joined here.");
+            }
+    }
+    if (isGate(type)) {
+        // every gate gets a desk for the boarding-pass check, just inside and beside the door
+        Vec2 along = perp(wallOut);
+        for (float sg : {1.0f, -1.0f}) {
+            Vec2 dp = ipos - wallOut * 4.5f + along * (5.0f * sg);
+            if (!pointInPoly(dp, t.pts)) continue;
+            TermItem dk;
+            dk.id = ap.newId();
+            dk.type = ItemType::GateDesk;
+            dk.pos = dp;
+            dk.rot = std::atan2(-wallOut.y, -wallOut.x);
+            dk.name = freeItemName(t, fi, ItemType::GateDesk);
+            t.floors[fi].items.push_back(dk);
+            note("Gate desk " + dk.name + " added beside the gate (move or delete it like any object).");
+            break;
+        }
+    }
+    ap.resolve();
+    return it.id;
+}
+
+static PaxZone gateZone(const PolyArea& t, int fi, const TermItem& g);
+
+std::string linkStandToGate(Airport& ap, PolyArea& t, int fi, int gid, int sid, bool* changed) {
+    if (changed) *changed = false;
+    char b[256];
+    fi = std::max(0, std::min(fi, (int)t.floors.size() - 1));
+    const TermItem* g = nullptr;
+    if (!t.floors.empty())
+        for (auto& it : t.floors[fi].items) if (it.id == gid) g = &it;
+    Stand* st = ap.findStand(sid);
+    if (!g || !st || !isGate(g->type)) return "Click a gate on this floor first (jetway gate upstairs, ground gate downstairs).";
+    std::string gname = g->name, sname = st->name;
+    bool jet = g->type == ItemType::Gate;
+    if (st->gateId == gid || st->gate2Id == gid) {   // linked already: unlink
+        if (st->gate2Id == gid) st->gate2Id = -1;
+        else if (st->gate2Id >= 0) { st->gateId = st->gate2Id; st->gate2Id = -1; }
+        else {
+            st->gateId = -1;
+            if (st->boarding == Boarding::Jetway) st->boarding = Boarding::StairCar;
+        }
+        ap.resolve();
+        if (changed) *changed = true;
+        return "Stand " + sname + " no longer belongs to gate " + gname + ".";
+    }
+    float gap = standTerminalGap(*st, t);
+    if (jet) {
+        if (fi < 1 || fi > kJetwayMaxFloor) {
+            snprintf(b, sizeof b, "Gate %s is on floor %d: a jetway works from floor 1 or 2 only.", gname.c_str(), fi);
+            return b;
+        }
+        if (gap > kJetwayMaxGap) {
+            snprintf(b, sizeof b, "Stand %s is %.1f m from the terminal - a jetway reaches at most %.0f m. Link it to a GROUND GATE (apron bus) or move the stand.",
+                     sname.c_str(), gap, kJetwayMaxGap);
+            return b;
+        }
+        for (auto& sd : ap.stands) {   // one bridge per gate
+            if (sd.id == sid) continue;
+            if (sd.gate2Id == gid) sd.gate2Id = -1;
+            if (sd.gateId == gid && sd.boarding == Boarding::Jetway) {
+                if (sd.gate2Id >= 0) { sd.gateId = sd.gate2Id; sd.gate2Id = -1; }
+                else { sd.boarding = Boarding::StairCar; sd.gateId = -1; }
+            }
+        }
+        st = ap.findStand(sid);
+        const PolyArea* t1 = nullptr;
+        int f1 = 0;
+        const TermItem* g1 = st->boarding == Boarding::Jetway ? ap.findGate(st->gateId, &t1, &f1) : nullptr;
+        if (g1 && t1 == &t && f1 != fi) {
+            st->gate2Id = gid;
+            // what the two gates are for: one in an international zone and one outside it make a
+            // domestic / international bridge, otherwise departures board above and arrivals come in below
+            bool i1 = gateZone(t, f1, *g1) == PaxZone::Intl, i2 = gateZone(t, fi, *g) == PaxZone::Intl;
+            st->bridgeUse = i1 != i2 ? BU_DOM_INTL : BU_DEP_UP;
+            if (st->bridgeUse == BU_DOM_INTL)
+                snprintf(b, sizeof b, "The bridge of stand %s now serves two floors: domestic flights use F%d, international ones F%d. Select the stand to change that.",
+                         sname.c_str(), i1 ? fi : f1, i1 ? f1 : fi);
+            else
+                snprintf(b, sizeof b, "The bridge of stand %s now serves two floors: passengers board from F%d and arrive on F%d. Select the stand to swap or make it domestic / international.",
+                         sname.c_str(), std::max(fi, f1), std::min(fi, f1));
+        } else {
+            st->boarding = Boarding::Jetway;
+            st->gateId = gid;
+            st->gate2Id = -1;
+            snprintf(b, sizeof b, "Jetway built: gate %s -> stand %s (%.1f m away). A jetway gate on the other upper floor can be linked to the same stand.", gname.c_str(), sname.c_str(), gap);
+        }
+    } else {
+        bool walk = gap <= kJetwayMaxGap;
+        st->gate2Id = -1;
+        if (!walk) st->boarding = Boarding::Bus;
+        else if (st->boarding == Boarding::Bus || st->boarding == Boarding::Jetway) st->boarding = Boarding::StairCar;
+        st->gateId = gid;
+        if (walk) snprintf(b, sizeof b, "Stand %s -> ground gate %s: the stand lies at the terminal, passengers walk out to the aircraft.", sname.c_str(), gname.c_str());
+        else snprintf(b, sizeof b, "Stand %s -> ground gate %s: remote stand, %.0f m from the terminal - passengers go by apron bus.", sname.c_str(), gname.c_str(), gap);
+    }
+    ap.resolve();
+    if (changed) *changed = true;
+    return b;
+}
+
 void shiftTerminalContents(PolyArea& term, Vec2 d) {
     for (auto& f : term.floors) {
         for (auto& z : f.zones) for (auto& p : z.pts) p += d;
@@ -1259,15 +1603,31 @@ float Airport::standGap(const Stand& s) const {
     return best;
 }
 
-const TermItem* Airport::gateOfStand(const Stand& s, const PolyArea** term, int* floorIdx, bool arriving) const {
+// The zone a gate opens into (the floor just inside it).
+static PaxZone gateZone(const PolyArea& t, int fi, const TermItem& g) {
+    Vec2 q = g.pos, o = {std::cos(g.rot), std::sin(g.rot)};
+    nearestWall(t, g.pos, q, o);
+    return zoneAt(t.floors[fi], q - o * 2.0f);
+}
+
+const TermItem* Airport::gateOfStand(const Stand& s, const PolyArea** term, int* floorIdx, bool arriving, int intl) const {
     const PolyArea* t1 = nullptr;
     int f1 = 0;
     if (const TermItem* g = findGate(s.gateId, &t1, &f1)) {
-        // a bridge to two floors: board from the upper gate, arrive through the lower one
+        // a bridge to two floors: which gate, by what the stand's bridge is set to (BridgeUse)
         const PolyArea* t2 = nullptr;
         int f2 = 0;
         const TermItem* g2 = s.boarding == Boarding::Jetway ? findGate(s.gate2Id, &t2, &f2) : nullptr;
-        if (g2 && ((f2 < f1) == arriving)) { g = g2; t1 = t2; f1 = f2; }
+        bool second = false;
+        if (g2 && s.bridgeUse == BU_DOM_INTL) {
+            bool i2 = gateZone(*t2, f2, *g2) == PaxZone::Intl, i1 = gateZone(*t1, f1, *g) == PaxZone::Intl;
+            second = intl == 1 ? (i2 && !i1) : (i1 && !i2);
+        } else if (g2) {
+            bool upper2 = f2 > f1;   // is the second gate the upper one?
+            bool wantUpper = (s.bridgeUse == BU_DEP_DOWN) == arriving;
+            second = upper2 == wantUpper;
+        }
+        if (second) { g = g2; t1 = t2; f1 = f2; }
         if (term) *term = t1;
         if (floorIdx) *floorIdx = f1;
         return g;
@@ -1298,9 +1658,31 @@ PaxZone Airport::standZone(const Stand& s) const {
     int fi = 0;
     const TermItem* g = gateOfStand(s, &t, &fi);
     if (!g || !t) return PaxZone::Free;
-    Vec2 q = g->pos, o = {std::cos(g->rot), std::sin(g->rot)};
-    nearestWall(*t, g->pos, q, o);
-    return zoneAt(t->floors[fi], q - o * 2.0f);
+    return gateZone(*t, fi, *g);
+}
+
+int Airport::standServes(const Stand& s) const {
+    const PolyArea* t = nullptr;
+    int fi = 0;
+    const TermItem* g = gateOfStand(s, &t, &fi);
+    if (!g || !t) return 0;
+    int m = gateZone(*t, fi, *g) == PaxZone::Intl ? 2 : 1;
+    if (s.boarding == Boarding::Jetway && s.bridgeUse == BU_DOM_INTL && bridgeProblem(s).empty()) m = 3;
+    return m;
+}
+
+std::string Airport::bridgeProblem(const Stand& s) const {
+    if (s.boarding != Boarding::Jetway || s.gate2Id < 0 || s.bridgeUse != BU_DOM_INTL) return "";
+    const PolyArea *t1 = nullptr, *t2 = nullptr;
+    int f1 = 0, f2 = 0;
+    const TermItem* g1 = findGate(s.gateId, &t1, &f1);
+    const TermItem* g2 = findGate(s.gate2Id, &t2, &f2);
+    if (!g1 || !g2) return "";
+    bool i1 = gateZone(*t1, f1, *g1) == PaxZone::Intl, i2 = gateZone(*t2, f2, *g2) == PaxZone::Intl;
+    if (i1 == i2)
+        return std::string("DOMESTIC / INTERNATIONAL NEEDS ONE GATE IN AN INTERNATIONAL ZONE AND ONE OUTSIDE IT - BOTH ") + g1->name + " AND " + g2->name +
+               (i1 ? " ARE INTERNATIONAL" : " ARE DOMESTIC");
+    return "";
 }
 
 int Airport::standsOfGate(int gateId, std::string* names) const {

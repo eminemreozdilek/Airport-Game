@@ -1,5 +1,7 @@
 # Build output, saved airports (bin/saves), shader error log
 bin/
+# Test objects (tests/Makefile)
+build/
 
 # Downloaded by setup.bat, pinned in requirements.txt
 tools/

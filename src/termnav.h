@@ -63,6 +63,7 @@ struct NavLink {
     Vec2 a, b;
     float time = 10;
     bool oneWay = false;
+    std::string name;                     // the object's name, for messages
 };
 
 struct NavPortal {
@@ -90,7 +91,11 @@ struct NavRoom {
     std::vector<int> cells;
     std::string problem;                  // empty = fine
 };
-struct NavIssue { int floor; Vec2 at; std::string text; };
+// What a design problem is about. The text says what is wrong and, after "DO THIS:", what to build.
+enum { NI_OTHER = 0, NI_FLOORLINK, NI_LEAK, NI_GATE_IN, NI_GATE_OUT, NI_GATE_BELT, NI_ROOM, NI_QUEUE, NI_NODOOR };
+struct NavIssue { int floor; Vec2 at; std::string text; int kind = NI_OTHER; int item = -1; };
+// A stair, escalator or lift that joins no other floor.
+struct NavOrphan { int floor = 0, item = 0; Vec2 pos; std::string name; ItemType type = ItemType::Stairs; int target = -1; };
 
 enum { NF_WALL = 1, NF_SOLID = 2, NF_LANE = 4, NF_DOOR = 8, NF_BLOCK = 7 };
 
@@ -98,6 +103,7 @@ struct NavFloor {
     int w = 0, h = 0;
     Vec2 org;
     float base = 0;
+    std::string title;                    // "F1 DEPARTURES"
     std::vector<unsigned char> flag, zone;
     std::vector<short> region, room;
     int regions = 0, regBase = 0;
@@ -123,16 +129,30 @@ public:
     std::vector<NavDoor> doors;
     std::vector<NavBelt> belts;
     std::vector<NavRoom> rooms;
-    std::vector<NavIssue> issues;
+    std::vector<NavIssue> issues;         // the floor links first, then leaks, gates, rooms
+    std::vector<NavOrphan> orphans;       // stairs, escalators and lifts without their other end
     int secLeaks = 0;                     // issues that are leaks into the secured / international zone
+    // per region (regBase + region of its floor): its floor, and the passenger zones it covers (bit 1 << PaxZone)
+    std::vector<int> regFloor;
+    std::vector<unsigned char> regZones;
 
     const NavGate* gate(int itemId) const;
     const NavRoom* roomAt(int floor, Vec2 p) const;
     int regionAt(int floor, Vec2 p) const;                 // -1 = not walkable
+    int regionCount() const { return (int)regFloor.size(); }
     Vec2 freeNear(int floor, Vec2 p, float maxR = 5) const;
     bool los(int floor, Vec2 a, Vec2 b) const;
     // Can someone starting in regFrom get to regTo, using checkpoints and links?
     bool reach(int regFrom, int regTo) const;
+    // Grows a set of regions (flags per region) by everything reached through checkpoints and links;
+    // backward = by everything from which the set is reached.
+    void closure(std::vector<char>& set, bool backward) const;
+    // Why nobody gets from the regions `from` to the regions `to`, and what to build so that they do:
+    // "ON F0 GROUND NO ONE-WAY EXIT LEADS ... DO THIS: ...". Empty = they do get there.
+    // at / atFloor, when given, get the spot where the fix belongs (atFloor -1 = no single spot).
+    std::string whyNot(const std::vector<int>& from, const std::vector<int>& to, Vec2* at = nullptr, int* atFloor = nullptr) const;
+    // The same for one passenger: from a point to the target of a field.
+    std::string whyNoRoute(int floor, Vec2 from, int field) const;
 
     // A field holds the walking distance from every cell of a floor to one target.
     int field(int floor, Vec2 target) const;

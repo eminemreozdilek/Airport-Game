@@ -4,6 +4,8 @@
 #include "geom.h"
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <utility>
 
 enum class EntType { None, Runway, Taxiway, TaxiPath, Apron, Stand, Terminal, FreeZone, Road, VehiclePark };
 
@@ -156,6 +158,15 @@ const char* boardingName(Boarding b);
 constexpr float kJetwayMaxGap = 10.0f;  // a jetway (or a walk to the gate) needs the stand within 10 m of the terminal
 // What a stand offers an airline, best first. The fee an airline pays depends on it.
 enum StandClass { SC_JETWAY = 0, SC_CONTACT = 1, SC_REMOTE = 2 };
+// A bridge that reaches jetway gates on two floors: what each gate is for.
+//   BU_DEP_UP    departing passengers board from the upper gate, arriving ones come in at the lower
+//   BU_DEP_DOWN  the other way round: boarding below, arrivals above
+//   BU_DOM_INTL  domestic flights use the gate outside the international zone, international flights
+//                the one inside it - both ways each (the stand takes both kinds of flight)
+enum BridgeUse { BU_DEP_UP = 0, BU_DEP_DOWN = 1, BU_DOM_INTL = 2 };
+const char* bridgeUseName(int u);
+// The largest ICAO code letter whose standard stand fits into this size.
+char standCodeForSize(float width, float length);
 const char* standClassName(int c);
 
 // A parking area inside an apron. Always a rectangle, freely rotatable, holds one aircraft.
@@ -171,6 +182,7 @@ struct Stand {
     Boarding boarding = Boarding::StairCar;
     int gateId = -1;       // the gate its passengers use: the bridge's jetway gate or a ground gate (-1 = nearest ground gate)
     int gate2Id = -1;      // jetway stands: a second jetway gate on another floor that the same bridge serves
+    int bridgeUse = BU_DEP_UP;   // ... and what the two gates are for (BridgeUse)
     int use = 0;           // 0 = airline flights (contracts), 1 = general aviation parking
 
     Vec2 nose() const { return {std::cos(rot), std::sin(rot)}; }
@@ -178,6 +190,10 @@ struct Stand {
     Vec2 entrance() const { return pos - nose() * (length * 0.5f); }   // where taxi paths attach
     Vec2 stopPoint() const { return pos + nose() * (length * 0.30f); } // nose-wheel stop
     Vec2 door() const { return pos + nose() * (length * 0.24f) + side() * (width * 0.05f); }  // front-left door
+    // Where the middle of a parked aircraft of length acL is: it stops with its nose at the stop line
+    // near the front of the stand, so a short aircraft on a long stand is still close to the terminal.
+    Vec2 parkPos(float acL) const { return pos + nose() * std::max(0.0f, length * 0.5f - 1.0f - acL * 0.5f); }
+    Vec2 front() const { return pos + nose() * (length * 0.5f); }
     float heading() const { return headingOf(nose()); }
     void corners(Vec2 out[4]) const;  // rear-left, front-left, front-right, rear-right
     int cls() const { return boarding == Boarding::Jetway ? SC_JETWAY : boarding == Boarding::Bus ? SC_REMOTE : SC_CONTACT; }
@@ -243,9 +259,15 @@ struct Airport {
     // Looks a gate (or bus gate) up in every terminal / floor.
     const TermItem* findGate(int gateId, const PolyArea** term = nullptr, int* floorIdx = nullptr) const;
     // The gate the passengers of a stand use: the linked one, else the nearest ground gate.
-    // A bridge that serves two floors: departing passengers board from the upper gate, arriving
-    // ones (arriving = true) leave through the lower one.
-    const TermItem* gateOfStand(const Stand& s, const PolyArea** term = nullptr, int* floorIdx = nullptr, bool arriving = false) const;
+    // A bridge that serves two floors (see BridgeUse): which of its gates depends on whether the
+    // passengers arrive or depart, and - for BU_DOM_INTL - on intl (1 international, 0 domestic,
+    // -1 not known: the domestic gate).
+    const TermItem* gateOfStand(const Stand& s, const PolyArea** term = nullptr, int* floorIdx = nullptr, bool arriving = false, int intl = -1) const;
+    // What flights a stand takes, by its gate(s): 1 = domestic, 2 = international, 3 = both (a bridge
+    // to a domestic and an international gate), 0 = neither (no gate).
+    int standServes(const Stand& s) const;
+    // A two-floor bridge set to domestic / international whose gates are not one of each: the reason.
+    std::string bridgeProblem(const Stand& s) const;
     // Smallest gap between a stand and any terminal (1e9 = no terminal).
     float standGap(const Stand& s) const;
     // Passenger zone a stand belongs to (the zone its gate opens into).
@@ -278,3 +300,46 @@ struct Airport {
 
     static Airport demo();
 };
+
+// ---------------------------------------------------------------- floor links
+// Stairs, escalators and lifts join two floors. In the data each floor holds its own end: an object
+// on one floor and one of these on the next floor up, within kFloorLinkReach of each other, are the
+// two ends of one escalator. An end without the other one joins nothing. The editor places, moves,
+// turns and erases the ends of a stack together; the walking grid (termnav) uses the same rule.
+constexpr float kFloorLinkReach = 10.0f;
+inline bool isFloorLink(ItemType t) { return t == ItemType::Stairs || t == ItemType::Escalator || t == ItemType::Elevator; }
+// The end on floor `other` (floor + 1 or floor - 1) that the floor link `it` on `floor` is joined to,
+// as an index into that floor's items; -1 = none. Up: the nearest floor link within reach.
+// Down: a floor link below that reaches up to `it`.
+int floorLinkPartner(const PolyArea& t, int floor, const TermItem& it, int other);
+// Every end of the stack the floor link itemId on `floor` belongs to, itself included: (floor, item id).
+std::vector<std::pair<int, int>> floorLinkStack(const PolyArea& t, int floor, int itemId);
+// A floor link that joins no other floor (in a terminal with more than one floor).
+bool floorLinkOrphan(const PolyArea& t, int floor, const TermItem& it);
+// The floor where the missing end of an orphan on `floor` belongs: the floor above, on the top floor
+// the one below; -1 = the terminal has one floor.
+int floorLinkTarget(const PolyArea& t, int floor);
+// Gives an orphan floor link its other end: the same object at the same spot on floorLinkTarget()
+// (a lift: on every floor of its shaft). Returns how many ends were added; `floors` gets their floors.
+int addFloorLinkEnds(Airport& ap, PolyArea& t, int floor, int itemId, std::vector<int>* floors = nullptr);
+// Every orphan floor link of the terminal gets its other end. Returns how many ends were added.
+int addMissingFloorLinkEnds(Airport& ap, PolyArea& t);
+// "F1 DEPARTURES"
+std::string floorTitle(const PolyArea& t, int floor);
+
+// ---------------------------------------------------------------- building a terminal interior
+// What the editor does when an object is placed or a stand is linked, as plain functions: the
+// editor calls them for every click, the tests call them to build airports.
+// Puts a door or checkpoint into the nearest interior wall (within 4 m), square to it. autoFace: a
+// security lane turns its front into the secured zone, a one-way exit out of it.
+bool snapOpening(const Floor& f, TermItem& it, bool autoFace);
+// Places an object like the OBJECTS palette: entrances and gates jump into the outer wall, doors
+// and checkpoints into an interior wall, a gate gets its gate desk, a stair / escalator / lift its
+// other end. Returns the new object's id, or -1 when it cannot go there (`why` says why). `notes`
+// gets what else was done, one line each.
+int placeItem(Airport& ap, PolyArea& t, int floor, ItemType type, Vec2 at, float rot, std::string* why = nullptr,
+              std::vector<std::string>* notes = nullptr);
+// Links a stand to a gate of floor `floor`: a jetway gate builds a bridge (the stand within 10 m of
+// the terminal), a ground gate takes the passengers on foot or by apron bus; linked already = unlink.
+// Returns what happened; `changed` = the airport was changed (false: refused, the text says why).
+std::string linkStandToGate(Airport& ap, PolyArea& t, int floor, int gateId, int standId, bool* changed = nullptr);

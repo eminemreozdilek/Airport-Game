@@ -111,6 +111,7 @@ void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
             int conf = 0, down = 0;
             std::string prob = sim->offerProblem((int)i, &conf, &down);
             Rectangle row = {x - 4.0f * U, y - 1.0f * U, body.width + 4.0f * U, lh};
+            uiNote(TextFormat("OFFER %d", (int)i), {row.x + 4.0f * U, row.y, 360.0f * U, row.height});   // the part left of the - / + buttons
             float sx = x + cx[9] * U;
             Rectangle rShift = {sx - 2.0f * U, y - 1.0f * U, 72.0f * U, lh};
             bool hov = hit(row, mp), can = o.active || prob.empty();

@@ -45,7 +45,7 @@ MenuAction MainMenu::frame(bool canResume, bool canLoad) {
     DrawRectangleRec({0, H - 16.0f * U, W, 16.0f * U}, cDosBlue);
     txt("Up/Down = select    Enter = open    mouse = click", 6.0f * U, H - 13.0f * U, WHITE);
 
-    float pw = 330.0f * U, ph = 278.0f * U;
+    float pw = 330.0f * U, ph = 304.0f * U;
     float px = 40.0f * U, py = fmaxf(30.0f * U, H * 0.5f - ph * 0.5f);
     DrawRectangleRec({px + 6.0f * U, py + 6.0f * U, pw, ph}, Fade(BLACK, 0.6f));  // drop shadow
     DrawRectangleRec({px, py, pw, ph}, cDosBlue);
@@ -64,6 +64,7 @@ MenuAction MainMenu::frame(bool canResume, bool canLoad) {
     std::vector<Item> items = {
         {"RESUME DESIGN", "back to the airport you are working on", MenuAction::Resume, canResume},
         {"TUTORIAL", "build a small airport step by step - start here", MenuAction::Tutorial, true},
+        {"TUTORIAL 2: FULL AIRPORT", "2 runways, 4 jetway stands, 3 floors, 4 remote stands - then fill it with flights", MenuAction::Tutorial2, true},
         {"NEW AIRPORT", "start from an empty design map", MenuAction::New, true},
         {"LOAD AIRPORT", "open the saved airport", MenuAction::Load, canLoad},
         {"DEMO AIRPORT", "explore a ready-made layout", MenuAction::Demo, true},
@@ -91,6 +92,7 @@ MenuAction MainMenu::frame(bool canResume, bool canLoad) {
     for (int i = 0; i < n; i++) {
         Rectangle r = {x, y, bw, bh};
         const Item& it = items[i];
+        uiNote(it.label, r);
         bool over = it.enabled && CheckCollisionPointRec(m, r);
         if (over && (md.x != 0 || md.y != 0)) hot = i;
         bool sel = hot == i && it.enabled;

@@ -1,6 +1,7 @@
 // cad_guide.cpp - the step-by-step design guide (F2). It reads the current airport, ticks
 // off what is already there and explains how to draw the next missing thing.
 #include "cad.h"
+#include "sim.h"
 #include "termnav.h"
 #include "ui.h"
 #include <string>
@@ -17,10 +18,12 @@ struct Step {
 
 void CadEditor::drawGuide() {
     // ---- look at what exists
-    int standsNoApron = 0, standsNoPath = 0, openEnds = 0, runwayLinks = 0, busStands = 0, jetways = 0;
+    int standsNoApron = 0, standsNoPath = 0, openEnds = 0, runwayLinks = 0, busStands = 0, jetways = 0, standsNoGate = 0, bridgeBad = 0;
     for (auto& s : ap->stands) {
         if (s.apronId < 0) standsNoApron++;
         if (s.boarding == Boarding::Bus) busStands++;
+        if (s.use == 0 && !ap->gateOfStand(s)) standsNoGate++;   // its passengers have no gate to use
+        if (!ap->bridgeProblem(s).empty()) bridgeBad++;
         if (s.boarding == Boarding::Jetway) jetways++;
         bool linked = false;
         for (auto& p : ap->paths)
@@ -35,8 +38,8 @@ void CadEditor::drawGuide() {
     }
     int floors = 0, secured = 0, problems = 0, busGates = ap->busGateCount();
     int count[(int)ItemType::Count] = {0};
-    int belts = 0, walls = 0, qlines = 0, rooms = 0, leaks = 0, gatesNoStand = 0;
-    std::string firstIssue;
+    int belts = 0, walls = 0, qlines = 0, rooms = 0, leaks = 0, gatesNoStand = 0, multiFloor = 0, floorLinkIssues = 0;
+    std::string firstIssue, floorIssue;
     for (auto& t : ap->terminals) {
         floors += (int)t.floors.size();
         for (auto& f : t.floors) {
@@ -62,6 +65,15 @@ void CadEditor::drawGuide() {
         leaks += nav.secLeaks;
         problems += (int)nav.issues.size();
         if (firstIssue.empty() && !nav.issues.empty()) firstIssue = nav.issues[0].text;
+        if (t.floors.size() > 1) multiFloor++;
+        // the floors are joined: no stair without its other end, and no gate cut off from the entrances
+        for (auto& is : nav.issues) {
+            bool cutOff = (is.kind == NI_GATE_IN || is.kind == NI_GATE_OUT || is.kind == NI_GATE_BELT) && is.text.find("NOT JOINED") != std::string::npos;
+            if (is.kind == NI_FLOORLINK || cutOff || (is.kind != NI_ROOM && is.text.find("NOTHING JOINS") != std::string::npos)) {
+                floorLinkIssues++;
+                if (floorIssue.empty()) floorIssue = is.text;
+            }
+        }
     }
     // a long text cut into lines that fit the panel
     auto wrap = [](const std::string& s, std::vector<std::string>& out) {
@@ -106,6 +118,13 @@ void CadEditor::drawGuide() {
                      {"Select the terminal, click", "EDIT FLOORS / INTERIOR. F0 = ground",
                       "floor (GROUND GATES, arrivals). Add F1", "or F2 for JETWAY GATES (departures).",
                       "Draw a SECURED ZONE, then an INTL ZONE", "inside it. The rest is the FREE zone."}});
+    if (multiFloor) {
+        std::vector<std::string> how = {"STAIRS, ESCALATORS and LIFTS join the", "floors. Each has one end on each floor,",
+                                        "at the same spot: placing one adds its", "other end on the next floor by itself.",
+                                        "Type LINKFLOORS to give every lonely", "end its partner. Both ends must stand", "in the same kind of zone."};
+        if (!floorIssue.empty()) wrap("Now: " + floorIssue, how);
+        steps.push_back({"FLOORS JOINED (STAIRS + LIFTS)", floorLinkIssues == 0, false, how});
+    }
     steps.push_back({"WALLS ROUND THE SECURED ZONE", secured > 0 && walls > 0 && has(ItemType::Security) && leaks == 0, false,
                      {"A zone is only a name: people walk", "wherever no WALL stops them. Draw WALLs",
                       "along the secured border (and the intl", "border). SECURITY LANEs, PASSPORT BOOTHs",
@@ -125,16 +144,26 @@ void CadEditor::drawGuide() {
                      {"BAGGAGE CLAIM belts stand inside the", "secured zone. A ONE-WAY EXIT in its wall",
                       "lets arrivals out to the free zone and", "nobody back in. PASSPORT BOOTH for intl",
                       "arrivals, an ENTRANCE to leave through."}});
-    steps.push_back({"BOARDING: JETWAY / BUS / STAIRS", !ap->stands.empty() && (jetways > 0 || busGates > 0) && !(busStands > 0 && busGates == 0) && gatesNoStand == 0, false,
+    steps.push_back({"BOARDING: JETWAY / BUS / STAIRS", !ap->stands.empty() && (jetways > 0 || busGates > 0) && !(busStands > 0 && busGates == 0) && gatesNoStand == 0 && standsNoGate == 0 && bridgeBad == 0, false,
                      {"Every gate serves at least one stand.", "JETWAY GATE (floor 1 or 2): tool JETWAY,",
                       "click the gate, then a stand within 10 m.", "A gate on another floor may share that",
                       "bridge: board upstairs, arrive below.", "GROUND GATE (floor 0): GATE > STANDS,",
                       "click the gate, then its stands - near", "ones on foot, far ones by apron bus.",
                       "International flights need a gate", "inside the INTL zone.",
-                      gatesNoStand ? TextFormat("Now: %d gate(s) serve no stand", gatesNoStand) : ""}});
-    steps.push_back({"SERVICE ROADS + VEHICLE PARKING", !ap->roads.empty() && anyVP, false,
-                     {"SERVICE ROAD: polyline along the apron", "edge from bus gate to remote stands.",
-                      "VEHICLE PARK: area for GSE, FUEL TRUCKS", "or BUSES (KIND G / F / B)."}});
+                      gatesNoStand ? TextFormat("Now: %d gate(s) serve no stand", gatesNoStand) : "",
+                      standsNoGate ? TextFormat("Now: %d stand(s) have no gate: a remote", standsNoGate) : "",
+                      standsNoGate ? "stand needs a GROUND GATE on floor 0." : "",
+                      bridgeBad ? TextFormat("Now: %d bridge(s) set DOMESTIC / INTL", bridgeBad) : "",
+                      bridgeBad ? "without one gate in each zone." : ""}});
+    {
+        // vehicles drive on aprons, in their parks and on service roads only: can they reach every stand?
+        std::string reach = anyVP ? vehicleReachProblem(*ap) : std::string();
+        std::vector<std::string> how = {"VEHICLE PARK: area for GSE, FUEL TRUCKS", "or BUSES (KIND G / F / B), on the apron",
+                                        "or next to it. Vehicles drive on aprons,", "in their parks and on SERVICE ROADS",
+                                        "only: a road joins a park or a remote", "apron that does not touch the others."};
+        if (!reach.empty()) wrap("Now: " + reach, how);
+        steps.push_back({"VEHICLE PARKS + SERVICE ROADS", anyVP && reach.empty(), false, how});
+    }
     steps.push_back({"ROOMS: OFFICE, WC, SHOP, CAFE", rooms > 0, true,
                      {"Close a space with WALLs, put a DOOR", "into one, pick a use under ROOMS in the",
                       "palette and click inside. Shops and cafes", "are fitted out by their tenants, who",

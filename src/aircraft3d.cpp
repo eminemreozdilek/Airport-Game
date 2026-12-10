@@ -224,7 +224,9 @@ bool toMesh(const MB& M, float zOff, Mesh& outMesh) {
         mesh.texcoords[2 * i + 1] = 0;
     }
     for (size_t i = 0; i < tc * 3; i++) mesh.indices[i] = (unsigned short)M.t[i];
-    UploadMesh(&mesh, false);
+    // without a window (the tests run the operations headless; they only need the door position)
+    // there is no GPU to send the mesh to
+    if (IsWindowReady()) UploadMesh(&mesh, false);
     outMesh = mesh;
     return true;
 }

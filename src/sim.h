@@ -187,7 +187,36 @@ struct SimVehicle {
     float pause = 0;
     bool atPause = false;
     bool working = false;        // beacon on
+    std::vector<unsigned char> anchor;   // per path point: 1 = a fixed point (stop, way into a stand, home): the way is planned up to it
+    float bayFront = 4, bayBack = 6;     // its parking bay: how far it reaches ahead of / behind home (it leaves forwards, backs in)
+    float revFrom = 1e9f;        // from here on along the path it drives backwards (backing into its bay)
+    float blocked = 0;           // seconds it has stood behind another vehicle
+    int blockedBy = -1;          // ... that one (index into the vehicles)
+    float ghost = 0;             // seconds left in which it no longer waits for other vehicles (a deadlock is broken)
+    Vec2 stopAt;                 // the bus: its place at the bus gate
+    bool hasStop = false;
 };
+
+// Where ground vehicles may drive (sim_drive.cpp): the aprons, the vehicle parks and the service
+// roads, as a grid of 3 m cells - never a building, a runway or a stand other than the one they
+// serve. route() finds the way around the boxes in `avoid` (vehicles standing still).
+struct GroundBox;
+struct DriveGrid {
+    float cell = 3.0f;
+    Vec2 org;
+    int w = 0, h = 0;
+    std::vector<unsigned char> flag;   // 1 = vehicles may drive here
+    std::vector<short> stand;          // the stand a cell belongs to (-1 none): only for that stand's vehicles
+    void build(const Airport& ap);
+    int cellAt(Vec2 p) const;
+    Vec2 centre(int c) const;
+    bool open(int c, int standA, int standB, const std::vector<unsigned char>* blocked = nullptr) const;
+    bool route(Vec2 from, Vec2 to, int standA, int standB, const std::vector<GroundBox>& avoid, std::vector<Vec2>& out) const;
+    bool reach(Vec2 from, Vec2 to, int standA, int standB) const;
+};
+// Stands the service vehicles cannot drive to from their vehicle park on aprons and service roads,
+// and what to do about it. Empty = every stand is reached (or there is nothing to check).
+std::string vehicleReachProblem(const Airport& ap);
 
 enum Role { R_PAX = 0, R_BUSINESS, R_AGENT, R_SECURITY, R_POLICE, R_CREW, R_PILOT, R_RAMP, R_FUEL, R_STAFF };
 
@@ -202,6 +231,20 @@ struct SimPerson {
     bool seated = false;
     int pax = -1;                // a passenger inside a terminal: the handle for Sim::paxInfo
 };
+
+// What takes up space on the ground (sim_clear.cpp): oriented boxes, c = centre, ax = unit vector
+// along the length, hl / hw = half length / half width.
+struct GroundBox { Vec2 c, ax; float hl, hw; };
+bool boxesOverlap(const GroundBox& a, const GroundBox& b);
+// An aircraft: fuselage, wings, tailplane. grow = a safety margin added all round.
+void aircraftBoxes(const AircraftInfo* ac, Vec2 pos, float rot, std::vector<GroundBox>& out, float grow = 0);
+void vehicleBoxes(const SimVehicle& v, std::vector<GroundBox>& out, float grow = 0);
+// Two things in each other's space right now: indexes into flights or vehicles.
+struct GroundOverlap { int a = -1, b = -1; bool vehA = false, vehB = false; Vec2 at; std::string text; };
+
+// The apron bus at a stand stops beside the foot of the stairs, this far ahead of the door: clear of
+// the lane the stair truck comes in by.
+constexpr float kBusAhead = 8.5f;
 
 // Jetway geometry of a stand (shared by the 3D view and the passenger paths).
 struct JetGeom { bool ok = false; Vec2 gate, out, rotunda, cab, door; float hGate = 0, hDoor = 3.4f; };
@@ -296,12 +339,18 @@ public:
     static std::string hhmm(double t);
     std::string dump() const;             // every flight in one line, for the self-test
     int vehiclesFree(int kind) const;
+    // Aircraft and vehicles that are in each other's space right now (sim_clear.cpp). A vehicle at
+    // work at its own aircraft does not count.
+    void overlaps(std::vector<GroundOverlap>& out, bool withVehicles = true) const;
 
     // passengers inside the terminals
     int secBreaches = 0;                  // boarded without a security check
     int borderBreaches = 0;               // crossed the border without passport control
     int missedPax = 0;                    // left behind by their flight
     int trapped = 0;                      // found no way to where they had to go
+    int offroad = 0;                      // vehicle trips that found no way on aprons and roads (drove over the grass)
+    std::string offroadWhy;               // ... the last one: where to
+    std::string separationWarning() const;   // aircraft in each other's space right now, empty = none
     PaxCount paxCount() const;
     float rentPerDay() const;             // what the tenants of shops, cafes ... pay
     // What a check-in desk, gate desk or checkpoint is doing right now (for labels). Empty = nothing to say.
@@ -323,7 +372,7 @@ private:
     void paxGate(Flight& f) const;                     // which gate the flight's passengers use
     void paxPeople(std::vector<SimPerson>& out) const;
     float paxBoardSecs(const Flight& f) const;         // seconds per passenger at the gate
-    std::vector<signed char> standIntl;   // per stand index: 1 = its gate is in an international zone
+    std::vector<signed char> standServe;  // per stand index: 1 = domestic flights, 2 = international ones, 3 = both (Airport::standServes)
     bool hrInit = false;                  // the staff numbers were set once
     int need_[SR_COUNT] = {0, 0, 0, 0, 0, 0, 0};
     double upkeep_ = 0;
@@ -426,6 +475,12 @@ private:
     void releaseVeh(int& v);
     void sendVeh(int v, const std::vector<Vec2>& via, float finalRot);
     void updVehicle(SimVehicle& v, float h);
+    DriveGrid drive;                      // where vehicles may drive (sim_drive.cpp)
+    // Appends the way from `from` to `to` over aprons and roads (not `to` itself) to p.
+    void driveLeg(int vi, Vec2 from, Vec2 to, std::vector<Vec2>& p, std::vector<unsigned char>& anc) const;
+    int vehicleAhead(const SimVehicle& v, int self) const;     // another vehicle right in front of it (its index), -1 = none
+    void replanLeg(int vi);               // the way to its next fixed point again, around the vehicles that stand in it
+    void homeLeg(int vi, std::vector<Vec2>& p, std::vector<unsigned char>& anc) const;   // to in front of its bay, then backing in
     void jobPath(const Flight& f, int kind, std::vector<Vec2>& via, float& rot) const;
 
     // The walk outside the terminal. part: 0 = between the aircraft and the terminal door, 1 = between

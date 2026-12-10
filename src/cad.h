@@ -2,6 +2,7 @@
 #pragma once
 #include "airport.h"
 #include "raylib.h"
+#include "tutorial.h"
 #include <string>
 #include <vector>
 
@@ -39,6 +40,7 @@ struct Grip {
 
 class CadEditor {
 public:
+    friend class DemoPlayer;
     enum class Result { Stay, Menu, View3D };
 
     void open(Airport* airport, const std::string& savePath);
@@ -46,8 +48,12 @@ public:
 
     bool dirty = false;
 
-    // Starts the click-by-click tutorial that builds a small airport (cad_tutorial.cpp).
-    void startTutorial();
+    // Starts a click-by-click tutorial: 1 builds a small airport (cad_tutorial.cpp), 2 a full one
+    // with two runways, a three-floor terminal and remote stands (cad_tutorial2.cpp).
+    void startTutorial(int which = 1);
+    // The tutorial has reached the step that goes on in the 3D view (tutorial 2): it ends here.
+    bool tutWants3D();
+    void endTutorial() { tutStep = -1; }
 
     // Used by the screenshot/self-test mode.
     void debugSelect(EntType t, int index);
@@ -92,10 +98,12 @@ private:
     Rectangle palRect{}, tutRect{};  // floating panels over the canvas (they swallow mouse clicks)
     void drawPalette();
 
-    // tutorial (cad_tutorial.cpp)
-    struct TutStep;
+    // tutorial (cad_tutorial.cpp, cad_tutorial2.cpp)
     int tutStep = -1, tutShown = -1;  // -1 = tutorial off
-    std::vector<TutStep> tutSteps();
+    int tutWhich = 1;
+    std::vector<TutStep> tutSteps() { return tutWhich == 2 ? tutSteps2() : tutSteps1(); }
+    std::vector<TutStep> tutSteps1();
+    std::vector<TutStep> tutSteps2();
     void tutUpdate();
     void tutView(Vec2 mn, Vec2 mx);
     void drawTutorialMarks();
@@ -157,6 +165,7 @@ private:
     int gripAt(Vector2 px) const;
     void applyDrag(Vec2 w);
     float standRotFromMouse(Vec2 centre) const;
+    void setStandLength(Stand& s, float length);   // keeps the front edge where it is; the code follows the size
 
     // input
     void handleKeyboard();
@@ -219,6 +228,8 @@ private:
     void termCreateZone(std::vector<Vec2> pts);
     void termFinishWall();
     void termLinkStand(int gateId, int standId);  // gate of this floor <-> stand: bridge, walk or bus
+    void termMoveLinkEnds(const TermItem& before, const TermItem& now);   // the other ends of a stair follow it
+    void linkFloors();                           // LINKFLOORS: every stair / escalator / lift gets its missing other end
     bool termRotate(float step);                 // turns the armed / selected object; false = nothing to turn
     // Puts a door / checkpoint into the nearest interior wall. autoFace: security faces the secured side.
     bool termSnapOpening(TermItem& it, bool autoFace) const;

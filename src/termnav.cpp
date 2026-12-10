@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -48,8 +49,6 @@ template <class Fn> void eachInRect(NavFloor& f, Vec2 c, Vec2 fw, float hu, floa
             if (fabsf(dot(d, fw)) <= hu && fabsf(dot(d, sd)) <= hv) fn(k);
         }
 }
-
-bool isLift(ItemType t) { return t == ItemType::Stairs || t == ItemType::Escalator || t == ItemType::Elevator; }
 
 unsigned mix(unsigned h, float v) {
     unsigned u;
@@ -135,6 +134,7 @@ void TermNav::build(const PolyArea& t) {
     float base = 0;
     for (int fi = 0; fi < n; fi++) {
         floors[fi].base = base;
+        floors[fi].title = floorTitle(t, fi);
         base += t.floors[fi].height;
         raster(t, fi);
     }
@@ -145,6 +145,28 @@ void TermNav::build(const PolyArea& t) {
         label(fi);
         floors[fi].regBase = rb;
         rb += floors[fi].regions;
+    }
+    // what each region is: its floor, and the passenger zones it covers (a sliver along a zone border does not count)
+    regFloor.assign(rb, 0);
+    regZones.assign(rb, 0);
+    {
+        struct Cnt { int z[3] = {0, 0, 0}; };
+        std::vector<Cnt> cnt(rb);
+        for (int fi = 0; fi < n; fi++) {
+            const NavFloor& fl = floors[fi];
+            for (size_t c = 0; c < fl.region.size(); c++) {
+                if (fl.region[c] < 0) continue;
+                int r = fl.regBase + fl.region[c];
+                regFloor[r] = fi;
+                cnt[r].z[std::min(2, (int)fl.zone[c])]++;
+            }
+        }
+        for (int r = 0; r < rb; r++) {
+            int top = 0;
+            for (int z = 1; z < 3; z++) if (cnt[r].z[z] > cnt[r].z[top]) top = z;
+            for (int z = 0; z < 3; z++)
+                if (z == top || cnt[r].z[z] >= 6) regZones[r] |= (unsigned char)(1 << z);
+        }
     }
     for (auto& s : services) s.exit = freeNear(s.floor, s.exit, 4);
     for (auto& q : queues) q.join = freeNear(q.floor, q.join, 4);
@@ -270,14 +292,12 @@ void TermNav::addServices(const PolyArea& t, int fi) {
             seatSpots(it, sp, sr);
             for (size_t k = 0; k < sp.size(); k++) seats.push_back({fi, sp[k], sr[k], it.id});
         }
-        if (isLift(it.type) && fi + 1 < (int)t.floors.size()) {
-            const TermItem* up = nullptr;
-            float bd = 10.0f;
-            for (auto& o : t.floors[fi + 1].items)
-                if (isLift(o.type) && dist(o.pos, it.pos) < bd) { bd = dist(o.pos, it.pos); up = &o; }
-            if (up) {
+        if (isFloorLink(it.type) && fi + 1 < (int)t.floors.size()) {
+            // the end on the floor above (the same rule as the editor's: airport.h, floor links)
+            if (floorLinkPartner(t, fi, it, fi + 1) >= 0) {
                 NavLink L;
                 L.item = it.id;
+                L.name = it.name;
                 L.floorA = fi; L.floorB = fi + 1;
                 if (it.type == ItemType::Elevator) {
                     L.kind = 1;
@@ -296,6 +316,7 @@ void TermNav::addServices(const PolyArea& t, int fi) {
         if (it.type == ItemType::ExitDoor) {
             NavLink L;
             L.item = it.id; L.kind = 2; L.floorA = L.floorB = fi; L.oneWay = true; L.time = 3;
+            L.name = it.name;
             L.a = freeNear(fi, it.at(-1.9f, 0), 4);
             L.b = freeNear(fi, it.at(1.9f, 0), 4);
             links.push_back(L);
@@ -420,7 +441,9 @@ void TermNav::buildQueues(const PolyArea& t, int fi) {
         float bd = kReach;
         for (auto& s : services)
             if (s.floor == fi && dist(s.entry, w.pts[0]) < bd) { bd = dist(s.entry, w.pts[0]); kind = s.kind; }
-        if (kind < 0) issues.push_back({fi, w.pts[0], "QUEUE LINE REACHES NO DESK: START IT RIGHT IN FRONT OF A DESK OR CHECKPOINT"});
+        if (kind < 0)
+            issues.push_back({fi, w.pts[0], "QUEUE LINE REACHES NO DESK: ITS HEAD (THE DOT) IS NOT IN FRONT OF A DESK. DO THIS: DRAG THE HEAD WITHIN 9 M OF WHERE A DESK OR CHECKPOINT SERVES, OR SELECT IT AND CLICK SWAP HEAD AND TAIL",
+                              NI_QUEUE, w.id});
         uq.push_back({&w, kind, -1});
     }
     for (size_t si = 0; si < services.size(); si++) {
@@ -594,32 +617,67 @@ void TermNav::buildPortals() {
 
 // ---------------------------------------------------------------- checks
 
+namespace {
+const char* zoneWord(int z) { return z >= 2 ? "INTERNATIONAL" : z == 1 ? "SECURED" : "FREE"; }
+int maxZone(int bits) { return bits & 4 ? 2 : bits & 2 ? 1 : 0; }
+int minZone(int bits) { return bits & 1 ? 0 : bits & 2 ? 1 : 2; }
+}  // namespace
+
 void TermNav::check(const PolyArea& t) {
+    // the order the problems are listed in: what joins the floors, leaks, gates, then the lines and rooms
+    std::vector<NavIssue> later = std::move(issues);   // queue lines (from buildQueues)
+    issues.clear();
     for (auto& r : rooms)
-        if (!r.problem.empty()) issues.push_back({r.floor, r.seed, std::string(roomName(r.type)) + ": " + r.problem});
+        if (!r.problem.empty()) later.push_back({r.floor, r.seed, std::string(roomName(r.type)) + ": " + r.problem, NI_ROOM, r.zone});
+    char b[520];
+
+    // ---- stairs, escalators and lifts that join no other floor
+    orphans.clear();
+    for (size_t fi = 0; fi < t.floors.size(); fi++)
+        for (auto& it : t.floors[fi].items) {
+            if (!floorLinkOrphan(t, (int)fi, it)) continue;
+            NavOrphan o;
+            o.floor = (int)fi; o.item = it.id; o.pos = it.pos; o.name = it.name; o.type = it.type; o.target = floorLinkTarget(t, (int)fi);
+            orphans.push_back(o);
+            std::string to = floorTitle(t, o.target);
+            snprintf(b, sizeof b, "%s (%s) JOINS NO OTHER FLOOR: ITS OTHER END MUST STAND ON %s AT THE SAME SPOT (WITHIN %.0f M). "
+                     "DO THIS: SELECT IT AND CLICK  ADD OTHER END ON F%d  - OR TYPE  LINKFLOORS  FOR ALL OF THEM",
+                     it.name.c_str(), itemName(it.type), to.c_str(), kFloorLinkReach, o.target);
+            issues.push_back({(int)fi, it.pos, b, NI_FLOORLINK, it.id});
+        }
+
     if (doors.empty()) {
-        issues.push_back({0, polyCentroid(t.pts), "NO ENTRANCE DOOR: PASSENGERS CANNOT GET IN OR OUT"});
+        issues.push_back({0, polyCentroid(t.pts), "NO ENTRANCE DOOR: PASSENGERS CANNOT GET IN OR OUT. DO THIS: PUT AN ENTRANCE DOOR INTO THE OUTER WALL, WHERE IT OPENS INTO THE FREE ZONE",
+                          NI_NODOOR});
+        for (auto& is : later) issues.push_back(is);
         return;
     }
     // Walk in from the entrances without passing a checkpoint. If that reaches the secured zone,
-    // there is a hole in the walls. The same again through security, for the border.
-    std::multimap<long long, long long> hop;
+    // there is a hole in the walls (or a stair that joins two kinds of zone). The same again through
+    // security, for the border.
+    std::multimap<long long, std::pair<long long, int>> hop;   // cell -> (cell, link; -1 = a checkpoint)
     auto key = [](int fl, int c) { return ((long long)fl << 32) | (unsigned)c; };
-    auto addHop = [&](int fa, Vec2 a, int fb, Vec2 b) {
-        int ca = floors[fa].cellAt(a), cb = floors[fb].cellAt(b);
-        if (ca >= 0 && cb >= 0) hop.insert({key(fa, ca), key(fb, cb)});
+    auto addHop = [&](int fa, Vec2 a, int fb, Vec2 bb, int li) {
+        int ca = floors[fa].cellAt(a), cb = floors[fb].cellAt(bb);
+        if (ca >= 0 && cb >= 0) hop.insert({key(fa, ca), {key(fb, cb), li}});
     };
-    for (auto& L : links) {
-        addHop(L.floorA, L.a, L.floorB, L.b);
-        if (!L.oneWay) addHop(L.floorB, L.b, L.floorA, L.a);
+    for (size_t li = 0; li < links.size(); li++) {
+        const NavLink& L = links[li];
+        addHop(L.floorA, L.a, L.floorB, L.b, (int)li);
+        if (!L.oneWay) addHop(L.floorB, L.b, L.floorA, L.a, (int)li);
     }
+    auto zoneOf = [&](int f, Vec2 p) {
+        int c = floors[f].cellAt(p);
+        return c >= 0 ? (int)floors[f].zone[c] : 0;
+    };
     for (int phase = 0; phase < 2; phase++) {
         if (phase == 1)
             for (auto& q : queues)
                 if (q.kind == SV_SECURITY || q.kind == SV_CUSTOMS)
-                    for (int si : q.services) addHop(q.floor, q.join, q.floor, services[si].exit);
+                    for (int si : q.services) addHop(q.floor, q.join, q.floor, services[si].exit, -1);
         std::vector<std::vector<unsigned char>> seen(floors.size());
-        for (size_t f = 0; f < floors.size(); f++) seen[f].assign(floors[f].flag.size(), 0);
+        std::vector<std::vector<short>> via(floors.size());   // the stair or lift last taken to get there
+        for (size_t f = 0; f < floors.size(); f++) { seen[f].assign(floors[f].flag.size(), 0); via[f].assign(floors[f].flag.size(), -1); }
         std::deque<long long> open;
         for (auto& e : doors) {
             int c = floors[e.floor].cellAt(e.inside);
@@ -640,9 +698,32 @@ void TermNav::check(const PolyArea& t) {
                     if (fl.in(nx, ny) && !(fl.flag[ny * fl.w + nx] & NF_WALL) && fl.zone[ny * fl.w + nx] < bad) deep = false;
                 }
                 if (deep) {
-                    issues.push_back({f, fl.centre(c), phase == 0
-                        ? "SECURITY LEAK: PEOPLE WALK INTO THE SECURED ZONE HERE WITHOUT A CHECK - CLOSE IT WITH WALLS"
-                        : "BORDER LEAK: PEOPLE WALK INTO THE INTERNATIONAL ZONE HERE WITHOUT PASSPORT CONTROL"});
+                    Vec2 at = fl.centre(c);
+                    int atF = f;
+                    std::string msg;
+                    int li = via[f][c];
+                    if (li >= 0 && links[li].kind != 2) {
+                        const NavLink& L = links[li];
+                        int za = zoneOf(L.floorA, L.a), zb = zoneOf(L.floorB, L.b);
+                        if (za != zb) {   // the stair itself joins two kinds of zone
+                            bool upIn = zb > za;
+                            snprintf(b, sizeof b, "%s LEAK: %s JOINS THE %s ZONE OF %s TO THE %s ZONE OF %s - PEOPLE GET IN WITHOUT A CHECK. "
+                                     "DO THIS: MOVE IT (BOTH ENDS MOVE TOGETHER) SO BOTH ENDS STAND IN THE SAME KIND OF ZONE, OR PUT THE %s BEFORE IT",
+                                     phase == 0 ? "SECURITY" : "BORDER", L.name.c_str(), zoneWord(upIn ? za : zb), floors[upIn ? L.floorA : L.floorB].title.c_str(),
+                                     zoneWord(upIn ? zb : za), floors[upIn ? L.floorB : L.floorA].title.c_str(), phase == 0 ? "SECURITY LANE" : "PASSPORT BOOTH");
+                            msg = b;
+                            at = upIn ? L.b : L.a;
+                            atF = upIn ? L.floorB : L.floorA;
+                        }
+                    }
+                    if (msg.empty()) {
+                        snprintf(b, sizeof b, phase == 0
+                                 ? "SECURITY LEAK ON %s: PEOPLE WALK INTO THE SECURED ZONE HERE WITHOUT A CHECK. DO THIS: CLOSE THE GAP WITH A WALL - A SECURITY LANE IN THE WALL IS THE ONLY WAY IN"
+                                 : "BORDER LEAK ON %s: PEOPLE WALK INTO THE INTERNATIONAL ZONE HERE WITHOUT PASSPORT CONTROL. DO THIS: CLOSE THE GAP WITH A WALL - PASSPORT BOOTHS AND E-GATES IN THE WALL ARE THE ONLY WAY IN",
+                                 fl.title.c_str());
+                        msg = b;
+                    }
+                    issues.push_back({atF, at, msg, NI_LEAK});
                     secLeaks++;
                     found = true;
                     break;
@@ -653,37 +734,205 @@ void TermNav::check(const PolyArea& t) {
                 int nc = (y + DY[q]) * fl.w + x + DX[q];
                 if (seen[f][nc]) continue;
                 seen[f][nc] = 1;
+                via[f][nc] = via[f][c];
                 open.push_back(key(f, nc));
             }
             auto range = hop.equal_range(k);
             for (auto it = range.first; it != range.second; ++it) {
-                int nf = (int)(it->second >> 32), nc = (int)(it->second & 0xffffffff);
+                int nf = (int)(it->second.first >> 32), nc = (int)(it->second.first & 0xffffffff);
                 if (!floors[nf].walk(nc) || seen[nf][nc]) continue;
                 seen[nf][nc] = 1;
-                open.push_back(it->second);
+                via[nf][nc] = (short)it->second.second;
+                open.push_back(it->second.first);
             }
         }
     }
     // every gate: can departing passengers get there, can arriving ones get out (past a belt)?
-    char b[200];
+    // When not, the reason and what to build come from whyNot().
+    std::vector<int> doorRegs, beltRegs, beltOutRegs;
+    for (auto& e : doors) {
+        int r = regionAt(e.floor, e.inside);
+        if (r >= 0) doorRegs.push_back(r);
+    }
+    for (auto& bl : belts) {
+        int rb = bl.slots.empty() ? -1 : regionAt(bl.floor, freeNear(bl.floor, bl.slots[0], 4));
+        if (rb < 0) continue;
+        beltRegs.push_back(rb);
+        for (int re : doorRegs) if (reach(rb, re)) { beltOutRegs.push_back(rb); break; }
+    }
+    std::map<int, std::string> inWhy, outWhy, beltWhy;
     for (auto& g : gates) {
         int rg = regionAt(g.floor, g.inside);
+        const char* nm = g.name.c_str();
+        if (rg < 0) {
+            snprintf(b, sizeof b, "GATE %s IS BLOCKED: THE FLOOR JUST INSIDE IT IS FURNITURE OR A WALL. DO THIS: MOVE WHAT STANDS IN FRONT OF THE GATE", nm);
+            issues.push_back({g.floor, g.inside, b, NI_GATE_IN, g.item});
+            continue;
+        }
         bool in = false, out = false, belt = belts.empty();
-        for (auto& e : doors) {
-            int re = regionAt(e.floor, e.inside);
+        for (int re : doorRegs) {
             if (reach(re, rg)) in = true;
             if (reach(rg, re)) out = true;
         }
-        for (auto& bl : belts) {
-            int rb = bl.slots.empty() ? -1 : regionAt(bl.floor, freeNear(bl.floor, bl.slots[0], 4));
-            if (rb < 0 || !reach(rg, rb)) continue;
-            for (auto& e : doors) if (reach(rb, regionAt(e.floor, e.inside))) belt = true;
+        for (int rb : beltOutRegs) if (reach(rg, rb)) belt = true;
+        if (!in && !g.arrOnly) {
+            if (!inWhy.count(rg)) inWhy[rg] = whyNot(doorRegs, {rg});
+            const std::string& w = inWhy[rg];
+            snprintf(b, sizeof b, "GATE %s CANNOT BE REACHED FROM AN ENTRANCE: %s", nm, w.empty() ? "WALLS WITHOUT A CHECKPOINT OR DOOR?" : w.c_str());
+            issues.push_back({g.floor, g.inside, b, NI_GATE_IN, g.item});
         }
-        const char* nm = g.name.c_str();
-        if (!in && !g.arrOnly) { snprintf(b, sizeof b, "GATE %s CANNOT BE REACHED FROM AN ENTRANCE (WALLS WITHOUT A CHECKPOINT OR DOOR?)", nm); issues.push_back({g.floor, g.inside, b}); }
-        if (!out) { snprintf(b, sizeof b, "ARRIVALS AT GATE %s CANNOT GET OUT: A ONE-WAY EXIT FROM THE SECURED ZONE IS MISSING", nm); issues.push_back({g.floor, g.inside, b}); }
-        else if (!belt) { snprintf(b, sizeof b, "ARRIVALS AT GATE %s CANNOT REACH A BAGGAGE BELT AND THEN AN EXIT", nm); issues.push_back({g.floor, g.inside, b}); }
+        if (!out) {
+            if (!outWhy.count(rg)) outWhy[rg] = whyNot({rg}, doorRegs);
+            const std::string& w = outWhy[rg];
+            snprintf(b, sizeof b, "ARRIVALS AT GATE %s CANNOT GET OUT: %s", nm, w.empty() ? "A ONE-WAY EXIT FROM THE SECURED ZONE IS MISSING" : w.c_str());
+            issues.push_back({g.floor, g.inside, b, NI_GATE_OUT, g.item});
+        } else if (!belt) {
+            if (!beltWhy.count(rg)) {
+                std::string w = whyNot({rg}, beltRegs);   // no belt is reached at all ...
+                if (w.empty()) {                         // ... or none from which the way goes on out
+                    std::vector<int> reached;
+                    for (int rb : beltRegs) if (reach(rg, rb)) reached.push_back(rb);
+                    w = whyNot(reached, doorRegs);
+                }
+                beltWhy[rg] = w;
+            }
+            const std::string& w = beltWhy[rg];
+            snprintf(b, sizeof b, "ARRIVALS AT GATE %s CANNOT REACH A BAGGAGE BELT ON THEIR WAY OUT: %s", nm,
+                     w.empty() ? "PUT A BAGGAGE CLAIM BELT IN THE SECURED ZONE, BETWEEN THE GATES AND A ONE-WAY EXIT" : w.c_str());
+            issues.push_back({g.floor, g.inside, b, NI_GATE_BELT, g.item});
+        }
     }
+    for (auto& is : later) issues.push_back(is);
+}
+
+// ---------------------------------------------------------------- why there is no way
+
+void TermNav::closure(std::vector<char>& set, bool backward) const {
+    std::vector<int> open;
+    for (int r = 0; r < (int)set.size(); r++) if (set[r]) open.push_back(r);
+    while (!open.empty()) {
+        int r = open.back();
+        open.pop_back();
+        for (auto& p : portals) {
+            int from = backward ? p.regOut : p.regIn, to = backward ? p.regIn : p.regOut;
+            if (from != r || to < 0 || to >= (int)set.size() || set[to]) continue;
+            set[to] = 1;
+            open.push_back(to);
+        }
+    }
+}
+
+std::string TermNav::whyNot(const std::vector<int>& from, const std::vector<int>& to, Vec2* at, int* atFloor) const {
+    if (atFloor) *atFloor = -1;
+    int R = regionCount(), nf = (int)floors.size();
+    std::vector<char> fw(R, 0), bw(R, 0);
+    int sFloor = -1, tFloor = -1;
+    for (int r : from) if (r >= 0 && r < R) { fw[r] = 1; if (sFloor < 0) sFloor = regFloor[r]; }
+    for (int r : to) if (r >= 0 && r < R) { bw[r] = 1; if (tFloor < 0) tFloor = regFloor[r]; }
+    if (sFloor < 0) return "THEY STAND WHERE NOBODY CAN WALK - OFTEN AT THE END OF A LINE SO LONG THAT IT RUNS OUT OF THE BUILDING. DO THIS: MORE DESKS OR LANES FOR THAT LINE, OR MOVE THE FURNITURE THAT STANDS THERE";
+    if (tFloor < 0) return "THE PLACE TO GO IS INSIDE FURNITURE OR A WALL. DO THIS: MOVE WHAT STANDS THERE";
+    closure(fw, false);
+    closure(bw, true);
+    for (int r = 0; r < R; r++) if (fw[r] && bw[r]) return "";
+    std::vector<int> zf(nf, 0), zb(nf, 0);   // the zones reached on each floor / from where the target is reached
+    for (int r = 0; r < R; r++) {
+        if (fw[r]) zf[regFloor[r]] |= regZones[r];
+        if (bw[r]) zb[regFloor[r]] |= regZones[r];
+    }
+    char b[520];
+    // A floor where both sides are: the missing piece is a checkpoint, an exit or a door on that floor.
+    int f = -1;
+    for (int k : {tFloor, sFloor}) if (f < 0 && zf[k] && zb[k]) f = k;
+    for (int k = 0; k < nf && f < 0; k++) if (zf[k] && zb[k]) f = k;
+    if (f >= 0) {
+        int a, c, dir;   // a = the kind of zone they are in, c = the one they must get into
+        if (maxZone(zb[f]) > maxZone(zf[f])) {
+            dir = 1; a = maxZone(zf[f]); c = 2;
+            for (int z = a + 1; z <= 2; z++) if (zb[f] & (1 << z)) { c = z; break; }
+        } else if (minZone(zb[f]) < minZone(zf[f])) {
+            dir = -1; a = minZone(zf[f]); c = 0;
+            for (int z = a - 1; z >= 0; z--) if (zb[f] & (1 << z)) { c = z; break; }
+        } else {
+            dir = 0; a = c = maxZone(zf[f] & zb[f]);
+        }
+        // the closest spot where the two sides are only a wall apart
+        const NavFloor& fl = floors[f];
+        Vec2 spot;
+        int best = 1 << 30;
+        for (int y = 0; y < fl.h; y++)
+            for (int x = 0; x < fl.w; x++) {
+                int ci = y * fl.w + x;
+                if (fl.region[ci] < 0 || fl.zone[ci] != a || !fw[fl.regBase + fl.region[ci]]) continue;
+                for (int dy = -4; dy <= 4; dy++)
+                    for (int dx = -4; dx <= 4; dx++) {
+                        int nx = x + dx, ny = y + dy, d2 = dx * dx + dy * dy;
+                        if (d2 >= best || !fl.in(nx, ny)) continue;
+                        int ni = ny * fl.w + nx;
+                        if (fl.region[ni] < 0 || fl.zone[ni] != c) continue;
+                        int rn = fl.regBase + fl.region[ni];
+                        if (!bw[rn] || fw[rn]) continue;
+                        best = d2;
+                        spot = (fl.centre(ci) + fl.centre(ni)) * 0.5f;
+                    }
+            }
+        bool found = best < (1 << 30);
+        char near[48] = "";
+        if (found) snprintf(near, sizeof near, " NEAR %.0f,%.0f", spot.x, spot.y);
+        const char* F = fl.title.c_str();
+        if (dir > 0 && a == 0 && c == 1)
+            snprintf(b, sizeof b, "ON %s NO SECURITY LANE LEADS FROM THE FREE ZONE INTO THE SECURED ZONE. DO THIS: PUT A SECURITY LANE INTO THE WALL BETWEEN THEM%s (IT TURNS ITS FRONT TO THE SECURED SIDE)", F, near);
+        else if (dir > 0 && a == 1)
+            snprintf(b, sizeof b, "ON %s NOTHING LEADS FROM THE SECURED ZONE INTO THE INTERNATIONAL ZONE. DO THIS: PUT A PASSPORT BOOTH OR AN E-GATE INTO THE WALL BETWEEN THEM%s, ITS FRONT INTO THE INTERNATIONAL ZONE (R TURNS IT)", F, near);
+        else if (dir > 0)
+            snprintf(b, sizeof b, "ON %s THE INTERNATIONAL ZONE IS ONLY NEXT TO THE FREE ZONE. DO THIS: DRAW IT INSIDE THE SECURED ZONE, SO PEOPLE PASS A SECURITY LANE FIRST AND THEN A PASSPORT BOOTH", F);
+        else if (dir < 0 && a == 1)
+            snprintf(b, sizeof b, "ON %s NO ONE-WAY EXIT LEADS FROM THE SECURED ZONE BACK TO THE FREE ZONE. DO THIS: PUT A ONE-WAY EXIT INTO THE WALL BETWEEN THEM%s (ITS ARROW POINTS OUT)", F, near);
+        else if (dir < 0 && c == 1)
+            snprintf(b, sizeof b, "ON %s NOTHING LEADS OUT OF THE INTERNATIONAL ZONE. DO THIS: PUT A PASSPORT BOOTH INTO ITS WALL%s, ITS FRONT OUT OF THE INTERNATIONAL ZONE (R TURNS IT)", F, near);
+        else if (dir < 0)
+            snprintf(b, sizeof b, "ON %s NOTHING LEADS FROM THE INTERNATIONAL ZONE TO THE FREE ZONE. DO THIS: A PASSPORT BOOTH OUT OF THE INTERNATIONAL ZONE INTO THE SECURED ZONE, THEN A ONE-WAY EXIT OUT OF THAT%s", F, near);
+        else
+            snprintf(b, sizeof b, "ON %s TWO PARTS OF THE %s ZONE ARE CLOSED OFF FROM EACH OTHER. DO THIS: PUT A DOOR INTO THE WALL BETWEEN THEM%s", F, zoneWord(a), near);
+        if (found) {
+            if (at) *at = spot;
+            if (atFloor) *atFloor = f;
+        }
+        return b;
+    }
+    // No floor has both sides: the floors are not joined where these passengers are.
+    int ff = -1, fb = -1;
+    for (int k = 0; k < nf; k++) if (zf[k] && (ff < 0 || abs(k - tFloor) < abs(ff - tFloor))) ff = k;
+    for (int k = 0; k < nf; k++) if (zb[k] && (fb < 0 || abs(k - ff) < abs(fb - ff))) fb = k;
+    int fn = ff + (fb > ff ? 1 : -1);   // the next floor towards them
+    if (ff < 0 || fb < 0 || fn < 0 || fn >= nf) return "THERE IS NO WAY THERE";
+    std::vector<const NavOrphan*> cand;
+    for (auto& o : orphans) if (o.floor == ff || o.floor == fn) cand.push_back(&o);
+    const char* A = floors[ff].title.c_str();
+    const char* B = floors[fn].title.c_str();
+    if (!cand.empty()) {
+        const NavOrphan& o = *cand[0];
+        char more[64] = "";
+        if (cand.size() > 1) snprintf(more, sizeof more, " AND %d MORE STAIRS / ESCALATORS / LIFTS", (int)cand.size() - 1);
+        snprintf(b, sizeof b, "%s IS NOT JOINED TO %s: %s ON %s%s %s NO OTHER END ON THE NEXT FLOOR. DO THIS: SELECT %s AND CLICK  ADD OTHER END  - OR TYPE  LINKFLOORS  FOR ALL OF THEM",
+                 B, A, o.name.c_str(), floors[o.floor].title.c_str(), more, cand.size() > 1 ? "HAVE" : "HAS", o.name.c_str());
+        if (at) *at = o.pos;
+        if (atFloor) *atFloor = o.floor;
+        return b;
+    }
+    int both = fn == fb ? (zf[ff] & zb[fb]) : 0;
+    int z = both ? maxZone(both) : maxZone(zf[ff]);
+    snprintf(b, sizeof b, "NOTHING JOINS %s AND %s WHERE THESE PASSENGERS ARE. DO THIS: PLACE AN ESCALATOR, STAIRS OR A LIFT IN THE %s ZONE OF %s - ITS OTHER END ON %s IS ADDED BY ITSELF. BOTH ENDS MUST STAND IN THE SAME KIND OF ZONE",
+             A, B, zoneWord(z), A, B);
+    return b;
+}
+
+std::string TermNav::whyNoRoute(int floor, Vec2 from, int f) const {
+    if (f < 0 || f >= (int)fields.size()) return "IT HAS NOWHERE TO GO";
+    int r0 = regionAt(floor, freeNear(floor, from, 4));
+    int tF = fields[f].floor, tC = fields[f].cell;
+    int rT = tC >= 0 && floors[tF].region[tC] >= 0 ? floors[tF].regBase + floors[tF].region[tC] : -1;
+    std::string s = whyNot({r0}, {rT});
+    return s.empty() ? "THE WAY IS THERE BUT BLOCKED RIGHT NOW: FURNITURE TOO CLOSE TO A DOOR, LANE OR STAIRS?" : s;
 }
 
 // ---------------------------------------------------------------- queries

@@ -48,6 +48,16 @@ inline Color zoneColor(Zone z) {
 
 inline Vector2 V(Vec2 v) { return {v.x, v.y}; }
 
+// What can be clicked on the screen this frame, by its label: buttons, menu rows, palette entries.
+// The demo player (demo.cpp) finds what a tutorial step asks for here, and clicks it like a player.
+void uiNote(const char* label, Rectangle r);
+bool uiFind(const char* label, Rectangle* r);   // the last frame's rectangle of that label
+void uiNewFrame();                              // called once a frame, before anything is drawn
+
+// What has been drawn this frame, exactly the size of the frame buffer. (raylib 5.5's
+// LoadImageFromScreen multiplies by the Windows display scale and reads past the picture at 125 %.)
+Image grabScreen();
+
 inline void txt(const char* s, float x, float y, Color c, int k = 1) { DrawText(s, (int)x, (int)y, 10 * U * k, c); }
 inline int txtW(const char* s, int k = 1) { return MeasureText(s, 10 * U * k); }
 

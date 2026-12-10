@@ -1,6 +1,7 @@
 // cad.cpp - the 2D design map (old CAD look: thin neon lines on black, DOS-blue chrome,
 // side screen-menu, command line, crosshair cursor, grips on every corner).
 #include "cad.h"
+#include "aircraft3d.h"
 #include "ui.h"
 #include <algorithm>
 #include <cctype>
@@ -204,14 +205,19 @@ void CadEditor::doSave() {
 
 void CadEditor::doLoad() {
     Airport tmp;
-    if (!tmp.load(savePath)) { say("No saved airport found at %s", savePath.c_str()); return; }
+    std::string from = savePath;
+    if (!tmp.load(from)) {   // nothing saved yet: what was autosaved when the design map was left
+        size_t slash = savePath.find_last_of("/\\");
+        from = (slash == std::string::npos ? std::string() : savePath.substr(0, slash + 1)) + "autosave.apt";
+        if (!tmp.load(from)) { say("No saved airport found at %s", savePath.c_str()); return; }
+    }
     pushUndo();
     *ap = tmp;
     sel = {};
     pend.clear();
     dirty = false;
     zoomExtents();
-    say("Loaded: %s", savePath.c_str());
+    say("Loaded: %s", from.c_str());
 }
 
 // ---------------------------------------------------------------- snapping / picking
@@ -420,7 +426,7 @@ void CadEditor::buildGrips() {
             const Stand* s = ap->findStand(sel.id);
             if (!s) { sel = {}; break; }
             grips.push_back({s->pos + s->nose() * (s->length * 0.5f + 16.0f * U / zoom), G_ROTATE, 0});
-            grips.push_back({s->pos + s->nose() * (s->length * 0.5f), G_LENGTH, 0});
+            grips.push_back({s->pos - s->nose() * (s->length * 0.5f), G_LENGTH, 0});   // on the tail edge: the front stays put
             grips.push_back({s->pos + s->side() * (s->width * 0.5f), G_WIDTH, 0});
             break;
         }
@@ -463,6 +469,13 @@ float CadEditor::standRotFromMouse(Vec2 centre) const {
     return a;
 }
 
+void CadEditor::setStandLength(Stand& s, float length) {
+    Vec2 front = s.front();
+    s.length = clampf(length, 10, 120);
+    s.pos = front - s.nose() * (s.length * 0.5f);
+    s.code = standCodeForSize(s.width, s.length);
+}
+
 void CadEditor::applyDrag(Vec2 w) {
     if (termId >= 0) { termApplyDrag(w); return; }
     *ap = dragBase;
@@ -491,8 +504,8 @@ void CadEditor::applyDrag(Vec2 w) {
             Stand* s = ap->findStand(sel.id);
             if (!s) break;
             if (dragGrip.kind == G_ROTATE) s->rot = standRotFromMouse(s->pos);
-            else if (dragGrip.kind == G_WIDTH) s->width = clampf(roundf(fabsf(dot(w - s->pos, s->side())) * 2), 10, 120);
-            else if (dragGrip.kind == G_LENGTH) s->length = clampf(roundf(fabsf(dot(w - s->pos, s->nose())) * 2), 10, 120);
+            else if (dragGrip.kind == G_WIDTH) { s->width = clampf(roundf(fabsf(dot(w - s->pos, s->side())) * 2), 10, 120); s->code = standCodeForSize(s->width, s->length); }
+            else if (dragGrip.kind == G_LENGTH) setStandLength(*s, roundf(dot(s->front() - w, s->nose())));
             else s->pos += d;
             break;
         }
@@ -846,6 +859,7 @@ void CadEditor::execCommand(std::string s) {
         else if (ap->terminals.size() == 1) enterTerminal(ap->terminals[0].id);
         else say("Select a terminal first.");
     }
+    else if (is({"LINKFLOORS", "JOINFLOORS", "LF"})) linkFloors();
     else if (is({"OSNAP"})) osnapOn = !osnapOn;
     else if (is({"SNAP"})) {
         if (!arg.empty() && atof(arg.c_str()) > 0) { snapStep = clampf((float)atof(arg.c_str()), 0.1f, 500); snapOn = true; say("Snap step = %.1f m", snapStep); }
@@ -1639,6 +1653,7 @@ void CadEditor::infoLine(const char* text, Color c) {
 
 bool CadEditor::propButton(const char* label) {
     Rectangle r = {side.x + 6.0f * U, propY + 2.0f * U, side.width - 12.0f * U, 13.0f * U};
+    uiNote(label, r);
     bool hov = !helpOn && CheckCollisionPointRec(GetMousePosition(), r);
     DrawRectangleRec(r, hov ? cDosCyan : Color{0, 0, 90, 255});
     DrawRectangleLinesEx(r, (float)U, cDosCyan);
@@ -1651,6 +1666,7 @@ bool CadEditor::propButton(const char* label) {
 bool CadEditor::sideItem(float& y, const char* label, bool active, Color tc) {
     float rowH = 11.0f * U;
     Rectangle r = {side.x + 2.0f * U, y, side.width - 4.0f * U, rowH};
+    uiNote(label, r);
     bool hov = !helpOn && CheckCollisionPointRec(GetMousePosition(), r);
     if (active) { DrawRectangleRec(r, cDosCyan); tc = BLACK; }
     else if (hov) DrawRectangleRec(r, Color{40, 40, 230, 255});
@@ -1711,15 +1727,35 @@ void CadEditor::drawProps() {
         infoLine(TextFormat("STAND %s", s->name.c_str()), cDosYel);
         v = s->name;
         if (field("NAME", v, "s.name") && !v.empty()) { pushUndo(); s->name = v; changed(); }
+        // the size: a code letter sets the standard size, or width and length are typed (or dragged:
+        // the grips on the side and the tail edge). The front edge - the stop line at the terminal -
+        // stays where it is, so a jetway keeps reaching the stand; the code follows the size.
         v = std::string(1, s->code);
         if (field("CODE A-F", v, "s.code") && !v.empty()) {
             char c = (char)toupper(v[0]);
-            if (c >= 'A' && c <= 'F') { pushUndo(); s->code = c; standSizeForCode(c, s->width, s->length); changed(); }
+            if (c >= 'A' && c <= 'F') {
+                pushUndo();
+                float w, l;
+                standSizeForCode(c, w, l);
+                s->width = w;
+                setStandLength(*s, l);
+                s->code = c;
+                changed();
+            }
         }
         v = num(s->width);
-        if (field("WIDTH m", v, "s.wid") && fval(v) > 0) { pushUndo(); s->width = clampf(fval(v), 10, 120); changed(); }
+        if (field("WIDTH m", v, "s.wid") && fval(v) > 0) { pushUndo(); s->width = clampf(fval(v), 10, 120); s->code = standCodeForSize(s->width, s->length); changed(); }
         v = num(s->length);
-        if (field("LENGTH m", v, "s.len") && fval(v) > 0) { pushUndo(); s->length = clampf(fval(v), 10, 120); changed(); }
+        if (field("LENGTH m", v, "s.len") && fval(v) > 0) { pushUndo(); setStandLength(*s, fval(v)); changed(); }
+        {   // the biggest aircraft that fits
+            const AircraftInfo* big = nullptr;
+            for (int i = 0; i < aircraftTypeCount(); i++) {
+                const AircraftInfo* a = aircraftType(i);
+                if (a->span <= s->width - 0.1f && a->L <= s->length - 1.0f && (!big || a->seats > big->seats)) big = a;
+            }
+            v = big ? TextFormat("%s (%d SEATS)", big->id, big->seats) : "NOTHING !";
+            field("FITS UP TO", v, nullptr);
+        }
         v = num(s->heading());
         if (field("HEADING", v, "s.hdg")) { pushUndo(); s->rot = rad(90.0f - fval(v)); changed(); }
         v = num(s->pos.x);
@@ -1761,8 +1797,46 @@ void CadEditor::drawProps() {
         {
             const TermItem* g = ap->gateOfStand(*s);
             v = g ? g->name : s->use == 1 ? "-" : "NONE !";
-            if (g && s->gate2Id >= 0) { const TermItem* g2 = ap->gateOfStand(*s, nullptr, nullptr, true); if (g2 && g2 != g) v += " + " + g2->name; }
+            if (g && s->gate2Id >= 0) {
+                const TermItem* g2 = s->bridgeUse == BU_DOM_INTL ? ap->gateOfStand(*s, nullptr, nullptr, false, 1) : ap->gateOfStand(*s, nullptr, nullptr, true);
+                if (g2 && g2 != g) v += " + " + g2->name;
+            }
             field("GATE", v, nullptr);
+        }
+        if (s->boarding == Boarding::Jetway && s->gate2Id >= 0) {
+            // a bridge to jetway gates on two floors: what each is for
+            const PolyArea* ta = nullptr;
+            int fd = 0, fa = 0;
+            if (s->bridgeUse == BU_DOM_INTL) {
+                const TermItem* gd = ap->gateOfStand(*s, &ta, &fd, false, 0);
+                const TermItem* gi = ap->gateOfStand(*s, &ta, &fa, false, 1);
+                v = gd ? gd->name + " F" + std::to_string(fd) : "-";
+                field("DOMESTIC", v, nullptr);
+                v = gi ? gi->name + " F" + std::to_string(fa) : "-";
+                field("INTERNATIONAL", v, nullptr);
+            } else {
+                const TermItem* gd = ap->gateOfStand(*s, &ta, &fd, false);
+                const TermItem* ga = ap->gateOfStand(*s, &ta, &fa, true);
+                v = gd ? gd->name + " F" + std::to_string(fd) : "-";
+                field("DEPARTURES", v, nullptr);
+                v = ga ? ga->name + " F" + std::to_string(fa) : "-";
+                field("ARRIVALS", v, nullptr);
+            }
+            if (propButton(s->bridgeUse == BU_DOM_INTL ? "BRIDGE: DOMESTIC / INTL" : "BRIDGE: ARRIVALS / DEPARTURES")) {
+                pushUndo();
+                s->bridgeUse = s->bridgeUse == BU_DOM_INTL ? BU_DEP_UP : BU_DOM_INTL;
+                changed();
+                say("Stand %s: the bridge's two gates are now for %s.", s->name.c_str(), bridgeUseName(s->bridgeUse));
+            }
+            if (s->bridgeUse != BU_DOM_INTL && propButton("SWAP: DEPARTURES <> ARRIVALS")) {
+                pushUndo();
+                s->bridgeUse = s->bridgeUse == BU_DEP_UP ? BU_DEP_DOWN : BU_DEP_UP;
+                changed();
+                say("Stand %s: %s.", s->name.c_str(), bridgeUseName(s->bridgeUse));
+            }
+            std::string bp = ap->bridgeProblem(*s);
+            if (!bp.empty()) infoLine("NOT ONE GATE OF EACH ZONE !", cWarn);
+            else if (s->bridgeUse == BU_DOM_INTL) infoLine("TAKES DOMESTIC AND INTL FLIGHTS", cOk);
         }
         infoLine(s->boarding == Boarding::Jetway ? "JETWAY: DEAREST STAND FOR AN AIRLINE" : s->boarding == Boarding::Bus
                  ? "REMOTE: CHEAPEST STAND, APRON BUS" : "CONTACT: AT THE TERMINAL, ON FOOT", cDosGray);
@@ -1887,6 +1961,7 @@ void CadEditor::drawSide() {
 
     auto item = [&](const char* label, bool active, Color tc = WHITE) -> bool {
         Rectangle r = {side.x + 2.0f * U, y, side.width - 4.0f * U, rowH};
+        uiNote(label, r);
         bool hov = !helpOn && CheckCollisionPointRec(m, r);
         if (active) { DrawRectangleRec(r, cDosCyan); tc = BLACK; }
         else if (hov) DrawRectangleRec(r, Color{40, 40, 230, 255});
@@ -1971,10 +2046,14 @@ void CadEditor::drawHelp() {
         "  SECURED and INTL zones name the areas; WALLS are what keeps people out.",
         "  Security, passport desks and doors go INTO a wall and make the opening.",
         "  ROOM: click inside a space closed by walls (with a door) = office, WC, shop...",
+        "  A bridge linked to jetway gates on two floors: select the stand to set what",
+        "  each gate is for - ARRIVALS / DEPARTURES (swap) or DOMESTIC / INTERNATIONAL.",
         "  QUEUE LINE: draw from where the first person waits back to where people join.",
         "  JETWAY GATE (floor 1-2) + JETWAY tool = bridge to a stand within 10 m.",
         "  GROUND GATE (floor 0) + GATE > STANDS = its stands: near on foot, far by bus.",
         "  R = turn the object being placed or selected by 90 deg, Shift+R by 15 deg.",
+        "  STAIRS / ESCALATOR / LIFT: one end on each floor at the same spot - placing",
+        "  one adds its other end on the next floor. LINKFLOORS adds any missing ends.",
         "",
         "EDITING (SELECT tool)",
         "  Click an object, then drag its blue grips. Green + grips add a corner.",
@@ -1984,6 +2063,9 @@ void CadEditor::drawHelp() {
         "GROUND SERVICE",
         "  SERVICE ROAD (RD) polyline for buses, fuel trucks and GSE; VEHICLE PARK (VP)",
         "  polygon, KIND = GSE / fuel trucks / buses. Stand BOARDING: W S B J.",
+        "  Vehicles drive on aprons, in their parks and on service roads only.",
+        "  STAND SIZE: CODE A-F, or WIDTH / LENGTH (or the grips): the front edge stays,",
+        "  the aircraft stops with its nose at the front, the code follows the size.",
         "  F2 shows the DESIGN GUIDE checklist. TUTORIAL starts the click-by-click lesson.",
         "  Taxi path direction: select a path, CHANGE DIRECTION (both / one-way).",
         "  Terminal objects: pick from the OBJECTS palette, click to place,",
@@ -1995,6 +2077,7 @@ void CadEditor::drawHelp() {
         "  Ctrl+Z undo   Ctrl+Y redo   Ctrl+S save   Backspace remove last point",
         "",
         "COMMANDS   SNAP <m>  WIDTH <m>  CODE <A-F>  ZOOM  UNDO  ERASE  SAVE  LOAD  NEW  3D  MENU",
+        "           LINKFLOORS (joins the floors)   TUTORIAL / TUTORIAL 2 (the big airport)",
         "",
         "Press F1 or Esc to close",
     };

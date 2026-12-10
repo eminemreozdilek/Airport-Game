@@ -9,7 +9,11 @@
 #include "aircraft3d.h"
 #include "render3d.h"
 #include "sim.h"
+#include "demo.h"
+#include "ui.h"
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 int U = 1;
@@ -25,26 +29,46 @@ enum class State { Menu, Design, View3D };
 int main(int argc, char** argv) {
     // Self-test:  Aerodrome.exe --shot <menu|cad|cadsel|3d|3dstand|3djet|3dplane|3dcut|3dgate|3dterm> <file.png>
     // Operations: --shot <simapron|simwide|simfinal|simland|simtaxi|simpush|simtakeoff|simqueue|simstairs|simboard|simturn|simbus|simcut|simbag|simflights|simops1|simops2|simops3> <file.png>
-    std::string shotMode, shotFile;
-    for (int i = 1; i + 2 < argc + 0; i++)
-        if (std::string(argv[i]) == "--shot") { shotMode = argv[i + 1]; shotFile = argv[i + 2]; }
+    // How to play, played by the game itself (demo.cpp): TUTORIAL 2 click by click.
+    //   --video <file.mp4>     record it (needs ffmpeg on the PATH)
+    //   --autoplay test        as fast as it goes, then check the airport it built (exit code 1 = failed)
+    //   --autoplay watch       at the pace of the video, without recording
+    std::string shotMode, shotFile, videoFile, autoplay, loadFile;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--shot" && i + 2 < argc) { shotMode = argv[i + 1]; shotFile = argv[i + 2]; }
+        if (a == "--video" && i + 1 < argc) videoFile = argv[i + 1];
+        if (a == "--autoplay" && i + 1 < argc) autoplay = argv[i + 1];
+        if (a == "--load" && i + 1 < argc) loadFile = argv[i + 1];   // --shot of a saved airport instead of the demo
+    }
     bool shot = !shotMode.empty();
+    DemoPlayer::Mode demoMode = !videoFile.empty() ? DemoPlayer::Video : autoplay == "test" ? DemoPlayer::Test
+                              : autoplay.empty() ? DemoPlayer::Off : DemoPlayer::Watch;
+    bool demo = demoMode != DemoPlayer::Off;
 
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | (demoMode == DemoPlayer::Test ? FLAG_WINDOW_HIDDEN : 0));
     SetTraceLogLevel(LOG_WARNING);
     InitWindow(1600, 900, "AERODROME - Airport Design & Management");
     SetExitKey(KEY_NULL);
     SetTargetFPS(60);
     SetWindowMinSize(1000, 640);
     U = GetWindowScaleDPI().x >= 1.4f ? 2 : 1;
-    if (shot) SetWindowSize(1600 * U, 900 * U);
+    if (shot || demo) SetWindowSize(1600 * U, 900 * U);
     else MaximizeWindow();
+    if (demoMode == DemoPlayer::Video) SetTargetFPS(30);   // one game frame = one video frame, in real time
     rlDisableBackfaceCulling();
 
-    std::string savesDir = std::string(GetApplicationDirectory()) + "saves";
+    // the demo keeps its airport apart from the player's: demo_saves, emptied first, with no contract
+    // signed yet (the tutorial signs them)
+    std::string savesDir = std::string(GetApplicationDirectory()) + (demo ? "demo_saves" : "saves");
     std::error_code ec;
     std::filesystem::create_directories(savesDir, ec);
     std::string savePath = savesDir + "/airport.apt";
+    if (demo) {
+        std::filesystem::remove(savePath, ec);
+        std::filesystem::remove(savesDir + "/autosave.apt", ec);
+        std::ofstream(savePath + ".ops") << "OPS 2\nSTARTER 1\n";
+    }
 
     Airport airport;
     bool session = false;
@@ -53,6 +77,12 @@ int main(int argc, char** argv) {
     View3D view3d;
     Sim sim;   // airport operations: runs while the 3D view is open
     State state = State::Menu;
+    DemoPlayer player;
+    if (demo && !player.begin(demoMode, videoFile)) {
+        fprintf(stderr, "demo: %s\n", player.report.c_str());
+        CloseWindow();
+        return 2;
+    }
 
     auto refreshMenuScene = [&]() {
         Airport s;
@@ -68,7 +98,7 @@ int main(int argc, char** argv) {
     refreshMenuScene();
 
     if (shot) {
-        airport = Airport::demo();
+        if (loadFile.empty() || !airport.load(loadFile)) airport = Airport::demo();
         if (shotMode != "menu") startDesign();
         if (shotMode == "cadsel") { cad.debugView({0, 330}, 1.15f * U); cad.debugSelect(EntType::TaxiPath, 2); }
         if (shotMode.rfind("cadt_", 0) == 0) {   // terminal interior: cadt_<floor>_<x>_<y>_<px per m x100>_<select>
@@ -94,10 +124,13 @@ int main(int argc, char** argv) {
     int frameNo = 0;
     while (!quit && !WindowShouldClose()) {
         BeginDrawing();
+        uiNewFrame();
+        player.beforeFrame(state == State::Menu ? 0 : state == State::Design ? 1 : 2, cad, view3d, sim, airport);
         switch (state) {
             case State::Menu: {
                 ClearBackground(BLACK);
-                bool canLoad = std::filesystem::exists(savePath, ec);
+                // the saved airport, or else what was autosaved when the design map was left
+                bool canLoad = std::filesystem::exists(savePath, ec) || std::filesystem::exists(savesDir + "/autosave.apt", ec);
                 switch (menu.frame(session, canLoad)) {
                     case MenuAction::Resume: state = State::Design; break;
                     case MenuAction::New: airport = Airport(); startDesign(); break;
@@ -107,8 +140,14 @@ int main(int argc, char** argv) {
                         startDesign();
                         cad.startTutorial();
                         break;
+                    case MenuAction::Tutorial2:
+                        airport = Airport();
+                        airport.name = "FULL_AIRPORT";
+                        startDesign();
+                        cad.startTutorial(2);
+                        break;
                     case MenuAction::Load:
-                        if (airport.load(savePath)) startDesign();
+                        if (airport.load(savePath) || airport.load(savesDir + "/autosave.apt")) startDesign();
                         break;
                     case MenuAction::Demo: airport = Airport::demo(); startDesign(); break;
                     case MenuAction::Quit: quit = true; break;
@@ -125,6 +164,10 @@ int main(int argc, char** argv) {
                         break;
                     case CadEditor::Result::View3D:
                         view3d.open(&airport, &sim, savePath);
+                        if (cad.tutWants3D()) {   // tutorial 2 goes on in the 3D view: contracts until every stand is used
+                            cad.endTutorial();
+                            view3d.startTutorial();
+                        }
                         state = State::View3D;
                         break;
                     default: break;
@@ -137,9 +180,10 @@ int main(int argc, char** argv) {
                 break;
             }
         }
+        player.afterFrame(state == State::Menu ? 0 : state == State::Design ? 1 : 2);
+        if (player.finished()) quit = true;
         if (shot && ++frameNo == 40) {
-            rlDrawRenderBatchActive();
-            Image img = LoadImageFromScreen();
+            Image img = grabScreen();
             ExportImage(img, shotFile.c_str());
             UnloadImage(img);
             quit = true;
@@ -152,5 +196,9 @@ int main(int argc, char** argv) {
     unloadAircraftModels();
     r3dUnload();
     CloseWindow();
+    if (demo) {
+        printf("%s", player.report.c_str());
+        return player.exitCode();
+    }
     return 0;
 }

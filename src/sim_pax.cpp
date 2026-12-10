@@ -48,6 +48,7 @@ struct Pax {
     int portal = -1, queue = -1, svc = -1, lastSvc = -1, hq = -1, tq = -1;
     float qs = 0;
     double t0 = 0, t1 = 0, stuckSince = -1;
+    int why = -1;                // stuck: why there is no way and what to build (PaxWorld::whys)
     Vec2 wp;
     bool hasWp = false;
     std::vector<Vec2> path;
@@ -98,6 +99,9 @@ struct PaxWorld {
     std::vector<Pax> pax;
     std::vector<int> freeIdx;
     float rent = 0;
+    // why passengers found no way, and what to build: worked out once per start region and target
+    std::vector<std::string> whys;
+    std::map<long long, int> whyIx;
 };
 
 struct PaxOps {
@@ -134,6 +138,8 @@ struct PaxOps {
         W.terms.clear();
         W.pax.clear();
         W.freeIdx.clear();
+        W.whys.clear();
+        W.whyIx.clear();
         W.rent = 0;
         for (auto& t : S.ap->terminals) {
             TermRt T;
@@ -229,11 +235,29 @@ struct PaxOps {
 
     // ------------------------------------------------------------ finding the way
 
-    void stuck(Pax& a) {
+    // tf = the field the passenger could not follow (-1 = there was nothing to follow); why = a reason given instead
+    void stuck(Pax& a, int tf = -1, const char* why = nullptr) {
         setHead(a, -1);
         a.st = S_STUCK;
         a.t1 = S.now + 6;
         if (a.stuckSince < 0) a.stuckSince = S.now;
+        TermNav& nav = *W.terms[a.term].nav;
+        std::string w;
+        if (!why && tf >= 0) {   // worked out once for each start region and target
+            int r0 = nav.regionAt(a.floor, nav.freeNear(a.floor, a.pos, 4));
+            long long key = ((long long)a.term << 40) | ((long long)(r0 + 1) << 20) | (long long)(tf + 1);
+            auto it = W.whyIx.find(key);
+            if (it != W.whyIx.end()) { a.why = it->second; return; }
+            w = nav.whyNoRoute(a.floor, a.pos, tf);
+            a.why = W.whyIx[key] = whyIndex(w);
+            return;
+        }
+        a.why = whyIndex(why ? why : "THERE IS NOWHERE TO GO");
+    }
+    int whyIndex(const std::string& w) {
+        for (size_t i = 0; i < W.whys.size(); i++) if (W.whys[i] == w) return (int)i;
+        W.whys.push_back(w);
+        return (int)W.whys.size() - 1;
     }
 
     // Sets the passenger off towards the target of a field: straight there, or first to the
@@ -243,10 +267,16 @@ struct PaxOps {
         TermNav& nav = *T.nav;
         a.goalField = tf;
         a.goalArr = (unsigned char)arr;
+        if (nav.regionAt(a.floor, nav.freeNear(a.floor, a.pos, 4)) < 0) {
+            // stood at the end of a line so long that it ran out of the building: squeeze back in
+            Vec2 back = nav.freeNear(a.floor, a.pos, 80);
+            if (nav.regionAt(a.floor, back) >= 0) { a.pos = back; a.hasWp = false; }
+        }
         int first = -1;
         float c = tf >= 0 ? nav.route(a.floor, a.pos, tf, a.egate ? T.pen : T.penNoE, first) : 1e9f;
-        if (c >= 1e8f) { stuck(a); return; }
+        if (c >= 1e8f) { stuck(a, tf); return; }
         a.stuckSince = -1;
+        a.why = -1;
         if (first >= 0) {
             a.portal = first;
             a.field = nav.portalField(first);
@@ -298,7 +328,7 @@ struct PaxOps {
                             if (c < bc) { bc = c; best = qi; }
                         }
                     if (best < 0) {
-                        if (a.goal == G_BOARD) { stuck(a); return; }
+                        if (a.goal == G_BOARD) { stuck(a, -1, "THE GATE HAS NO GATE DESK THAT IS REACHED. DO THIS: PUT A GATE DESK IN FRONT OF THE GATE, ON THE SAME SIDE OF EVERY WALL"); return; }
                         a.goal = G_LOUNGE;
                         continue;
                     }
@@ -308,7 +338,7 @@ struct PaxOps {
                 }
                 case G_LOUNGE: {
                     int gi = gateIndex(T, f->gateItem);
-                    if (gi < 0) { stuck(a); return; }
+                    if (gi < 0) { stuck(a, -1, "THE FLIGHT'S GATE IS NOT IN THIS TERMINAL"); return; }
                     route(a, nav.field(nav.gates[gi].floor, nav.gates[gi].lounge), AR_LOUNGE);
                     return;
                 }
@@ -327,7 +357,12 @@ struct PaxOps {
                         float c = costTo(a, nav.field(nav.doors[di].floor, nav.doors[di].inside));
                         if (c < bc) { bc = c; best = (int)di; }
                     }
-                    if (best < 0) { stuck(a); return; }
+                    if (best < 0) {
+                        // no door is reached: the reason for the nearest one
+                        stuck(a, nav.doors.empty() ? -1 : nav.field(nav.doors[0].floor, nav.doors[0].inside),
+                              nav.doors.empty() ? "THE TERMINAL HAS NO ENTRANCE DOOR TO LEAVE BY. DO THIS: PUT AN ENTRANCE DOOR INTO THE OUTER WALL OF THE FREE ZONE" : nullptr);
+                        return;
+                    }
                     a.door = best;
                     route(a, nav.field(nav.doors[best].floor, nav.doors[best].inside), AR_DOOR);
                     return;
@@ -345,7 +380,7 @@ struct PaxOps {
             if (budget <= 1e-4f) return false;
             if (!a.hasWp || dist(a.pos, a.wp) < 0.2f) {
                 Vec2 wp;
-                if (!nav.fieldStep(a.field, a.pos, wp)) { stuck(a); return false; }
+                if (!nav.fieldStep(a.field, a.pos, wp)) { stuck(a, a.field); return false; }
                 if (dist(wp, tg) > 3.0f && dist(wp, a.pos) > 1.5f) {   // keep a little to one side: no single file
                     Vec2 q = wp + perp(normalize(wp - a.pos)) * a.side;
                     const NavFloor& fl = nav.floors[a.floor];
@@ -1104,15 +1139,16 @@ void Sim::paxGate(Flight& f) const {
     if (si < 0) return;
     const PolyArea* t = nullptr;
     int fi = 0;
-    const TermItem* g = ap->gateOfStand(ap->stands[si], &t, &fi);
+    int intl = f.offer >= 0 && offers[f.offer].intl ? 1 : 0;
+    const TermItem* g = ap->gateOfStand(ap->stands[si], &t, &fi, false, intl);
     if (!g || !t) return;
     int ti = (int)(t - ap->terminals.data());
     if (ti < 0 || ti >= (int)pw->terms.size() || !pw->terms[ti].nav->gate(g->id)) return;
     f.gateTerm = ti;
     f.gateItem = g->id;
-    // a bridge that serves two floors: arriving passengers come in through its lower gate
+    // a bridge that serves two floors: the gate the arriving passengers come in through (by the bridge's use)
     const PolyArea* t2 = nullptr;
-    const TermItem* ga = ap->gateOfStand(ap->stands[si], &t2, nullptr, true);
+    const TermItem* ga = ap->gateOfStand(ap->stands[si], &t2, nullptr, true, intl);
     f.arrGate = ga && t2 == t && pw->terms[ti].nav->gate(ga->id) ? ga->id : g->id;
 }
 
@@ -1234,6 +1270,18 @@ int Sim::lineAt(int termId, int itemId) const {
 
 std::string Sim::paxWarning() const {
     if (!pw) return "";
+    // passengers who are stuck right now: the most common reason, with what to build
+    std::map<int, int> n;
+    int total = 0;
+    for (auto& a : pw->pax)
+        if (a.alive && a.st == S_STUCK && a.why >= 0) { n[a.why]++; total++; }
+    if (total) {
+        int best = n.begin()->first;
+        for (auto& e : n) if (e.second > n[best]) best = e.first;
+        char b[64];
+        snprintf(b, sizeof b, "%d PASSENGER%s CANNOT FIND A WAY: ", total, total == 1 ? "" : "S");
+        return b + pw->whys[best];
+    }
     for (auto& T : pw->terms)
         for (auto& is : T.nav->issues) return T.poly->name + ": " + is.text;
     return "";
@@ -1421,10 +1469,18 @@ bool Sim::paxInfo(int idx, unsigned seed, std::vector<std::string>& lines, Vec2*
         case S_SEATED: now_ = f && f->gateOpen ? "SITTING AT THE GATE - BOARDING HAS STARTED" : "SITTING AT THE GATE, WAITING FOR BOARDING"; break;
         case S_STANDING: now_ = "STANDING AT THE GATE - NO FREE SEAT NEARBY (ADD SEATS)"; break;
         case S_BELT: now_ = "WAITING FOR THE BAG AT THE BELT"; break;
-        case S_STUCK: now_ = "CANNOT FIND A WAY - CHECK DOORS, STAIRS AND ZONES (F4 IN THE TERMINAL EDITOR)"; break;
+        case S_STUCK:
+            now_ = "CANNOT FIND A WAY: ";
+            now_ += a.why >= 0 && a.why < (int)pw->whys.size() ? pw->whys[a.why] : std::string("SEE THE ! MARKS IN THE TERMINAL EDITOR (TAB, SELECT THE TERMINAL, EDIT FLOORS)");
+            break;
         default: now_ = goalText(); break;
     }
-    lines.push_back("NOW: " + now_);
+    // a stuck passenger: what is wrong on one line, what to build on the next
+    size_t adv = now_.find(" DO THIS:");
+    if (adv != std::string::npos) {
+        lines.push_back("NOW: " + now_.substr(0, adv));
+        lines.push_back(now_.substr(adv + 1));
+    } else lines.push_back("NOW: " + now_);
 
     // what is done and what comes next
     if (a.dep) {

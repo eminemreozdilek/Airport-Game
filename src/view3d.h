@@ -2,7 +2,9 @@
 #pragma once
 #include "airport.h"
 #include "raylib.h"
+#include "tutorial.h"
 #include <string>
+#include <vector>
 
 class Sim;
 
@@ -26,7 +28,12 @@ Camera3D orbitCamera(Vec2 target, float yaw, float pitch, float distance);
 
 class View3D {
 public:
+    friend class DemoPlayer;
     void open(const Airport* airport, Sim* operations = nullptr, const std::string& savePath = "");
+    // The last part of TUTORIAL 2: contracts until every stand has flights, then watching it run.
+    void startTutorial() { tut = 0; tutShown = -1; }
+    bool tutorialOn() const { return tut >= 0; }
+    int standsInUse() const;   // airline stands with a flight today
     bool frame();  // returns true when the user wants to go back to the design map
     // Self-test screenshots: put the camera somewhere specific (cutFloorIdx >= 0 opens the cutaway).
     void debugView(Vec2 tgt, float yawRad, float pitchRad, float dist, int cutFloorIdx = -1);
@@ -62,4 +69,9 @@ private:
     void hrPage(Rectangle body, Vector2 mp, bool click);
     void flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam);
     void paxPanel(float W, float H, Vector2 mp, Camera3D cam);
+    // tutorial (view3d_ui.cpp)
+    int tut = -1, tutShown = -1;
+    std::vector<TutStep> tutSteps();
+    Rectangle tutRect(float W, float H) const;
+    void tutFrame(float W, float H, Vector2 mp);
 };

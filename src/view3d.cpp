@@ -1216,7 +1216,7 @@ static const AircraftInfo* standAircraft(const Stand& s) {
 static Vec2 standDoor(const Stand& s, const AircraftInfo* ac, float& sill) {
     float fwd, side;
     aircraftDoor(ac, fwd, side, sill);
-    return s.pos + s.nose() * fwd + s.side() * side;
+    return s.parkPos(ac->L) + s.nose() * fwd + s.side() * side;
 }
 
 // How far the bridge is docked right now, 0 (parked, swung away) .. 1 (at the door). Until the
@@ -1549,18 +1549,19 @@ static void drawScene(const Airport& ap, int cutFloor, const FlyingAircraft* fly
         Vec2 d = standDoor(s, ac, sill);
         if (s.boarding == Boarding::StairCar || s.boarding == Boarding::Bus) drawStairCar(d, s.side(), sill);
         if (s.boarding == Boarding::Bus)
-            drawBus(d + s.side() * (std::max(3.0f, sill * 1.5f) + 7.0f) + s.nose() * 4.0f, s.rot);
+            drawBus(d + s.side() * (std::max(3.0f, sill * 1.5f) + 7.0f) + s.nose() * kBusAhead, s.rot);
+        Vec2 P = s.parkPos(ac->L);   // the aircraft stops with its nose at the stop line
         if (s.id % 2 == 0)
-            drawFuelTruck(s.pos - s.side() * (ac->W * 0.5f + 6.0f) - s.nose() * (ac->L * 0.30f), s.rot);   // behind the right wing
-        Vec2 bc = s.pos - s.side() * (ac->W * 0.5f + 3.5f) + s.nose() * (ac->L * 0.42f);                  // baggage train by the forward hold
+            drawFuelTruck(P - s.side() * (ac->W * 0.5f + 6.0f) - s.nose() * (ac->L * 0.30f), s.rot);   // behind the right wing
+        Vec2 bc = P - s.side() * (ac->W * 0.5f + 3.5f) + s.nose() * (ac->L * 0.42f);                  // baggage train by the forward hold
         drawTug(bc, s.rot + kPi);
         drawBaggageCart(bc - s.nose() * 4.2f, s.rot, (unsigned)s.id * 3);
         drawBaggageCart(bc - s.nose() * 7.6f, s.rot, (unsigned)s.id * 3 + 1);
         for (float sg : {-1.0f, 1.0f}) {
-            box(s.pos + s.side() * (sg * ac->span * 0.48f), s.rot, 0.4f, 0.4f, 0, 0.6f, K(255, 110, 20, MAT_PAINT));
-            box(s.pos + s.side() * (sg * ac->span * 0.48f) - s.nose() * 3.0f, s.rot, 0.4f, 0.4f, 0, 0.6f, K(255, 110, 20, MAT_PAINT));
+            box(P + s.side() * (sg * ac->span * 0.48f), s.rot, 0.4f, 0.4f, 0, 0.6f, K(255, 110, 20, MAT_PAINT));
+            box(P + s.side() * (sg * ac->span * 0.48f) - s.nose() * 3.0f, s.rot, 0.4f, 0.4f, 0, 0.6f, K(255, 110, 20, MAT_PAINT));
         }
-        drawAircraftModel(ac, s.pos, 0, s.rot, 0, s.id);
+        drawAircraftModel(ac, P, 0, s.rot, 0, s.id);
     }
     if (fly && fly->on) drawAircraftModel(aircraftById("A320"), fly->pos, fly->alt, fly->rot, fly->pitch, 0);
     rlDrawRenderBatchActive();

@@ -159,8 +159,8 @@ void Sim::reset() {
     vehicles.clear();
     buildGraph();
     buildVehicles();
-    standIntl.assign(ap->stands.size(), 0);
-    for (size_t i = 0; i < ap->stands.size(); i++) standIntl[i] = ap->standZone(ap->stands[i]) == PaxZone::Intl ? 1 : 0;
+    standServe.assign(ap->stands.size(), 0);
+    for (size_t i = 0; i < ap->stands.size(); i++) standServe[i] = (signed char)ap->standServes(ap->stands[i]);
     paxReset();
     mgmtReset();
     rwyLock.assign(ap->runways.size(), -1);
@@ -376,10 +376,11 @@ bool Sim::standFits(const Stand& s, const AircraftInfo* ac, const Offer* o) cons
     if (ac->span > s.width - 0.1f || ac->L > s.length - 1.0f) return false;
     if (o) {
         if (s.use != 0) return false;
-        // international flights only at international gates, domestic ones only at the others
+        // international flights only at international gates, domestic ones only at the others (a
+        // bridge to one gate of each takes both); a stand without any gate takes domestic flights
         size_t si = (size_t)(&s - ap->stands.data());
-        bool intl = si < standIntl.size() && standIntl[si] != 0;
-        if (o->intl != intl) return false;
+        int serve = si < standServe.size() && standServe[si] ? standServe[si] : 1;
+        if (!(serve & (o->intl ? 2 : 1))) return false;
     } else if (s.use != 1) return false;
     return true;
 }
@@ -451,7 +452,7 @@ int Sim::pickStand(const Flight& f, bool nowFree) const {
 int Sim::standsOfClass(int cls, bool intl) const {
     int n = 0;
     for (size_t i = 0; i < ap->stands.size(); i++)
-        if (ap->stands[i].use == 0 && ap->stands[i].cls() == cls && (i < standIntl.size() && standIntl[i] != 0) == intl) n++;
+        if (ap->stands[i].use == 0 && ap->stands[i].cls() == cls && (i < standServe.size() && standServe[i] ? standServe[i] : 1) & (intl ? 2 : 1)) n++;
     return n;
 }
 
@@ -549,7 +550,7 @@ void Sim::planDay(int day, bool first) {
             f.sta = now - 1500;
             f.sdt = now + 780 + 300.0 * k++;
             f.ph = Phase::Parked;
-            f.pose.pos = s.pos;
+            f.pose.pos = s.parkPos(f.ac->L);
             f.pose.rot = s.rot;
             f.tPark = f.tSvc = now - 1500;
             f.ramp = true;
@@ -681,14 +682,16 @@ void Sim::follow(Flight& f, float h, float vmax, float brake) {
         int& own = nodes[ev.node].owner;
         const Flight* o = own >= 0 ? flightById(own) : nullptr;
         if (!o || own == f.id) { own = f.id; ev.locked = true; continue; }
-        float lim = ev.s - (L * 0.5f + 24);
+        // wait short of the junction by more than half the other's wingspan: its wingtips sweep
+        // that far to the side when it crosses
+        float lim = ev.s - (L * 0.5f + std::max(24.0f, o->ac->span * 0.5f + 12.0f));
         if (lim < stop) { stop = std::max(lim, f.s); why = "GIVING WAY TO " + o->call + " AT A TAXI JUNCTION"; }
         break;
     }
     for (auto& g : flights) {
         if (g.id == f.id || !onGround(g) || g.ph == Phase::Parked || g.ph == Phase::PushWait) continue;
-        if (dist(g.pose.pos, f.pose.pos) > bd + L + g.ac->L + 120) continue;
-        float radius = g.ac->L * 0.5f + 10;
+        if (dist(g.pose.pos, f.pose.pos) > bd + L + std::max(g.ac->L, g.ac->span) + 120) continue;
+        float radius = std::max(g.ac->L, g.ac->span) * 0.5f + 10;   // its tail or its wingtips
         for (float u = f.s + L * 0.5f; u < f.s + L * 0.5f + bd + 45; u += 5) {
             if (dist(pathPoint(f, u), g.pose.pos) >= radius) continue;
             bool close = u < f.s + L * 0.5f + 14;
@@ -849,8 +852,8 @@ bool Sim::planArrival(Flight& f, bool commit, const Flight* holder, bool* noHold
         cur = nxt;
     }
     (void)cur;
-    add(st.pos, 4);
-    add(st.pos + st.nose() * w, 4);
+    add(st.parkPos(L), 4);   // nose to the stop line at the front of the stand
+    add(st.parkPos(L) + st.nose() * w, 4);
     finishPath(f, w);
     for (size_t i = 0; i < sv.size() && i < f.segV.size(); i++) f.segV[i] = sv[i];
     for (auto& rs : f.route) rs.sEnd = f.cum[(int)rs.sEnd];
@@ -1273,8 +1276,8 @@ bool Sim::replanFromHold(Flight& f, int standId) {
         f.route.push_back(rs);
         f.nodes.push_back({nxt, (float)(f.path.size() - 1)});
     }
-    add(st.pos, 4);
-    add(st.pos + st.nose() * w, 4);
+    add(st.parkPos(L), 4);
+    add(st.parkPos(L) + st.nose() * w, 4);
     finishPath(f, w);
     for (size_t i = 0; i < sv.size() && i < f.segV.size(); i++) f.segV[i] = sv[i];
     for (auto& rs : f.route) rs.sEnd = f.cum[(int)rs.sEnd];
@@ -1340,8 +1343,8 @@ bool Sim::planDeparture(Flight& f, bool commit) {
     f.swing = 0;
     f.path.clear();
     auto add = [&](Vec2 p) { if (f.path.empty() || dist(f.path.back(), p) > 0.3f) f.path.push_back(p); };
-    add(st.pos + st.nose() * w);
-    add(st.pos);
+    add(st.parkPos(L) + st.nose() * w);
+    add(st.parkPos(L));
     add(nodes[sn].p);
     f.nodes.push_back({sn, (float)(f.path.size() - 1)});
     auto edgePts = [&](const RouteStep& rs) {
@@ -1529,7 +1532,7 @@ void Sim::updGround(Flight& f, float h) {
             if (f.gHold < 0 && f.s >= f.sStop - 0.4f && f.v < 0.3f && st) {
                 f.ph = Phase::Parked;
                 f.tPark = now;
-                f.pose.pos = st->pos;
+                f.pose.pos = st->parkPos(L);
                 f.pose.rot = st->rot;
                 f.pose.flaps = f.pose.spoilers = f.pose.reversers = 0;
                 f.v = 0;
