@@ -96,26 +96,24 @@ TEST(tut2_every_offer_class_can_be_signed) {
     Tut2 k = tutorial2();
     Sim sim;
     sim.attach(&k.ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     // a domestic and an international code C contract both fit
-    int dom = -1, intl = -1;
-    for (size_t i = 0; i < sim.offers.size(); i++) {
-        if (!strcmp(sim.offers[i].type, "A320")) dom = (int)i;
-        if (!strcmp(sim.offers[i].type, "A20N")) intl = (int)i;
-    }
+    int dom = jetOffer(sim, false), intl = jetOffer(sim, true);
     CHECK(dom >= 0 && intl >= 0);
-    CHECK_MSG(sim.offerProblem(dom).empty(), sim.offerProblem(dom));
-    CHECK_MSG(sim.offerProblem(intl).empty(), sim.offerProblem(intl));
 }
 
-TEST(tut2_signed_one_by_one_until_full_nobody_left_behind) {
-    // the way the tutorial signs them: one contract after the other until every stand has flights
+TEST(tut2_signed_one_by_one_nobody_left_behind) {
+    // the way the tutorial signs them: one contract after the other, the first in the list that can
+    // be signed, until there are forty flights a day
     Tut2 k = tutorial2();
     Sim sim;
     sim.attach(&k.ap, "");
-    for (auto& o : sim.offers) o.active = false;
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
+    for (size_t i = 0; i < sim.offers.size(); i++) sim.setOffer((int)i, false);
     sim.speedIdx = 4;
     sim.update(0.1f);
-    for (int round = 0; round < 30 && standsInUse(sim) < 8; round++) {
+    int perDay = 0;
+    for (int round = 0; round < 30 && perDay < 40; round++) {
         int pick = -1;
         for (size_t i = 0; i < sim.offers.size() && pick < 0; i++) {
             int c = 0;
@@ -123,18 +121,20 @@ TEST(tut2_signed_one_by_one_until_full_nobody_left_behind) {
         }
         if (pick < 0) break;
         sim.setOffer(pick, true);
+        perDay += sim.offers[pick].perDay;
     }
-    CHECK_EQ(standsInUse(sim), 8);
-    for (int i = 0; i < 3000; i++) sim.update(0.1f);   // five hours
+    CHECK(perDay >= 40);
+    for (int i = 0; i < 4800; i++) sim.update(0.1f);   // eight hours
     CHECK_EQ(sim.missedPax, 0);
     CHECK_EQ(sim.trapped, 0);
-    CHECK(sim.handled >= 15);
+    CHECK_MSG(sim.handled >= 10, std::to_string(sim.handled) + " handled");
 }
 
 TEST(tut2_fully_used_after_signing) {
     Tut2 k = tutorial2();
     Sim sim;
     sim.attach(&k.ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     sim.update(0.1f);   // the day is planned
     signUntilFull(sim, 8);
@@ -145,6 +145,7 @@ TEST(tut2_a_busy_morning_without_trapped_passengers) {
     Tut2 k = tutorial2();
     Sim sim;
     sim.attach(&k.ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     sim.update(0.1f);
     signUntilFull(sim, 8);

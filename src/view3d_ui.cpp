@@ -4,6 +4,7 @@
 // are in view3d_office.cpp. All in the DOS-CAD chrome of the design map.
 #include "view3d.h"
 #include "view3d_ui.h"
+#include "mobile.h"
 #include "render3d.h"
 #include "sim.h"
 #include "termnav.h"
@@ -159,6 +160,8 @@ void View3D::debugView(Vec2 tgt, float yawRad, float pitchRad, float dist, int c
 
 void View3D::debugSim(const std::string& what) {
     if (!sim) return;
+    if (what == "simclosed") { debugView({-60, 380}, 0.35f, 0.42f, 420); return; }   // as a new airport starts: closed
+    if (!sim->opened) sim->setOpen(true, true);   // the pictures show a busy airport: every stand taken at once
     auto warp = [&](double maxSec, const std::function<const Flight*()>& stop) -> const Flight* {
         sim->speedIdx = 2;
         double end = sim->now + maxSec;
@@ -251,6 +254,33 @@ void View3D::debugSim(const std::string& what) {
         sim->speedIdx = 0;
         TraceLog(LOG_INFO, "%s: %d people standing at %.0f,%.0f floor %d", what.c_str(), best, at.x, at.y, fl);
         debugView(at, belt ? 0.9f : 0.5f, 0.55f, 34, fl);
+    } else if (what == "simesc" || what == "simesc0") {
+        // the top (simesc) or the foot (simesc0) of the first stairs / escalator that joins two floors
+        Vec2 at{0, 0};
+        int fl = 0;
+        Airport& apw = const_cast<Airport&>(*ap);   // a picture only: an escalator is put in when the airport has none
+        bool any = false;
+        for (auto& t : apw.terminals)
+            for (auto& f : t.floors)
+                for (auto& it : f.items) any |= it.type == ItemType::Escalator;
+        if (!any && !apw.terminals.empty() && apw.terminals[0].floors.size() >= 2) {
+            PolyArea& t = apw.terminals[0];
+            Vec2 lo{1e9f, 1e9f}, hi{-1e9f, -1e9f};
+            for (auto& p : t.pts) { lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); }
+            std::vector<Vec2> spots;   // tried from the middle out
+            for (float y = lo.y + 8; y < hi.y - 8; y += 3)
+                for (float x = lo.x + 8; x < hi.x - 8; x += 3) spots.push_back({x, y});
+            Vec2 mid = (lo + hi) * 0.5f;
+            std::sort(spots.begin(), spots.end(), [&](Vec2 a, Vec2 b) { return dist(a, mid) < dist(b, mid); });
+            for (auto& sp : spots)
+                if (placeItem(apw, t, 0, ItemType::Escalator, sp, 0, nullptr, nullptr) >= 0) break;
+        }
+        for (auto& t : ap->terminals)
+            for (int fi = 1; fi < (int)t.floors.size() && at.x == 0; fi++)
+                for (auto& it : t.floors[fi].items)
+                    if (it.type == ItemType::Escalator && floorLinkPartner(t, fi, it, fi - 1) >= 0) { at = it.pos; fl = what == "simesc" ? fi : fi - 1; break; }
+        warp(600, []() { return nullptr; });
+        debugView(at, 0.7f, 0.95f, 30, fl);
     } else if (what.rfind("simv_", 0) == 0) {
         // simv_<minutes>_<x>_<y>_<floor>_<distance>_<yaw x100>_<pitch x100>: run on, then look at a place indoors
         int mins = 30, x = 0, y = 500, fl = 0, dd = 40, yw = 50, pt = 55;
@@ -317,6 +347,8 @@ void View3D::debugSim(const std::string& what) {
             follow = true;
             debugView(pick->pos, 0.6f, 0.7f, 30, pick->floor);
         }
+    } else if (what == "simdepot") { warp(1500, []() { return nullptr; }); debugView({530, 244}, 0.6f, 0.45f, 110); }
+    else if (what == "simdepotnear") { warp(1500, []() { return nullptr; }); debugView({545, 232}, 2.4f, 0.25f, 40);
     } else if (what == "simremote") { warp(2400, []() { return nullptr; }); debugView({830, 300}, 0.5f, 0.5f, 260); }
     sim->paused = true;
 }
@@ -327,6 +359,10 @@ void View3D::debugSim(const std::string& what) {
 
 int View3D::standsInUse() const {
     if (!sim) return 0;
+    return std::max(sim->plannedStands(), flightStands());
+}
+
+int View3D::flightStands() const {
     std::vector<int> used;
     for (auto& f : sim->flights)
         if (f.airline >= 0 && f.stand >= 0 && f.ph != Phase::Cancelled && std::find(used.begin(), used.end(), f.stand) == used.end()) used.push_back(f.stand);
@@ -346,9 +382,14 @@ std::vector<TutStep> View3D::tutSteps() {
         st.push_back(std::move(s));
         return st.back();
     };
+    add("OPEN THE AIRPORT",
+        {"The airport is still closed: no aircraft", "come. The panel at the left says what is", "ready. Click OPEN THE AIRPORT: the first",
+         "aircraft arrive 45 minutes later, in the", "order of their schedule."},
+        [this]() { return sim && sim->opened; })
+        .demo = {{TA_UI, 0, "OPEN THE AIRPORT"}};
     add("OPERATIONS: THE COO",
-        {"The airport is live: aircraft land, turn", "round on your stands and take off again.", "Flights come with contracts. Press O (or",
-         "click O OPERATIONS, top right): the office", "of the COO, the chief operating officer."},
+        {"Aircraft land, turn round on your stands", "and take off again. Flights come with", "contracts. Press O (or click O OPERATIONS,",
+         "top right): the office of the COO, the", "chief operating officer."},
         [this]() { return page == 1; })
         .demo = {{TA_UI, 0, "O  OPERATIONS"}};
     add("SIGN CONTRACTS UNTIL EVERY STAND IS USED",
@@ -426,8 +467,13 @@ bool View3D::frame() {
     Rectangle rBoard = {W - bw - 4.0f * U, 40.0f * U, bw, boardH(sim, H)};
     Rectangle rDetail = detailRect(H);
     const Flight* sf = sim ? sim->flightById(sel) : nullptr;
+    // a closed airport: what is ready for the opening, in a panel at the left
+    std::vector<std::string> openList;
+    std::vector<int> openState;
+    if (sim && !sim->opened) openList = sim->openChecklist(&openState);
+    Rectangle rOpen = {6.0f * U + mobileLeft(), 96.0f * U, 520.0f * U, (58.0f + 12.0f * openList.size()) * U};
     bool overUi = page != 0 || mp.y < 38.0f * U || (sim && board && hit(rBoard, mp)) || ((sf || selPax >= 0) && hit(rDetail, mp)) ||
-                  (tut >= 0 && hit(tutRect(W, H), mp));
+                  (tut >= 0 && hit(tutRect(W, H), mp)) || (!openList.empty() && hit(rOpen, mp));
     // a click on the 3D world that is not a drag picks what is under the mouse
     bool pickNow = false;
     if (click) { pressed = !overUi; pressAt = mp; }
@@ -598,6 +644,15 @@ bool View3D::frame() {
             nx = bLab.x + bLab.width + txtW(fl) + 22.0f * U;
         }
         if (sim) {
+            // open or close the airport: closed, no aircraft come (the ones under way still land)
+            Rectangle bo = {std::max(nx, W - 658.0f * U) - 134.0f * U, bCut.y, 130.0f * U, bCut.height};
+            if (sim->opened) {
+                if (button(bo, "CLOSE THE AIRPORT", false, mp)) sim->setOpen(false);
+            } else {
+                bool can = sim->openProblem().empty();
+                DrawRectangleRec({bo.x - 2.0f * U, bo.y - 2.0f * U, bo.width + 4.0f * U, bo.height + 4.0f * U}, can ? cOk : cWarn);
+                if (button(bo, "OPEN THE AIRPORT", true, mp) && can) sim->setOpen(true);
+            }
             Rectangle b = {std::max(nx, W - 658.0f * U), bCut.y, 106.0f * U, bCut.height};
             if (button(b, "O  OPERATIONS", false, mp)) page = 1;   // the three offices: COO, CFO, HR
             b.x += b.width + 4.0f * U; b.width = 86.0f * U;
@@ -669,12 +724,34 @@ bool View3D::frame() {
             txt(w, 6.0f * U, noteY + 2.0f * U, Color{255, 170, 60, 255});
             noteY += 14.0f * U;
         }
-        std::string staff = sim->staffWarning();
-        if (!staff.empty()) {
-            const char* w = fit("STAFF (H): " + staff, W - 500.0f * U);
+        for (auto& [label, text] : {std::pair<const char*, std::string>{"STAFF (H): ", sim->staffWarning()},
+                                    {"VEHICLES (O, 6 FLEET): ", sim->fleetWarning()}, {"FUEL (B, 3 FUEL): ", sim->fuelWarning()}}) {
+            if (text.empty()) continue;
+            const char* w = fit(label + text, W - 500.0f * U);
             DrawRectangleRec({0, noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
             txt(w, 6.0f * U, noteY + 2.0f * U, cDosYel);
             noteY += 14.0f * U;
+        }
+        if (!openList.empty()) {
+            // closed: the checklist, and the way to open
+            rOpen.y = std::max(rOpen.y, noteY + 6.0f * U);
+            DrawRectangleRec({rOpen.x + 4.0f * U, rOpen.y + 4.0f * U, rOpen.width, rOpen.height}, Fade(BLACK, 0.5f));
+            DrawRectangleRec(rOpen, cDosBlue);
+            DrawRectangleLinesEx(rOpen, (float)U, cDosCyan);
+            float x = rOpen.x + 10.0f * U, y = rOpen.y + 7.0f * U;
+            txt("THE AIRPORT IS CLOSED: NO AIRCRAFT COME UNTIL YOU OPEN IT", x, y, cDosYel);
+            y += 13.0f * U;
+            for (size_t i = 0; i < openList.size(); i++) {
+                int s = openState[i];
+                txt(s == 0 ? "[OK]" : s == 1 ? "[ ! ]" : "[NO]", x, y, s == 0 ? cOk : s == 1 ? cDosYel : cWarn);
+                txt(fit(openList[i], rOpen.width - 62.0f * U), x + 40.0f * U, y, WHITE);
+                y += 12.0f * U;
+            }
+            std::string why = sim->openProblem();
+            Rectangle bo = {x, y + 4.0f * U, 160.0f * U, 16.0f * U};
+            if (button(bo, "OPEN THE AIRPORT", why.empty(), mp) && why.empty()) sim->setOpen(true);
+            txt(why.empty() ? "THE FIRST AIRCRAFT ARRIVE 45 MIN AFTER OPENING, IN SCHEDULE ORDER" : "FIRST DO WHAT [NO] SAYS",
+                bo.x + bo.width + 10.0f * U, bo.y + 4.0f * U, why.empty() ? cOk : cWarn);
         }
     }
     const char* prob = r3dProblem();
@@ -730,10 +807,10 @@ void View3D::flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam
         for (auto& f : sim->flights) if (f.ph == Phase::Scheduled) next.push_back(&f);
         std::sort(next.begin(), next.end(), [](const Flight* a, const Flight* b) { return a->sta < b->sta; });
         for (size_t i = 0; i < next.size() && i < 8; i++) list.push_back(next[i]);
-        if (hit(rBoard, mp)) scroll[0] = std::max(0.0f, scroll[0] - GetMouseWheelMove() * 3);
+        if (hit(rBoard, mp)) scroll[0] = std::max(0.0f, scroll[0] - (GetMouseWheelMove() + mobileScroll()) * 3);
         scroll[0] = std::min(scroll[0], std::max(0.0f, (float)list.size() - 6));
         float yEnd = rBoard.y + rBoard.height - 10.0f * U;
-        if (list.empty()) txt("NO FLIGHTS - SIGN A CONTRACT IN OPERATIONS (O)", x0, y, cDosYel);
+        if (list.empty()) txt(!sim->opened ? "NO FLIGHTS - THE AIRPORT IS CLOSED: OPEN IT (TOP RIGHT)" : "NO FLIGHTS - SIGN A CONTRACT IN OPERATIONS (O)", x0, y, cDosYel);
         for (size_t i = (size_t)scroll[0]; i < list.size(); i++) {
             const Flight& f = *list[i];
             float rh = f.wait.empty() ? 11.0f * U : 21.0f * U;
@@ -849,7 +926,7 @@ Rectangle View3D::detailRect(float H) const {
     float h = 112.0f * U;
     if (selPax < 0 && f && (f->ph == Phase::Parked || f->ph == Phase::PushWait)) h = 158.0f * U;
     if (selPax >= 0) h = 103.0f * U;
-    return {4.0f * U, H - 20.0f * U - h, 720.0f * U, h};
+    return {4.0f * U + mobileLeft(), H - 20.0f * U - h, 720.0f * U, h};
 }
 
 // A click on the 3D world: the passenger under the mouse, otherwise the aircraft.

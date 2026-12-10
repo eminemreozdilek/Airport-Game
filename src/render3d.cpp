@@ -54,9 +54,18 @@ uniform float uShadowBias;
 uniform float uTime;
 uniform vec4 uAcA;
 uniform vec4 uAcB;
-uniform vec4 uAcC;
-uniform vec4 uAcD;
-uniform vec4 uAcDoors;
+uniform vec4 uAcN;
+uniform vec3 uAcRows[2];
+uniform int uAcRowN;
+uniform vec4 uAcDoors[12];
+uniform float uAcDoorK[12];
+uniform int uAcDoorN;
+uniform vec3 uAcPanes[40];
+uniform int uAcPaneN;
+uniform vec3 uAcMask[16];
+uniform int uAcMaskN;
+uniform vec4 uAcGbox;
+uniform vec2 uAcGz;
 uniform vec3 uAcTail;
 uniform vec3 uAcBelly;
 uniform vec3 uAcStripe;
@@ -95,28 +104,26 @@ float shadowAt(float ndl) {
     return s / 9.0;
 }
 
-float sdBox(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-}
-
 // The fuselage paint, worked out per pixel in model space (after bodyCol in plane3d.js):
-// livery scheme, door outlines, rounded cabin windows, flight-deck glazing.
+// livery scheme, radome, door outlines, rounded cabin windows, the panes of the flight deck.
+// lp: the point in the mesh, px: metres to the pixel there.
 vec3 paintFuselage(vec3 lp, float px, out float glassK) {
-    float L = uAcA.x, Ln = uAcA.y, Lt = uAcA.z, Rz = uAcA.w;
+    float L = uAcA.x, Lt = uAcA.z, Rz = uAcA.w, R = uAcB.w;
     float xn = L * 0.5 - lp.x;
     float z = lp.y + uAcB.x;
     float zr = z / Rz, zw = uAcB.y;
+    float pxm = 1.0 / px;
     vec3 C = vec3(0.955, 0.962, 0.972);
     int sc = uAcScheme;
-    float Ls = min(Lt, 5.2 * uAcD.x);
+    float Ls = min(Lt, 5.2 * R);
     if (sc == 1) {            // white, pale belly, the tail colour sweeps up the rear fuselage
         if (zr < -0.62) C = uAcBelly;
         float d = Ls * (0.26 + 0.7 * (z + Rz) / (2.0 * Rz)) - (L - xn);
         if (d > 0.0) C = uAcTail; else if (d > -0.34) C = uAcStripe;
-    } else if (sc == 2) {     // a cheatline through the windows, the belly below it
+    } else if (sc == 2) {     // a cheatline through the windows, the belly below it; it narrows with the nose
         float bw = max(0.36, 0.24 * Rz);
-        if (z < zw - bw) C = uAcBelly; else if (z < zw + bw) C = uAcStripe; else if (z < zw + bw * 1.22 && z > zw + bw * 1.1) C = uAcStripe;
+        if (xn < uAcN.x) bw *= min(1.0, 1.15 * pow(1.0 - pow(1.0 - max(xn, 0.0) / uAcN.x, 2.0), uAcN.y));
+        if (z < zw - bw) C = uAcBelly; else if (z < zw + bw) C = uAcStripe; else if (z < zw + bw * 1.22 && z > zw + bw * 1.1 && pxm > 8.0) C = uAcStripe;
     } else if (sc == 3) {     // the tail colour rises in a wave to the tail
         float t = clamp((xn / L - 0.3) / 0.7, 0.0, 1.0);
         float d = zr - (-0.5 + 1.62 * t * t * (3.0 - 2.0 * t) * (0.55 + 0.45 * t));
@@ -128,64 +135,83 @@ vec3 paintFuselage(vec3 lp, float px, out float glassK) {
         if (zr < -0.62) C = uAcBelly;
     }
     glassK = 0.0;
+    // ---- the radome: dark on the early types, else only its seam
+    if (xn < uAcN.z) C = vec3(0.196, 0.212, 0.235);
+    else if (pxm > 11.0 && xn < uAcN.w + 0.06 && abs(xn - uAcN.w) < max(0.012, 0.5 * px)) C *= 0.9;
+    // ---- doors: a thin dark line round each, a small window in a cabin door
     bool win = true;
-    // ---- doors: a thin dark line round each, a small window in it
-    float hw = uAcC.x, dh = uAcC.y, zf = zw - 0.95;
-    float lineFade = clamp(0.07 / px, 0.0, 1.0);
-    for (int i = 0; i < 4; i++) {
-        float D = uAcDoors[i];
-        if (D <= 0.0) continue;
-        vec2 q = vec2(xn - D, z - (zf + dh * 0.5));
-        float d = sdBox(q, vec2(hw, dh * 0.5), 0.14);
-        if (d < 0.0) {
-            win = false;
-            float lw = max(0.035, px * 1.2);
-            if (d > -lw) C *= 1.0 - 0.5 * lineFade;
-            else if (abs(q.x) < 0.12 && z > zf + dh - 0.68 && z < zf + dh - 0.36) { C = mix(C, vec3(0.15, 0.20, 0.25), lineFade); glassK = lineFade; }
-        } else if (abs(q.x) < hw + 0.06 && z < zf && z > zf - 0.1) {
-            C = mix(C, C * 0.68 + 0.14, lineFade);   // the sill plate
-        }
+    if (pxm > 5.0) for (int i = 0; i < 12; i++) {
+        if (i >= uAcDoorN) break;
+        vec4 D = uAcDoors[i];
+        float kd = uAcDoorK[i], hw = D.y, dx = abs(xn - D.x);
+        if (kd < 0.5 && pxm > 10.0 && dx < hw + 0.06 && z < D.z && z > D.z - 0.12) { C = C * 0.68 + vec3(0.141, 0.149, 0.165); break; }   // the sill plate
+        if (dx > hw || z < D.z || z > D.w) continue;
+        if (kd > 1.5 && lp.z < 0.0) continue;
+        float hh = (D.w - D.z) * 0.5, dz = abs(z - (D.z + D.w) * 0.5), rc = kd > 1.5 ? 0.1 : 0.14;
+        float qx = dx - hw + rc, qz = dz - hh + rc, lw = pxm > 28.0 ? 0.04 : 1.1 * px;
+        float d = (qx > 0.0 && qz > 0.0) ? rc - length(vec2(qx, qz)) : min(hw - dx, hh - dz);
+        if (d < 0.0) continue;
+        if (kd < 0.5 || kd > 1.5) win = false;
+        if (d < lw) C *= 1.0 - min(0.5, 0.03 * pxm + 0.08) * (kd > 1.5 ? 0.8 : 1.0);
+        else if (kd < 0.5 && pxm > 11.0 && dx < 0.12 && z > D.w - 0.68 && z < D.w - 0.36) { C = vec3(0.149, 0.196, 0.251); glassK = 1.0; }
+        break;
     }
     // ---- cabin windows: from far off a dark line, close to each window with its rounded corners
-    if (win && xn > uAcB.z && xn < uAcB.w) {
-        for (int r = 0; r < 2; r++) {
-            float rz = (r == 0) ? zw : uAcC.w;
-            if (r == 1 && uAcC.w == 0.0) break;
-            float wz = z - rz;
-            if (abs(wz) < 0.2) {
-                float wp = uAcC.z;
-                float wx = (fract((xn - uAcB.z) / wp) - 0.5) * wp;
-                float t = wx / 0.118, e = wz / 0.168;
+    if (win) for (int i = 0; i < 2; i++) {
+        if (i >= uAcRowN) break;
+        vec3 rw = uAcRows[i];
+        float wz = z - rw.x;
+        if (wz > -0.2 && wz < 0.2 && xn > rw.y && xn < rw.z) {
+            float wp = uAcB.z, wx = (fract((xn - rw.y) / wp) - 0.5) * wp;
+            float farK = clamp((12.0 - pxm) / 5.0, 0.0, 1.0), a = 0.0, t = 0.0;
+            if (farK < 1.0) {
+                float e = wz / 0.168;
+                t = wx / 0.118;
                 t *= t; e *= e;
-                float v = 1.0 - sqrt(sqrt(t * t + e * e));
-                float a = clamp(v * 0.118 / px * 1.4 + 0.5, 0.0, 1.0);
-                float farK = smoothstep(0.07, 0.16, px);
-                a = mix(a, abs(wz) < 0.13 ? 0.5 : 0.0, farK);
-                if (v > -0.25 && v < 0.0 && farK < 0.5) C *= 0.93;   // the frame
-                C = mix(C, vec3(0.12, 0.165, 0.22), a);
-                glassK = max(glassK, a * (1.0 - farK));
+                t = 1.0 - sqrt(sqrt(t * t + e * e));
+                a = clamp(t * 0.118 * pxm * 1.4 + 0.5, 0.0, 1.0);
             }
+            if (farK > 0.0 && abs(wz) < 0.13) a = a * (1.0 - farK) + 0.5 * farK; else a *= 1.0 - farK;
+            if (a > 0.0) {
+                // the frame catches the light, the glass is dark
+                if (pxm > 22.0 && t < 0.2) C += mix(vec3(0.118), vec3(-0.133, -0.133, -0.118), step(vec3(0.5), C)) * a;
+                else { C = mix(C, vec3(0.118, 0.165, 0.22), a); if (a > 0.6) glassK = max(glassK, a * (1.0 - farK)); }
+            }
+            break;
         }
     }
-    // ---- the flight deck: two windscreen panes meeting on the middle line, two side panes
-    {
-        float zn = uAcD.y, zs = uAcD.z;
-        float x0 = 0.20 * Ln, xm = 0.38 * Ln, x1 = 0.52 * Ln;
-        if (xn > x0 && xn < x1 && z > zs) {
-            float t = clamp(xn / Ln, 0.0, 1.0);
-            float pT = zn + (Rz - zn) * pow(1.0 - pow(1.0 - t, 1.9), 0.72);
-            pT += uAcD.w * smoothstep(0.02 * L, 0.09 * L, xn) * (1.0 - smoothstep(0.22 * L, 0.32 * L, xn));   // upper-deck hump
-            float ztop = zs + (xm - x0) * 0.6;
-            bool glass;
-            if (xn < xm) glass = z < zs + (xn - x0) * 0.6 + 0.04 && abs(lp.z) > 0.04 && xn < xm - 0.05;
-            else glass = z < min(pT - 0.14, ztop) && xn > xm + 0.05 && abs(xn - (xm + x1) * 0.5) > 0.045 && xn < x1 - (z - zs) * 0.3;
-            if (glass && z > zs + 0.03) {
-                float k = clamp((z - zs) / max(ztop - zs, 0.05), 0.0, 1.0);
-                C = mix(vec3(0.05, 0.075, 0.11), vec3(0.125, 0.18, 0.25), k * k);
-                glassK = 1.0;
-            } else {
-                C *= 0.80;   // the dark frame round the panes
+    // ---- the flight deck: each pane an outline in the side view with its corners rounded; the two windscreen panes
+    // meet on the middle line, where a post is left between them
+    if (xn > uAcGbox.x && xn < uAcGbox.y && z > uAcGbox.z && z < uAcGbox.w) {
+        float ga = 0.0;
+        if (uAcMaskN > 0) {   // the black surround
+            float m = -9.0;
+            for (int j = 0; j < 16; j++) {
+                if (j >= uAcMaskN) break;
+                vec3 e = uAcMask[j];
+                m = max(m, e.x * xn + e.y * z - e.z);
             }
+            if (m < 0.09) C = vec3(0.086, 0.094, 0.11);
+        }
+        for (int i = 0; i < 8; i++) {
+            if (i >= uAcPaneN) break;
+            float m = -9.0, s = 0.0;
+            for (int j = 0; j < 5; j++) {
+                vec3 e = uAcPanes[i * 5 + j];
+                float d = e.x * xn + e.y * z - e.z;
+                m = max(m, d);
+                d += 0.05;
+                if (d > 0.0) s += d * d;
+            }
+            if (m >= 0.0 || (i == 0 && abs(lp.z) < 0.04)) continue;
+            ga = max(ga, (0.05 - sqrt(s)) * pxm + 0.5);
+        }
+        if (ga > 0.0) {
+            ga = min(ga, 1.0);
+            float t = clamp((z - uAcGz.x) / uAcGz.y, 0.0, 1.0);
+            t *= t;
+            C = mix(C, vec3(0.047, 0.075, 0.11) + vec3(0.078, 0.106, 0.141) * t, ga);
+            glassK = max(glassK, ga);
         }
     }
     return C;
@@ -262,7 +288,21 @@ void main() {
 }
 )GLSL";
 
+#ifdef __ANDROID__
+const int kShadowSize = 2048;   // phones: a quarter of the memory and the fill
+#else
 const int kShadowSize = 4096;
+#endif
+
+// OpenGL ES 3 (Android) takes the same shaders, declared as GLSL ES 3.00 with full precision.
+std::string glslFor(const char* src) {
+    std::string s = src;
+#ifdef __ANDROID__
+    const std::string from = "#version 330", to = "#version 300 es\nprecision highp float;\nprecision highp int;";
+    if (s.compare(0, from.size(), from) == 0) s.replace(0, from.size(), to);
+#endif
+    return s;
+}
 
 Shader g_sh{};
 bool g_tried = false, g_ok = false, g_shadowOk = false, g_pass = false;
@@ -270,7 +310,8 @@ unsigned int g_fbo = 0, g_depthTex = 0;
 Material g_matLit{}, g_matPlain{};
 Vector3 g_sun = {-0.42f, 0.74f, 0.52f};
 int locModel, locLightVP, locSun, locEye, locMesh, locShadowOn, locShadowMap, locTexel, locBias, locTime;
-int locAcA, locAcB, locAcC, locAcD, locAcDoors, locAcTail, locAcBelly, locAcStripe, locAcScheme;
+int locAcA, locAcB, locAcN, locAcRows, locAcRowN, locAcDoors, locAcDoorK, locAcDoorN, locAcPanes, locAcPaneN, locAcMask, locAcMaskN, locAcGbox, locAcGz;
+int locAcTail, locAcBelly, locAcStripe, locAcScheme;
 
 // The game is a windowed program without a console, so the GPU driver's shader messages are
 // collected here and written to a file the player can open.
@@ -288,7 +329,7 @@ void init() {
     g_matPlain = LoadMaterialDefault();
     g_log.clear();
     SetTraceLogCallback(logCapture);
-    g_sh = LoadShaderFromMemory(kVS, kFS);
+    g_sh = LoadShaderFromMemory(glslFor(kVS).c_str(), glslFor(kFS).c_str());
     SetTraceLogCallback(nullptr);
     g_ok = g_sh.id != 0 && g_sh.id != rlGetShaderIdDefault();
     if (!g_ok) {
@@ -309,9 +350,18 @@ void init() {
     locTime = GetShaderLocation(g_sh, "uTime");
     locAcA = GetShaderLocation(g_sh, "uAcA");
     locAcB = GetShaderLocation(g_sh, "uAcB");
-    locAcC = GetShaderLocation(g_sh, "uAcC");
-    locAcD = GetShaderLocation(g_sh, "uAcD");
+    locAcN = GetShaderLocation(g_sh, "uAcN");
+    locAcRows = GetShaderLocation(g_sh, "uAcRows");
+    locAcRowN = GetShaderLocation(g_sh, "uAcRowN");
     locAcDoors = GetShaderLocation(g_sh, "uAcDoors");
+    locAcDoorK = GetShaderLocation(g_sh, "uAcDoorK");
+    locAcDoorN = GetShaderLocation(g_sh, "uAcDoorN");
+    locAcPanes = GetShaderLocation(g_sh, "uAcPanes");
+    locAcPaneN = GetShaderLocation(g_sh, "uAcPaneN");
+    locAcMask = GetShaderLocation(g_sh, "uAcMask");
+    locAcMaskN = GetShaderLocation(g_sh, "uAcMaskN");
+    locAcGbox = GetShaderLocation(g_sh, "uAcGbox");
+    locAcGz = GetShaderLocation(g_sh, "uAcGz");
     locAcTail = GetShaderLocation(g_sh, "uAcTail");
     locAcBelly = GetShaderLocation(g_sh, "uAcBelly");
     locAcStripe = GetShaderLocation(g_sh, "uAcStripe");
@@ -442,9 +492,18 @@ void r3dDrawMesh(const Mesh& mesh, Matrix model, const AcPaint* paint) {
     if (paint) {
         SetShaderValue(g_sh, locAcA, paint->A, SHADER_UNIFORM_VEC4);
         SetShaderValue(g_sh, locAcB, paint->B, SHADER_UNIFORM_VEC4);
-        SetShaderValue(g_sh, locAcC, paint->C, SHADER_UNIFORM_VEC4);
-        SetShaderValue(g_sh, locAcD, paint->D, SHADER_UNIFORM_VEC4);
-        SetShaderValue(g_sh, locAcDoors, paint->doors, SHADER_UNIFORM_VEC4);
+        SetShaderValue(g_sh, locAcN, paint->N, SHADER_UNIFORM_VEC4);
+        SetShaderValueV(g_sh, locAcRows, paint->rows, SHADER_UNIFORM_VEC3, 2);
+        setInt(locAcRowN, paint->rowCount);
+        SetShaderValueV(g_sh, locAcDoors, paint->doors, SHADER_UNIFORM_VEC4, 12);
+        SetShaderValueV(g_sh, locAcDoorK, paint->doorKind, SHADER_UNIFORM_FLOAT, 12);
+        setInt(locAcDoorN, paint->doorCount);
+        SetShaderValueV(g_sh, locAcPanes, paint->panes, SHADER_UNIFORM_VEC3, 40);
+        setInt(locAcPaneN, paint->paneCount);
+        SetShaderValueV(g_sh, locAcMask, paint->mask, SHADER_UNIFORM_VEC3, 16);
+        setInt(locAcMaskN, paint->maskCount);
+        SetShaderValue(g_sh, locAcGbox, paint->G, SHADER_UNIFORM_VEC4);
+        SetShaderValue(g_sh, locAcGz, paint->Gz, SHADER_UNIFORM_VEC2);
         SetShaderValue(g_sh, locAcTail, paint->tail, SHADER_UNIFORM_VEC3);
         SetShaderValue(g_sh, locAcBelly, paint->belly, SHADER_UNIFORM_VEC3);
         SetShaderValue(g_sh, locAcStripe, paint->stripe, SHADER_UNIFORM_VEC3);

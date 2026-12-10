@@ -3,6 +3,7 @@
 #pragma once
 #include "airport.h"
 #include "termnav.h"
+#include "sim.h"
 #include <string>
 #include <vector>
 
@@ -51,5 +52,9 @@ struct Tut2 {
     int gateDual = -1;   // F1, at stand 3's bridge (which also reaches gatesF2[0]): domestic / international
 };
 Tut2 tutorial2();
+
+// The first offer of a single-aisle jet (code C) on a domestic or an international route that this
+// airport can take. -1 = none.
+int jetOffer(const Sim& sim, bool intl);
 
 }  // namespace kit

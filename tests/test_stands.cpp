@@ -129,13 +129,11 @@ TEST(bridge_domestic_international_stand_takes_both_kinds_of_flight) {
     Dual d = dual();
     Sim sim;
     sim.attach(&d.k.ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     sim.update(0.1f);
-    int dom = -1, intl = -1;
-    for (size_t i = 0; i < sim.offers.size(); i++) {
-        if (!strcmp(sim.offers[i].type, "A320")) dom = (int)i;
-        if (!strcmp(sim.offers[i].type, "A20N")) intl = (int)i;
-    }
+    int dom = jetOffer(sim, false), intl = jetOffer(sim, true);
+    CHECK(dom >= 0 && intl >= 0);
     for (size_t i = 0; i < sim.offers.size(); i++) sim.setOffer((int)i, (int)i == dom || (int)i == intl);
     bool sawDom = false, sawIntl = false;
     for (int i = 0; i < 3600; i++) {   // six hours

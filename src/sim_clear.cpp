@@ -21,7 +21,13 @@ void aircraftBoxes(const AircraftInfo* ac, Vec2 pos, float rot, std::vector<Grou
     Vec2 ax = {cosf(rot), sinf(rot)};
     float L = ac->L;
     out.push_back({pos, ax, L * 0.5f + grow, ac->W * 0.5f + grow});                               // fuselage
-    out.push_back({pos - ax * (0.02f * L), ax, 0.12f * L + grow, ac->span * 0.5f + grow});        // wings (swept: a deep box)
+    if (ac->kind == 'p' || ac->kind == 'g') {
+        out.push_back({pos + ax * (0.03f * L), ax, 0.07f * L + grow, ac->span * 0.5f + grow});    // a straight wing
+    } else {
+        // a swept wing: the inner half starts further forward, the tips lie further back
+        out.push_back({pos + ax * (0.05f * L), ax, 0.10f * L + grow, ac->span * 0.25f + grow});
+        out.push_back({pos - ax * (0.055f * L), ax, 0.085f * L + grow, ac->span * 0.5f + grow});
+    }
     out.push_back({pos - ax * (0.42f * L), ax, 0.06f * L + grow, 0.18f * ac->span + grow});        // tailplane
 }
 

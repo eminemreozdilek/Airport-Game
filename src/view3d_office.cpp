@@ -6,11 +6,13 @@
 //   HR   staff: who is hired, who is needed, who is at work.
 #include "view3d.h"
 #include "view3d_ui.h"
+#include "mobile.h"
 #include "sim.h"
 #include "termnav.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -52,13 +54,13 @@ int roleOfKind(int kind) {
 
 void View3D::officePage(float W, float H, Vector2 mp, bool click) {
     static const char* const titles[] = {"", "COO - CHIEF OPERATING OFFICER", "CFO - CHIEF FINANCIAL OFFICER", "HR - HUMAN RESOURCES"};
-    static const char* const cooTabs[] = {"1  CONTRACTS", "2  SCHEDULE", "3  PERFORMANCE", "4  TIMES", "5  RULES"};
-    static const char* const cfoTabs[] = {"1  PROFIT AND LOSS", "2  AIRLINES AND FEES"};
+    static const char* const cooTabs[] = {"1  CONTRACTS", "2  SCHEDULE", "3  PERFORMANCE", "4  TIMES", "5  RULES", "6  FLEET", "7  AIRCRAFT"};
+    static const char* const cfoTabs[] = {"1  PROFIT AND LOSS", "2  AIRLINES AND FEES", "3  FUEL"};
     page = std::max(1, std::min(page, 3));
-    Rectangle r = {20.0f * U, 22.0f * U, W - 40.0f * U, H - 44.0f * U};
+    Rectangle r = {20.0f * U + mobileLeft(), 22.0f * U, W - 40.0f * U - mobileLeft(), H - 44.0f * U};   // right of the touch buttons
     window(r, titles[page]);
     float x = r.x + 12.0f * U, y = r.y + 16.0f * U;
-    int n = page == 1 ? 5 : page == 2 ? 2 : 0;
+    int n = page == 1 ? 7 : page == 2 ? 3 : 0;
     const char* const* tabs = page == 1 ? cooTabs : cfoTabs;
     tab[page] = std::max(0, std::min(tab[page], std::max(0, n - 1)));
     for (int i = 0; i < n; i++) {
@@ -90,88 +92,127 @@ void View3D::officePage(float W, float H, Vector2 mp, bool click) {
 void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
     float x = body.x, y = body.y, right = body.x + body.width, bottom = body.y + body.height;
     float lh = 12.0f * U;
-    float wheel = GetMouseWheelMove();
+    float wheel = GetMouseWheelMove() + mobileScroll();   // touch: two fingers up / down
     int t = tab[1];
+    if (t == 5) { fleetTab(body, mp); return; }
+    if (t == 6) { aircraftTab(body, mp); return; }
 
     if (t == 0) {
-        // ---- contracts
-        txt("AIRLINES OFFER ROTATIONS: SO MANY FLIGHTS A DAY WITH ONE AIRCRAFT TYPE, EACH STAYING A FIXED TIME ON A STAND. CLICK A LINE TO SIGN OR CANCEL.  - / + MOVES ALL ITS SLOTS BY 15 MIN.",
+        // ---- contracts: every airliner type of the year, offered by the airline it suits
+        int nAll = (int)sim->offers.size(), nCan = 0, nSigned = 0, nNo = 0;
+        std::vector<int> show;
+        for (int i = 0; i < nAll; i++) {
+            const Offer& o = sim->offers[i];
+            bool ok = sim->offerProblem(i).empty();
+            if (o.active) nSigned++;
+            else if (ok) nCan++;
+            else nNo++;
+            bool in = offerFilter == 0 || (offerFilter == 1 && !o.active && ok) || (offerFilter == 2 && o.active) || (offerFilter == 3 && !o.active && !ok);
+            if (in) show.push_back(i);
+        }
+        txt("AIRLINES OFFER ROTATIONS: ONE AIRCRAFT TYPE AND CABIN, A ROUTE, SO MANY FLIGHTS A DAY. CLICK A LINE TO SIGN OR CANCEL IT. - / + MOVES ALL ITS SLOTS BY 15 MIN.",
             x, y, WHITE);
+        y += lh * 1.4f;
+        // filters, and the year that decides which types are flying
+        {
+            const char* fl[4] = {"ALL", "CAN BE SIGNED", "SIGNED", "CANNOT COME HERE"};
+            int fn[4] = {nAll, nCan, nSigned, nNo};
+            float bx = x;
+            for (int k = 0; k < 4; k++) {
+                const char* lab = TextFormat("%s  %d", fl[k], fn[k]);
+                float w = txtW(lab) + 18.0f * U;
+                if (button({bx, y - 1.0f * U, w, 13.0f * U}, lab, offerFilter == k, mp)) { offerFilter = k; scroll[5] = 0; }
+                bx += w + 4.0f * U;
+            }
+            bx += 20.0f * U;
+            txt("YEAR", bx, y + 1.0f * U, cDosCyan);
+            if (step(bx + 34.0f * U, y + 1.0f * U, "-", mp)) sim->setYear(sim->year - 1);
+            txt(TextFormat("%d", sim->year), bx + 56.0f * U, y + 1.0f * U, cDosYel);
+            if (step(bx + 88.0f * U, y + 1.0f * U, "+", mp)) sim->setYear(sim->year + 1);
+            txt("(THE TYPES IN SERVICE THAT YEAR - SEE 7 AIRCRAFT)", bx + 112.0f * U, y + 1.0f * U, cDosGray);
+        }
         y += lh * 1.5f;
-        const float cx[] = {0, 34, 132, 178, 210, 250, 300, 348, 412, 500, 580, 644};
-        const char* hd[] = {"", "AIRLINE", "TYPE", "CODE", "SEATS", "PER DAY", "STAY", "WANTS", "SLOTS", "MOVED", "PER VISIT", "STATE"};
-        for (int i = 0; i < 12; i++) txt(hd[i], x + cx[i] * U, y, cDosCyan);
+        const float cx[] = {0, 28, 112, 300, 332, 436, 472, 640, 680, 724, 792, 880, 952};
+        const char* hd[] = {"", "AIRLINE", "AIRCRAFT", "CODE", "CABIN", "PAX", "ROUTE", "A DAY", "STAY", "WANTS", "SLOTS", "MOVED", "STATE  /  PER VISIT"};
+        for (int i = 0; i < 13; i++) txt(hd[i], x + cx[i] * U, y, cDosCyan);
         y += lh;
         rule(x, right, y - 2.0f * U);
-        int signedPerDay = 0;
-        float income = 0;
-        for (size_t i = 0; i < sim->offers.size(); i++) {
+        float listBottom = bottom - lh * 5.5f;
+        int rows = std::max(1, (int)((listBottom - y) / lh));
+        scroll[5] = std::max(0.0f, std::min(scroll[5] - wheel * 4, std::max(0.0f, (float)show.size() - rows)));
+        int hovered = -1;
+        for (size_t k = (size_t)scroll[5]; k < show.size() && y + lh <= listBottom; k++) {
+            int i = show[k];
             const Offer& o = sim->offers[i];
             const AircraftInfo* ac = aircraftById(o.type);
             int conf = 0, down = 0;
-            std::string prob = sim->offerProblem((int)i, &conf, &down);
+            std::string prob = sim->offerProblem(i, &conf, &down);
             Rectangle row = {x - 4.0f * U, y - 1.0f * U, body.width + 4.0f * U, lh};
-            uiNote(TextFormat("OFFER %d", (int)i), {row.x + 4.0f * U, row.y, 360.0f * U, row.height});   // the part left of the - / + buttons
-            float sx = x + cx[9] * U;
+            uiNote(TextFormat("OFFER %d", i), {row.x + 4.0f * U, row.y, 360.0f * U, row.height});   // the part left of the - / + buttons
+            float sx = x + cx[11] * U;
             Rectangle rShift = {sx - 2.0f * U, y - 1.0f * U, 72.0f * U, lh};
             bool hov = hit(row, mp), can = o.active || prob.empty();
-            if (hov) DrawRectangleRec(row, cRowHov);
-            if (hov && click && can && !hit(rShift, mp)) sim->setOffer((int)i, !o.active);
+            if (hov) { DrawRectangleRec(row, cRowHov); hovered = i; }
+            if (hov && click && can && !hit(rShift, mp)) sim->setOffer(i, !o.active);
             Color c = o.active ? cOk : prob.empty() ? WHITE : cDosGray;
             txt(o.active ? "[X]" : "[ ]", x + cx[0] * U, y, c);
             txt(Sim::airline(o.airline).name, x + cx[1] * U, y, c);
-            txt(o.type, x + cx[2] * U, y, c);
+            txt(fit(ac ? aircraftFullName(ac) : o.type, (cx[3] - cx[2] - 6) * U), x + cx[2] * U, y, c);
             txt(ac ? TextFormat("%c", ac->code) : "?", x + cx[3] * U, y, c);
-            txt(ac ? TextFormat("%d", ac->seats) : "?", x + cx[4] * U, y, c);
-            txt(TextFormat("%d", o.perDay), x + cx[5] * U, y, c);
-            txt(TextFormat("%d MIN", o.stayMin), x + cx[6] * U, y, c);
-            txt(standClassName(o.want), x + cx[7] * U, y, o.want == SC_JETWAY ? cDosCyan : o.want == SC_REMOTE ? cDosGray : c);
+            txt(fit(cabinName(o.cabin), (cx[5] - cx[4] - 6) * U), x + cx[4] * U, y, c);
+            txt(TextFormat("%d", sim->offerPax(i)), x + cx[5] * U, y, c);
+            txt(fit(TextFormat("%s %s %d KM", o.intl ? "INTL" : "DOM ", o.dest, o.distKm), (cx[7] - cx[6] - 6) * U), x + cx[6] * U, y, o.intl ? cDosCyan : c);
+            txt(TextFormat("%d", o.perDay), x + cx[7] * U, y, c);
+            txt(TextFormat("%d MIN", o.stayMin), x + cx[8] * U, y, c);
+            txt(standClassName(o.want), x + cx[9] * U, y, o.want == SC_JETWAY ? cDosCyan : o.want == SC_REMOTE ? cDosGray : c);
             int a0 = ((o.firstMin + o.shift) % 1440 + 1440) % 1440, a1 = ((o.lastMin + o.shift) % 1440 + 1440) % 1440;
-            txt(TextFormat("%02d:%02d-%02d:%02d", a0 / 60, a0 % 60, a1 / 60, a1 % 60), x + cx[8] * U, y, c);
-            if (step(sx, y, "-", mp)) sim->shiftOffer((int)i, -15);
+            txt(TextFormat("%02d:%02d-%02d:%02d", a0 / 60, a0 % 60, a1 / 60, a1 % 60), x + cx[10] * U, y, c);
+            if (step(sx, y, "-", mp)) sim->shiftOffer(i, -15);
             txt(o.shift ? TextFormat("%+d", o.shift) : "0", sx + 22.0f * U, y, o.shift ? cDosYel : cDosGray);
-            if (step(sx + 50.0f * U, y, "+", mp)) sim->shiftOffer((int)i, 15);
-            txt(money(sim->offerIncome((int)i)), x + cx[10] * U, y, c);
+            if (step(sx + 50.0f * U, y, "+", mp)) sim->shiftOffer(i, 15);
             std::string state;
             Color sc = c;
             if (!prob.empty()) { state = (o.active ? "SIGNED, BUT: " : "") + prob; sc = o.active ? cWarn : cDosGray; }
-            else if (conf > 0) { state = TextFormat("%s - %d OF ITS %d SLOTS FIND NO FREE STAND (THEY WOULD WAIT)", o.active ? "SIGNED" : "AVAILABLE", conf, o.perDay); sc = cDosYel; }
-            else if (down > 0) { state = TextFormat("%s - %d OF ITS %d SLOTS GET A WORSE STAND THAN %s (COMPENSATION)", o.active ? "SIGNED" : "AVAILABLE", down, o.perDay, standClassName(o.want)); sc = cOrange; }
-            else state = o.active ? "SIGNED" : "AVAILABLE - CLICK TO SIGN";
-            txt(fit(state, right - (x + cx[11] * U)), x + cx[11] * U, y, sc);
-            if (o.active) { signedPerDay += o.perDay; income += o.perDay * sim->offerIncome((int)i); }
+            else if (conf > 0) { state = TextFormat("%s - %d OF %d FIND NO STAND", o.active ? "SIGNED" : "AVAILABLE", conf, o.perDay); sc = cDosYel; }
+            else if (down > 0) { state = TextFormat("%s - %d OF %d ON A WORSE STAND", o.active ? "SIGNED" : "AVAILABLE", down, o.perDay); sc = cOrange; }
+            else state = std::string(o.active ? "SIGNED" : "AVAILABLE") + "   " + money(sim->offerIncome(i)) + " A VISIT";
+            txt(fit(state, right - (x + cx[12] * U)), x + cx[12] * U, y, sc);
             y += lh;
         }
-        y += lh * 0.5f;
+        if (show.empty()) { txt("NOTHING IN THIS LIST", x, y, cDosGray); y += lh; }
+        if (show.size() > (size_t)rows)
+            txt(TextFormat("WHEEL = SCROLL   LINES %d-%d OF %d", (int)scroll[5] + 1, std::min((int)show.size(), (int)scroll[5] + rows), (int)show.size()), right - 260.0f * U,
+                listBottom + 1.0f * U, cDosGray);
+        // the foot: what the mouse points at in full, and the totals
+        y = listBottom + lh * 0.9f;
         rule(x, right, y - 2.0f * U);
-        txt(TextFormat("SIGNED: %d FLIGHTS A DAY     EXPECTED INCOME FROM THEM %s A DAY", signedPerDay, money(income)), x, y, cDosYel);
-        y += lh;
-        int nGa = 0, nCls[3] = {0, 0, 0};
-        std::string codes;
-        int byCode[6] = {0, 0, 0, 0, 0, 0};
-        for (auto& s : ap->stands) {
-            if (s.use == 1) { nGa++; continue; }
-            nCls[std::max(0, std::min(2, s.cls()))]++;
-            if (s.code >= 'A' && s.code <= 'F') byCode[s.code - 'A']++;
+        int signedPerDay = 0;
+        float income = 0;
+        for (size_t i = 0; i < sim->offers.size(); i++)
+            if (sim->offers[i].active) { signedPerDay += sim->offers[i].perDay; income += sim->offers[i].perDay * sim->offerIncome((int)i); }
+        if (hovered >= 0) {
+            const Offer& o = sim->offers[hovered];
+            const AircraftInfo* ac = aircraftById(o.type);
+            CabinSeats cs = cabinSeats(ac, o.cabin);
+            std::string prob = sim->offerProblem(hovered);
+            txt(fit(TextFormat("%s %s: %s, %d SEATS (%d FIRST, %d BUSINESS, %d ECONOMY), ABOUT %d PASSENGERS EACH WAY. TO %s, %d KM: RUNWAY %d M, STAND %d x %d M, TAXI PATHS %d M WIDE.",
+                               Sim::airline(o.airline).name, ac ? aircraftFullName(ac) : o.type, cabinName(o.cabin), cs.total(), cs.f, cs.c, cs.y, sim->offerPax(hovered), o.dest,
+                               o.distKm, ac ? (int)runwayNeed(ac, (float)o.distKm) : 0, ac ? (int)ceilf(standWidthNeed(ac)) : 0, ac ? (int)ceilf(standLengthNeed(ac)) : 0,
+                               ac ? (int)taxiWidthNeed(ac->code) : 0),
+                    body.width),
+                x, y, WHITE);
+            y += lh;
+            txt(fit(prob.empty() ? std::string("THIS AIRPORT HAS WHAT IT NEEDS.") : "CANNOT COME: " + prob, body.width), x, y, prob.empty() ? cOk : cWarn);
+        } else {
+            txt("POINT AT A LINE TO SEE WHAT THE AIRCRAFT NEEDS: RUNWAY LENGTH (LONGER FOR A LONGER ROUTE), STAND SIZE, TAXI PATH WIDTH, FUEL FOR ROUTES OVER 1500 KM.", x, y, cDosGray);
+            y += lh;
         }
-        for (int k = 0; k < 6; k++) if (byCode[k]) codes += TextFormat("  %d x CODE %c", byCode[k], 'A' + k);
-        txt(TextFormat("AIRLINE STANDS: %d JETWAY   %d CONTACT (AT THE TERMINAL, ON FOOT)   %d REMOTE (BY APRON BUS)  %s      GENERAL-AVIATION STANDS: %d", nCls[0], nCls[1], nCls[2],
-                       codes.c_str(), nGa),
-            x, y, WHITE);
+        y += lh * 1.2f;
+        txt(TextFormat("SIGNED: %d CONTRACTS, %d FLIGHTS A DAY     EXPECTED INCOME FROM THEM %s A DAY     %s", nSigned, signedPerDay, money(income),
+                       sim->opened ? "THE AIRPORT IS OPEN" : "THE AIRPORT IS CLOSED: OPEN IT IN THE 3D VIEW (TOP RIGHT) - UNTIL THEN NO AIRCRAFT COME"),
+            x, y, sim->opened ? cDosYel : cWarn);
         y += lh;
-        int nv[V_KINDS] = {0, 0, 0, 0, 0};
-        for (auto& v : sim->vehicles) nv[v.kind]++;
-        txt(TextFormat("VEHICLES: %d PUSHBACK TUGS   %d BAGGAGE TRAINS   %d STAIR TRUCKS   %d FUEL TRUCKS   %d APRON BUSES   (FROM THE VEHICLE PARKS)", nv[V_TUG],
-                       nv[V_BAGS], nv[V_STAIRS], nv[V_FUEL], nv[V_BUS]),
-            x, y, WHITE);
-        y += lh;
-        txt(sim->graphReport().c_str(), x, y, WHITE);
-        y += lh * 1.5f;
-        txt("WANTS = THE STAND THE AIRLINE ASKS AND PAYS FOR. JETWAY: A BRIDGE (DEAREST). CONTACT: AT THE TERMINAL, PASSENGERS WALK. REMOTE: OUT ON THE APRON, BY BUS (CHEAPEST).", x, y, cDosGray);
-        y += lh;
-        txt("A BETTER STAND THAN ASKED FOR IS FINE (IT PAYS ITS OWN RATE). A WORSE ONE IS POSSIBLE TOO, BUT THE AIRPORT PAYS A COMPENSATION FOR EVERY SUCH VISIT.", x, y, cDosGray);
-        y += lh;
-        txt("GENERAL AVIATION: SET A STAND'S USE TO G ON THE DESIGN MAP. PRIVATE AIRCRAFT THEN COME ON THEIR OWN. BIGGER AIRCRAFT NEED BIGGER STANDS AND LONGER RUNWAYS.", x, y, cDosGray);
+        txt(sim->graphReport().c_str(), x, y, cDosGray);
     } else if (t == 1) {
         // ---- the day's schedule, with the changes the COO may make to one flight
         std::vector<const Flight*> list;
@@ -409,7 +450,7 @@ void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
         int cols = body.width > 1356.0f * U ? 2 : 1;
         float colW = body.width / cols;
         scroll[3] = std::max(0.0f, std::min(scroll[3] - wheel * 3, std::max(0.0f, (float)n - rows * cols)));
-        if (n > rows * cols) txt(TextFormat("WHEEL = SCROLL   (LINE %d OF %d)", (int)scroll[3] + 1, n), right - 440.0f * U, body.y - 20.0f * U, cDosGray);
+        if (n > rows * cols) txt(TextFormat("WHEEL = SCROLL   (LINE %d OF %d)", (int)scroll[3] + 1, n), right - 300.0f * U, bottom + 2.0f * U, cDosGray);
         for (int i = (int)scroll[3], k = 0; i < n && k < rows * cols; i++, k++) {
             bool head = lines[i][0] == '#';
             if (head && k % rows == rows - 1 && k / rows < cols - 1) k++;   // a heading does not stay behind at the foot of a column
@@ -426,6 +467,7 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
     (void)click;
     float x = body.x, y = body.y, right = body.x + body.width, bottom = body.y + body.height;
     float lh = 12.0f * U;
+    if (tab[2] == 2) { fuelTab(body, mp); return; }
     if (tab[2] == 0) {
         // ---- profit and loss
         DayBook cols[4];
@@ -627,11 +669,22 @@ void View3D::hrPage(Rectangle body, Vector2 mp, bool click) {
         if (sim->autoHire) for (int r = 0; r < SR_COUNT; r++) sim->hired[r] = sim->staffNeed(r);
         sim->saveState();
     }
-    txt(sim->autoHire ? "SAFE BUT DEAR. HIRE AND FIRE WITH - AND + TO TAKE OVER: FEWER PEOPLE COST LESS, BUT THINGS START TO WAIT."
-                      : "- AND + HIRE AND FIRE ONE PERSON (WITH SHIFT: FIVE).",
-        bA.x + bA.width + 12.0f * U, y + 1.0f * U, cDosGray);
+    {   // everybody the positions need, in one click
+        int missing = 0;
+        for (int r = 0; r < SR_COUNT; r++) missing += std::max(0, sim->staffNeed(r) - sim->hired[r]);
+        Rectangle bM = {bA.x + bA.width + 10.0f * U, bA.y, 250.0f * U, bA.height};
+        if (missing > 0) {
+            if (button(bM, TextFormat("HIRE ALL %d MISSING PEOPLE", missing), false, mp)) {
+                for (int r = 0; r < SR_COUNT; r++) if (sim->hired[r] < sim->staffNeed(r)) sim->hire(r, sim->staffNeed(r) - sim->hired[r]);
+                sim->saveState();
+            }
+        } else txt("EVERY POSITION HAS ITS PERSON", bM.x + 4.0f * U, y + 1.0f * U, cOk);
+        txt(sim->autoHire ? "SAFE BUT DEAR. HIRE / FIRE BELOW TO TAKE OVER: FEWER PEOPLE COST LESS, BUT THINGS START TO WAIT."
+                          : "HIRE +1 / +5 TAKES PEOPLE ON, FIRE LETS ONE GO. NEW PEOPLE START AT ONCE.",
+            bM.x + bM.width + 12.0f * U, y + 1.0f * U, cDosGray);
+    }
     y += lh * 2;
-    const float cx[] = {0, 150, 214, 330, 414, 510, 590, 690};
+    const float cx[] = {0, 150, 214, 390, 474, 570, 650, 750};
     const char* hd[] = {"WHO", "NEEDED", "HIRED", "AT WORK NOW", "MOST TODAY", "WAGE / DAY", "COST / DAY", "WHERE THEY WORK  /  WHAT HAPPENS"};
     for (int i = 0; i < 8; i++) txt(hd[i], x + cx[i] * U, y, cDosCyan);
     y += lh;
@@ -646,9 +699,10 @@ void View3D::hrPage(Rectangle body, Vector2 mp, bool click) {
         txt(d.name, x + cx[0] * U, y, c);
         txt(TextFormat("%d", need), x + cx[1] * U, y, c);
         float hx = x + cx[2] * U;
-        if (step(hx, y, "-", mp)) sim->hire(r, five ? -5 : -1);
-        txt(TextFormat("%d", have), hx + 24.0f * U, y, have < need ? cDosYel : have > need ? cDosCyan : cOk);
-        if (step(hx + 56.0f * U, y, "+", mp)) sim->hire(r, five ? 5 : 1);
+        if (button({hx, y - 1.0f * U, 34.0f * U, 11.0f * U}, "FIRE", false, mp)) sim->hire(r, five ? -5 : -1);
+        txt(TextFormat("%d", have), hx + 42.0f * U, y, have < need ? cDosYel : have > need ? cDosCyan : cOk);
+        if (button({hx + 70.0f * U, y - 1.0f * U, 50.0f * U, 11.0f * U}, "HIRE +1", have < need, mp)) sim->hire(r, five ? 5 : 1);
+        if (button({hx + 124.0f * U, y - 1.0f * U, 30.0f * U, 11.0f * U}, "+5", false, mp)) sim->hire(r, 5);
         txt(TextFormat("%d", busy), x + cx[3] * U, y, busy >= have && have > 0 ? cDosYel : WHITE);
         txt(TextFormat("%d", peak), x + cx[4] * U, y, peak >= have && have > 0 ? cDosYel : WHITE);
         txt(money(d.wage), x + cx[5] * U, y, WHITE);
@@ -670,7 +724,7 @@ void View3D::hrPage(Rectangle body, Vector2 mp, bool click) {
     rule(x, right, y - 1.0f * U);
     y += 2.0f * U;
     txt("MANAGEMENT: COO, CFO, HR MANAGER", x + cx[0] * U, y, WHITE);
-    txt("3", x + cx[2] * U + 24.0f * U, y, WHITE);
+    txt("3", x + cx[2] * U + 42.0f * U, y, WHITE);
     txt(money(1500), x + cx[5] * U, y, WHITE);
     txt(money(4500), x + cx[6] * U, y, WHITE);
     y += lh * 1.25f;
@@ -694,4 +748,193 @@ void View3D::hrPage(Rectangle body, Vector2 mp, bool click) {
         txt(fit(h[1], body.width - 130.0f * U), x + 120.0f * U, y, WHITE);
         y += lh;
     }
+}
+
+// ---------------------------------------------------------------- COO: the vehicle fleet
+
+void View3D::fleetTab(Rectangle body, Vector2 mp) {
+    float x = body.x, y = body.y, right = body.x + body.width;
+    float lh = 12.0f * U;
+    txt("THE AIRPORT OWNS ITS GROUND VEHICLES. THEY WAIT IN THE BAYS OF THE VEHICLE PARKS AND DRIVE OUT WHEN AN AIRCRAFT NEEDS THEM - EACH WITH A DRIVER (HR).", x, y, WHITE);
+    y += lh;
+    txt("NO VEHICLE FREE, OR NOBODY TO DRIVE IT: THE AIRCRAFT WAITS AND IS LATE. AN APRON BUS CARRIES 40 PASSENGERS; A FUEL TRUCK HOLDS 40 T AND FILLS UP AT THE FUEL DEPOT.", x, y, WHITE);
+    y += lh * 1.6f;
+    int bays = sim->parkBays();
+    if (bays == 0) {
+        txt("NO VEHICLE PARK YET: EVERY STAND KEEPS ITS OWN EQUIPMENT. DRAW A VEHICLE PARK ON THE DESIGN MAP (KEY V) TO RUN A FLEET THAT YOU BUY AND SELL HERE.", x, y, cDosYel);
+        return;
+    }
+    // automatic buying
+    Rectangle ba = {x, y - 1.0f * U, 250.0f * U, 13.0f * U};
+    if (button(ba, sim->autoFleet ? "AUTO: THE COO BUYS WHAT IS NEEDED - ON" : "AUTO: THE COO BUYS WHAT IS NEEDED - OFF", sim->autoFleet, mp)) sim->autoFleet = !sim->autoFleet;
+    int parked = 0;
+    for (int k = 0; k < V_KINDS; k++) parked += sim->fleetParked(k);
+    txt(TextFormat("BAYS IN THE VEHICLE PARKS: %d, %d TAKEN     CASH %s", bays, parked, money(sim->money)), ba.x + ba.width + 16.0f * U, y + 1.0f * U, WHITE);
+    y += lh * 1.7f;
+    const float cx[] = {0, 150, 210, 300, 370, 450, 540, 630, 716, 810};
+    const char* hd[] = {"VEHICLE", "OWNED", "IN A BAY", "OUT NOW", "NEEDED", "PRICE", "SELLS FOR", "", "", "WHAT TO DO"};
+    for (int i = 0; i < 10; i++) txt(hd[i], x + cx[i] * U, y, cDosCyan);
+    y += lh;
+    rule(x, right, y - 2.0f * U);
+    for (int k = 0; k < V_KINDS; k++) {
+        int own = sim->fleet[k], inBay = sim->fleetParked(k), need = sim->fleetNeed(k), out = 0;
+        for (auto& v : sim->vehicles) if (v.kind == k && (v.flight >= 0 || v.state != 0)) out++;
+        Color c = own < need ? cDosYel : WHITE;
+        txt(vehPlural(k), x + cx[0] * U, y + 1.0f * U, c);
+        txt(TextFormat("%d", own), x + cx[1] * U, y + 1.0f * U, c);
+        txt(TextFormat("%d", inBay), x + cx[2] * U, y + 1.0f * U, inBay < own ? cWarn : c);
+        txt(TextFormat("%d", out), x + cx[3] * U, y + 1.0f * U, c);
+        txt(TextFormat("%d", need), x + cx[4] * U, y + 1.0f * U, c);
+        txt(money(Sim::vehiclePrice(k)), x + cx[5] * U, y + 1.0f * U, WHITE);
+        txt(money(Sim::vehiclePrice(k) * 0.5), x + cx[6] * U, y + 1.0f * U, cDosGray);
+        if (button({x + cx[7] * U, y - 1.0f * U, 80.0f * U, 14.0f * U}, TextFormat("BUY %s", k == V_BUS ? "BUS" : k == V_FUEL ? "TRUCK" : k == V_BAGS ? "TRAIN" : k == V_TUG ? "TUG" : "STAIRS"), false, mp))
+            fleetMsg = sim->buyVehicle(k);
+        if (button({x + cx[8] * U, y - 1.0f * U, 86.0f * U, 14.0f * U}, TextFormat("SELL %s", k == V_BUS ? "BUS" : k == V_FUEL ? "TRUCK" : k == V_BAGS ? "TRAIN" : k == V_TUG ? "TUG" : "STAIRS"), false, mp))
+            fleetMsg = sim->sellVehicle(k);
+        std::string adv = "OK";
+        Color ac = cOk;
+        if (inBay < own) { adv = "NOT EVERY ONE FINDS A BAY: MAKE A VEHICLE PARK BIGGER"; ac = cWarn; }
+        else if (own < need) { adv = TextFormat("BUY %d MORE", need - own); ac = cDosYel; }
+        else if (own > need + 2) { adv = "MORE THAN THE STANDS NEED: SELL SOME"; ac = cDosGray; }
+        txt(fit(adv, right - (x + cx[9] * U)), x + cx[9] * U, y + 1.0f * U, ac);
+        y += lh * 1.5f;
+    }
+    y += lh * 0.5f;
+    if (!fleetMsg.empty()) { txt(fit(fleetMsg, body.width), x, y, cDosYel); y += lh; }
+    std::string w = sim->fleetWarning();
+    txt(fit(w.empty() ? std::string("THE FLEET IS ENOUGH FOR THE STANDS.") : w, body.width), x, y, w.empty() ? cOk : cWarn);
+    y += lh * 1.5f;
+    txt(fit(TextFormat("DRIVERS (HR, KEY H): %d HIRED, %d OUT NOW. A VEHICLE WITHOUT A DRIVER STAYS IN ITS BAY.", sim->hired[SR_DRIVER], sim->staffBusy(SR_DRIVER)), body.width), x, y,
+        WHITE);
+    y += lh;
+    txt("NEEDED = WHAT THE STANDS ASK FOR AT THE BUSIEST TIME: STAIR TRUCKS FOR STANDS WITHOUT A BRIDGE, TWO BUSES FOR EVERY REMOTE STAND, A TUG AND A BAGGAGE TRAIN FOR EVERY TWO STANDS ...",
+        x, y, cDosGray);
+}
+
+// ---------------------------------------------------------------- COO: every aircraft type and what it needs
+
+void View3D::aircraftTab(Rectangle body, Vector2 mp) {
+    float x = body.x, y = body.y, right = body.x + body.width, bottom = body.y + body.height;
+    float lh = 12.0f * U;
+    float wheel = GetMouseWheelMove() + mobileScroll();   // touch: two fingers up / down
+    txt("EVERY AIRLINER TYPE, FROM THE AIRLINER CATALOGUE. A TYPE COMES ONLY WHEN THE AIRPORT HAS WHAT IT NEEDS: A STAND WIDE AND LONG ENOUGH, TAXI PATHS AND A RUNWAY WIDE ENOUGH",
+        x, y, WHITE);
+    y += lh;
+    txt("FOR ITS CODE LETTER, A RUNWAY LONG ENOUGH FOR THE ROUTE (THE FIGURE BELOW IS FOR 1000 KM, OR ITS RANGE WHEN SHORTER) - AND A FUEL DEPOT FOR ROUTES OVER 1500 KM.", x, y, WHITE);
+    y += lh * 1.5f;
+    std::vector<const AircraftInfo*> list;
+    int nIn = 0, nOk = 0;
+    for (int i = 0; i < aircraftTypeCount(); i++) {
+        const AircraftInfo* a = aircraftType(i);
+        if (a->kind == 'g') continue;
+        bool in = aircraftInService(a, sim->year);
+        bool ok = in && sim->typeProblem(a, (float)std::min(1000, a->range)).empty();
+        nIn += in;
+        nOk += ok;
+        if (acFilter == 0 && !in) continue;
+        if (acFilter == 1 && !ok) continue;
+        if (acFilter == 2 && (!in || ok)) continue;
+        list.push_back(a);
+    }
+    {
+        const char* fl[4] = {"IN SERVICE", "CAN COME HERE", "CANNOT COME HERE", "ALL, ALSO HISTORIC"};
+        int fn[4] = {nIn, nOk, nIn - nOk, aircraftTypeCount()};
+        float bx = x;
+        for (int k = 0; k < 4; k++) {
+            const char* lab = TextFormat("%s  %d", fl[k], fn[k]);
+            float w = txtW(lab) + 18.0f * U;
+            if (button({bx, y - 1.0f * U, w, 13.0f * U}, lab, acFilter == k, mp)) { acFilter = k; scroll[6] = 0; }
+            bx += w + 4.0f * U;
+        }
+        txt(TextFormat("YEAR %d (CHANGE IT IN 1 CONTRACTS)", sim->year), bx + 16.0f * U, y + 1.0f * U, cDosGray);
+    }
+    y += lh * 1.5f;
+    const float cx[] = {0, 64, 290, 330, 376, 418, 470, 530, 610, 680, 740, 810};
+    const char* hd[] = {"ID", "TYPE", "CODE", "SEATS", "SPAN", "LENGTH", "STAND", "RUNWAY", "RANGE", "BUILT", "OFFERS", "CAN IT COME HERE?"};
+    for (int i = 0; i < 12; i++) txt(hd[i], x + cx[i] * U, y, cDosCyan);
+    y += lh;
+    rule(x, right, y - 2.0f * U);
+    int rows = std::max(1, (int)((bottom - y - lh * 1.5f) / lh));
+    scroll[6] = std::max(0.0f, std::min(scroll[6] - wheel * 4, std::max(0.0f, (float)list.size() - rows)));
+    for (size_t k = (size_t)scroll[6]; k < list.size() && y + lh <= bottom - lh * 1.5f; k++) {
+        const AircraftInfo* a = list[k];
+        bool in = aircraftInService(a, sim->year);
+        float d = (float)std::min(1000, a->range);
+        std::string prob = in ? sim->typeProblem(a, d) : std::string(TextFormat("NOT IN SERVICE IN %d", sim->year));
+        int offers = 0, signedN = 0;
+        for (auto& o : sim->offers) if (!strcmp(o.type, a->id)) { offers++; if (o.active) signedN++; }
+        Color c = !in ? cDosGray : prob.empty() ? WHITE : Color{200, 200, 200, 255};
+        Rectangle row = {x - 4.0f * U, y - 1.0f * U, body.width + 4.0f * U, lh};
+        if (hit(row, mp)) DrawRectangleRec(row, cRowHov);
+        txt(a->id, x + cx[0] * U, y, c);
+        txt(fit(aircraftFullName(a), (cx[2] - cx[1] - 6) * U), x + cx[1] * U, y, c);
+        txt(TextFormat("%c", a->code), x + cx[2] * U, y, c);
+        txt(TextFormat("%d", a->seats), x + cx[3] * U, y, c);
+        txt(TextFormat("%.1f", a->gspan), x + cx[4] * U, y, c);
+        txt(TextFormat("%.1f", a->L), x + cx[5] * U, y, c);
+        txt(TextFormat("%dx%d", (int)ceilf(standWidthNeed(a)), (int)ceilf(standLengthNeed(a))), x + cx[6] * U, y, c);
+        txt(TextFormat("%d M", (int)runwayNeed(a, d)), x + cx[7] * U, y, c);
+        txt(TextFormat("%d KM", a->range), x + cx[8] * U, y, c);
+        txt(a->last ? TextFormat("%d-%d", a->intro, a->last) : TextFormat("%d-", a->intro), x + cx[9] * U, y, c);
+        txt(offers ? TextFormat("%d%s", offers, signedN ? " SIGNED" : "") : "-", x + cx[10] * U, y, signedN ? cOk : c);
+        txt(fit(prob.empty() ? std::string("YES") : prob, right - (x + cx[11] * U)), x + cx[11] * U, y, prob.empty() ? cOk : in ? cWarn : cDosGray);
+        y += lh;
+    }
+    txt(TextFormat("STAND = WIDTH x LENGTH IN METRES IT NEEDS (WINGSPAN + ROOM AT THE WINGTIPS).  WHEEL = SCROLL   (%d TYPES IN THIS LIST)", (int)list.size()), x, bottom - lh, cDosGray);
+}
+
+// ---------------------------------------------------------------- CFO: fuel
+
+void View3D::fuelTab(Rectangle body, Vector2 mp) {
+    float x = body.x, y = body.y;
+    float lh = 12.0f * U;
+    txt("THE AIRPORT BUYS JET FUEL FROM OUTSIDE AND KEEPS IT IN ITS FUEL DEPOTS. FUEL TRUCKS FILL UP AT A DEPOT AND PUMP INTO THE AIRCRAFT; THE AIRLINES PAY FOR EVERY KILOGRAM.", x, y,
+        WHITE);
+    y += lh;
+    txt("EVERY FLIGHT TAKES WHAT ITS ROUTE NEEDS. WITHOUT FUEL A SHORT FLIGHT LEAVES WITH WHAT IS IN ITS TANKS (LATE); A ROUTE OVER 1500 KM CANNOT COME AT ALL.", x, y, WHITE);
+    y += lh * 1.8f;
+    double cap = sim->fuelCapacity();
+    if (cap <= 0) {
+        txt("NO FUEL DEPOT YET: DRAW ONE ON THE DESIGN MAP (VEHICLE PARK TOOL, KIND D = FUEL DEPOT), WITH A SERVICE ROAD TO THE APRON.", x, y, cDosYel);
+        return;
+    }
+    // the stock as a bar
+    float bw = 420.0f * U;
+    double share = sim->fuelStock / cap;
+    DrawRectangleLinesEx({x, y, bw, 16.0f * U}, (float)U, cDosCyan);
+    DrawRectangle((int)(x + 2 * U), (int)(y + 2 * U), (int)((bw - 4 * U) * share), (int)(12 * U), share < 0.25 ? cWarn : share < 0.5 ? cDosYel : cOk);
+    txt(TextFormat("IN THE DEPOTS: %.0f T OF %.0f T (%d %%)", sim->fuelStock / 1000, cap / 1000, (int)(share * 100)), x + bw + 12.0f * U, y + 4.0f * U, WHITE);
+    y += 26.0f * U;
+    txt(TextFormat("TODAY'S PRICE: %.3f PER KG (%s PER TONNE)     THE AIRLINES PAY %.3f PER KG", sim->fuelPrice(), money(sim->fuelPrice() * 1000), Sim::fuelSellPrice()), x, y,
+        cDosYel);
+    y += lh * 1.6f;
+    double room = std::max(0.0, cap - sim->fuelStock);
+    float bx = x;
+    auto buy = [&](const char* label, double kg) {
+        float w = txtW(label) + 20.0f * U;
+        if (button({bx, y, w, 15.0f * U}, label, false, mp)) fuelMsg = sim->buyFuel(kg);
+        bx += w + 6.0f * U;
+    };
+    buy("BUY 50 T", 50000);
+    buy("BUY 200 T", 200000);
+    buy(TextFormat("FILL UP (%.0f T)", room / 1000), room);
+    bx += 14.0f * U;
+    Rectangle ba = {bx, y, 280.0f * U, 15.0f * U};
+    if (button(ba, sim->autoFuel ? "AUTO: ORDER BELOW 25 %, UP TO 70 % - ON" : "AUTO: ORDER BELOW 25 %, UP TO 70 % - OFF", sim->autoFuel, mp)) sim->autoFuel = !sim->autoFuel;
+    y += 24.0f * U;
+    if (!fuelMsg.empty()) { txt(fit(fuelMsg, body.width), x, y, cDosYel); y += lh; }
+    std::string w = sim->fuelWarning();
+    if (!w.empty()) { txt(fit(w, body.width), x, y, cWarn); y += lh; }
+    y += lh * 0.6f;
+    DayBook d = sim->sumDays(1), wk = sim->sumDays(7);
+    txt(TextFormat("TODAY:  PUMPED INTO AIRCRAFT %.1f T   SOLD FOR %s   BOUGHT FOR %s", d.fuelKg / 1000, money(d.v[L_FUEL]), money(d.v[L_FUELBUY])), x, y, WHITE);
+    y += lh;
+    txt(TextFormat("LAST 7 DAYS:  PUMPED %.1f T   SOLD FOR %s   BOUGHT FOR %s", wk.fuelKg / 1000, money(wk.v[L_FUEL]), money(wk.v[L_FUELBUY])), x, y, WHITE);
+    y += lh * 1.6f;
+    int trucks = 0, empty = 0, filling = 0;
+    for (auto& v : sim->vehicles)
+        if (v.kind == V_FUEL) { trucks++; if (v.tank < 500) empty++; if (v.refuel) filling++; }
+    txt(TextFormat("FUEL TRUCKS: %d (%d EMPTY, %d AT THE DEPOT NOW). EACH HOLDS 40 T; THE DEPOT FILLS ONE AT A TIME. MORE TRUCKS: COO, 6 FLEET.", trucks, empty, filling), x, y, WHITE);
+    y += lh;
+    txt("A DEPOT HOLDS 400 T PER TANK; A BIGGER DEPOT HAS MORE TANKS (UP TO SIX). UPKEEP 300 A DAY PER TANK.", x, y, cDosGray);
 }

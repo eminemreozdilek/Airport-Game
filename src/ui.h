@@ -3,7 +3,7 @@
 #include "raylib.h"
 #include "airport.h"
 
-extern int U;  // integer UI scale (1 on normal displays, 2 on high-DPI)
+extern float U;  // UI scale: 1 on normal displays, 2 on high-DPI ones, any value on phones and tablets
 
 // Neon layer colours (thin bright lines on a black screen).
 constexpr Color cRunway   = {0, 255, 255, 255};    // cyan
@@ -58,8 +58,19 @@ void uiNewFrame();                              // called once a frame, before a
 // LoadImageFromScreen multiplies by the Windows display scale and reads past the picture at 125 %.)
 Image grabScreen();
 
-inline void txt(const char* s, float x, float y, Color c, int k = 1) { DrawText(s, (int)x, (int)y, 10 * U * k, c); }
-inline int txtW(const char* s, int k = 1) { return MeasureText(s, 10 * U * k); }
+// The interface lettering: a clear monospaced TrueType face (the system's Consolas) drawn at its
+// own pixel size, so it is sharp; where it is missing (or with --pixelfont) raylib's small
+// pixel font. k = size: 1 normal, 2 headings, up to 4.
+extern bool gPixelFont;
+const Font* uiFont(int k);   // nullptr = use the pixel font
+inline void txt(const char* s, float x, float y, Color c, int k = 1) {
+    if (const Font* f = uiFont(k)) DrawTextEx(*f, s, {(float)(int)x, (float)(int)y - 1.0f * U * k}, (float)f->baseSize, 0, c);
+    else DrawText(s, (int)x, (int)y, 10 * U * k, c);
+}
+inline int txtW(const char* s, int k = 1) {
+    if (const Font* f = uiFont(k)) return (int)(MeasureTextEx(*f, s, (float)f->baseSize, 0).x + 0.5f);
+    return MeasureText(s, 10 * U * k);
+}
 
 // A thin bright line with a soft halo: the "shiny neon" look.
 inline void neonLine(Vector2 a, Vector2 b, Color c, float w = 1.0f) {

@@ -84,31 +84,10 @@ const char* phaseName(Phase p) {
 const Airline& Sim::airline(int i) { return kAirlines[((i % 8) + 8) % 8]; }
 
 Sim::Sim() {
-    // airline, type, rotations a day, minutes on stand, jetway required, first and last slot (minute of day)
-    offers = {
-        {0, "A320", 14, 50, false, 350, 1350}, {0, "A321", 6, 60, true, 420, 1260},
-        {1, "B738", 12, 45, false, 365, 1380}, {1, "B763", 3, 90, true, 540, 1140},
-        {2, "A20N", 14, 50, false, 345, 1400}, {3, "AT72", 14, 35, false, 355, 1300},
-        {3, "E190", 9, 45, false, 380, 1230}, {4, "B789", 3, 120, true, 480, 1200},
-        {4, "A359", 3, 120, true, 510, 1230}, {5, "DH8D", 12, 35, false, 360, 1260},
-        {5, "CRJ2", 9, 40, false, 372, 1215}, {6, "B717", 9, 45, false, 368, 1290},
-        {6, "A333", 3, 110, true, 495, 1185}, {7, "B752", 6, 70, false, 400, 1240},
-        {7, "B77W", 2, 150, true, 600, 1080}, {7, "SF340", 12, 30, false, 352, 1262},
-        {5, "DHC6", 14, 25, false, 348, 1248}, {4, "A388", 1, 180, true, 720, 720},
-    };
-    // international routes: these need a stand whose gate lies in an international zone
-    for (auto& o : offers)
-        for (const char* t : {"A20N", "E190", "B763", "B789", "A359", "A333", "B752", "B77W", "A388"})
-            if (!strcmp(o.type, t)) o.intl = true;
-    // what the airline asks for: full-service carriers a bridge, low-cost and commuter carriers the
-    // cheapest stand there is (a remote one, by apron bus), the others a stand at the terminal
-    for (auto& o : offers) {
-        o.want = o.needJetway ? SC_JETWAY : SC_CONTACT;
-        for (const char* t : {"A20N", "AT72", "DH8D", "SF340", "DHC6"})
-            if (!strcmp(o.type, t)) o.want = SC_REMOTE;
-    }
+    buildMarket();
     for (int i = 0; i < OT_COUNT; i++) opt[i] = optDef(i).def;
     for (int i = 0; i < SR_COUNT; i++) hired[i] = 0;
+    for (int k = 0; k < V_KINDS; k++) fleet[k] = 0;
 }
 
 float Sim::speed() const {
@@ -158,26 +137,38 @@ void Sim::reset() {
     streams.clear();
     vehicles.clear();
     buildGraph();
-    buildVehicles();
     standServe.assign(ap->stands.size(), 0);
     for (size_t i = 0; i < ap->stands.size(); i++) standServe[i] = (signed char)ap->standServes(ap->stands[i]);
+    buildVehicles();
     paxReset();
     mgmtReset();
     rwyLock.assign(ap->runways.size(), -1);
     rwyLastRelease.assign(ap->runways.size(), -1e9);
     activeRwy = -1;
     chooseRunway();
+    planVer_++;
     if (!starterDone) {
-        // the first airlines sign on their own, as many as the stands can take
+        // the first airlines sign on their own, as many as the stands can take: a mix of them, the
+        // ones that get the stand they ask for first
         int airlineStands = 0, perDay = 0;
         for (auto& s : ap->stands) if (s.use == 0) airlineStands++;
-        for (size_t i = 0; i < offers.size() && perDay < airlineStands * 11; i++) {
-            int conf = 0;
-            if (!offerProblem((int)i, &conf).empty() || conf > 0) continue;
-            offers[i].active = true;
-            perDay += offers[i].perDay;
-            starterDone = true;
+        std::vector<std::pair<unsigned, int>> order;
+        for (size_t i = 0; i < offers.size(); i++) {
+            unsigned h = 2166136261u;
+            for (char c : offers[i].key) h = (h ^ (unsigned char)c) * 16777619u;
+            order.push_back({h, (int)i});
         }
+        std::sort(order.begin(), order.end());
+        for (int pass = 0; pass < 2; pass++)
+            for (auto& e : order) {
+                int i = e.second, conf = 0, down = 0;
+                if (perDay >= airlineStands * 7 || offers[i].active) continue;
+                if (!offerProblem(i, &conf, &down).empty() || conf > 0 || (pass == 0 && down > 0)) continue;
+                offers[i].active = true;
+                planVer_++;
+                perDay += offers[i].perDay;
+                starterDone = true;
+            }
         if (starterDone) saveState();
     }
     flights.clear();
@@ -251,6 +242,29 @@ void Sim::buildGraph() {
         standNode[i] = n;
         if (n >= 0) nodes[n].stand = (int)i;
     }
+    // How wide an aircraft may be to reach each stand: over the taxi paths from a runway, the route
+    // whose narrowest piece is widest.
+    std::vector<float> wide(nodes.size(), 0);
+    std::priority_queue<std::pair<float, int>> q;
+    for (size_t n = 0; n < nodes.size(); n++)
+        if (nodes[n].rwy >= 0) { wide[n] = 1e9f; q.push({1e9f, (int)n}); }
+    while (!q.empty()) {
+        auto cur = q.top();
+        q.pop();
+        int u = cur.second;
+        if (cur.first < wide[u]) continue;
+        if (nodes[u].stand >= 0) continue;   // nobody taxies on through a stand
+        for (int ei : nodes[u].edges) {
+            const Edge& e = edges[ei];
+            if (e.rwy >= 0) continue;
+            int v = e.a == u ? e.b : e.a;
+            float w = std::min(cur.first, e.width);
+            if (w > wide[v]) { wide[v] = w; q.push({w, v}); }
+        }
+    }
+    standPathW.assign(ap->stands.size(), 0);
+    for (size_t i = 0; i < ap->stands.size(); i++)
+        if (standNode[i] >= 0) standPathW[i] = std::min(wide[standNode[i]], 999.0f);
 }
 
 std::string Sim::graphReport() const {
@@ -277,7 +291,7 @@ std::string Sim::graphReport() const {
 }
 
 // Shortest way through the taxi network. One-way paths are respected; other stands are not driven through.
-bool Sim::findRoute(int from, int to, std::vector<RouteStep>& out, float* len, int banEdge) const {
+bool Sim::findRoute(int from, int to, std::vector<RouteStep>& out, float* len, int banEdge, float minWidth) const {
     out.clear();
     if (from < 0 || to < 0) return false;
     if (from == to) { if (len) *len = 0; return true; }
@@ -297,6 +311,7 @@ bool Sim::findRoute(int from, int to, std::vector<RouteStep>& out, float* len, i
         for (int ei : nodes[u].edges) {
             if (ei == banEdge) continue;
             const Edge& e = edges[ei];
+            if (e.rwy < 0 && e.width + 0.01f < minWidth) continue;   // too narrow for this aircraft
             bool fwd = e.a == u;
             if (e.dir == 1 && !fwd) continue;
             if (e.dir == 2 && fwd) continue;
@@ -373,7 +388,9 @@ int Sim::standIndex(int standId) const {
 }
 
 bool Sim::standFits(const Stand& s, const AircraftInfo* ac, const Offer* o) const {
-    if (ac->span > s.width - 0.1f || ac->L > s.length - 1.0f) return false;
+    if (!aircraftFitsStand(ac, s.width, s.length)) return false;
+    size_t idx = (size_t)(&s - ap->stands.data());
+    if (idx < standPathW.size() && standNode[idx] >= 0 && standPathW[idx] + 0.01f < taxiWidthNeed(ac->code)) return false;   // the way there is too narrow
     if (o) {
         if (s.use != 0) return false;
         // international flights only at international gates, domestic ones only at the others (a
@@ -520,6 +537,8 @@ void Sim::chooseRunway() {
 void Sim::planDay(int day, bool first) {
     plannedDay = day;
     double base = day * 86400.0;
+    first = first && warm_;
+    warm_ = false;
     if (first) {
         // Operations start with every stand occupied: aircraft that are already unloaded and are
         // now fuelled, loaded and boarded with a full cabin. They leave one after the other.
@@ -557,7 +576,9 @@ void Sim::planDay(int day, bool first) {
             f.sta0 = f.sta;
             f.sdt0 = f.sdt;
             f.stand0 = s.id;
-            f.deb = (float)f.ac->seats;
+            flightNumbers(f);
+            f.paxIn = 0;
+            f.deb = 0;
             f.debTotal = 0;
             f.bagOff = f.clean = 1;
             f.crewOff = true;
@@ -569,7 +590,8 @@ void Sim::planDay(int day, bool first) {
         }
     }
     std::vector<Flight> add;
-    double minSta = first ? now : now + 420;
+    // an airport that has just been opened gets its first arrivals three quarters of an hour later
+    double minSta = first ? now : std::max(now + 420, openAt_ + 2700.0);
     for (size_t i = 0; i < offers.size(); i++) {
         const Offer& o = offers[i];
         if (!o.active) continue;
@@ -594,6 +616,7 @@ void Sim::planDay(int day, bool first) {
     std::sort(add.begin(), add.end(), [](const Flight& a, const Flight& b) { return a.sta < b.sta; });
     for (auto& f : add) {
         f.id = nextFlight++;
+        flightNumbers(f);
         f.stand = f.stand0 = pickStand(f, false);
         if (f.stand < 0) f.note = "PLANNER: NO STAND FREE IN THIS SLOT - A STAND IS ASSIGNED ON ARRIVAL";
         else {
@@ -760,7 +783,7 @@ bool Sim::planArrival(Flight& f, bool commit, const Flight* holder, bool* noHold
         c.back = false;
         c.decel = 2;
         c.stopC = 0;
-        if (findRoute((int)n, sn, c.r)) all.push_back(c);
+        if (findRoute((int)n, sn, c.r, nullptr, -1, taxiWidthNeed(f.ac->code))) all.push_back(c);
     }
     if (all.empty()) { setWait(f, "NO TAXI ROUTE FROM THE RUNWAY TO STAND " + st.name); return false; }
     std::sort(all.begin(), all.end(), [](const Cand& a, const Cand& b) { return a.c < b.c; });
@@ -893,7 +916,15 @@ double Sim::etaThreshold(const Flight& f) const {
 void Sim::updHolding(Flight& f) {
     f.status = f.goArounds ? "IN THE CIRCUIT AFTER A GO-AROUND" : "IN THE HOLD, WAITING FOR APPROACH CLEARANCE";
     auto giveUp = [&]() {
-        if (now - f.holdFrom > opt[OT_DIVERT] * 60.0) {
+        // an aircraft whose stand is about to come free (its holder has closed the doors) holds on
+        // for up to ten minutes more rather than fly elsewhere
+        double limit = opt[OT_DIVERT] * 60.0;
+        if (const Flight* hd = f.stand >= 0 ? standHolder(f.stand, f.id) : nullptr)
+            if (hd->doorsClosed || hd->ph == Phase::PushWait) limit += 600;
+        // waiting only for traffic (departures on the taxi path or the runway) is not hopeless:
+        // a quarter of an hour more
+        if (f.wait.rfind("TAXI ROUTE", 0) == 0 || f.wait.rfind("RUNWAY IS NEEDED", 0) == 0 || f.wait.rfind("GAP FOR", 0) == 0) limit += 900;
+        if (now - f.holdFrom > limit) {
             f.ph = Phase::Cancelled;
             f.status = "DIVERTED TO ANOTHER AIRPORT";
             f.tPhase = now;
@@ -1116,10 +1147,10 @@ bool Sim::departPlan(const Flight& f, DepPlan& dp) const {
         if (!exit) continue;
         std::vector<RouteStep> r;
         float rl = 0;
-        if (!findRoute(sn, (int)n, r, &rl) || r.empty()) continue;
+        if (!findRoute(sn, (int)n, r, &rl, -1, taxiWidthNeed(f.ac->code)) || r.empty()) continue;
         if (edges[r.back().edge].rwy >= 0) continue;   // arrive at the runway from a taxi path, not along it
         float c = dot(nodes[n].p - T, d);
-        bool back = Lr - c < f.ac->rwy && c > 170;
+        bool back = Lr - c < (f.rwyNeed > 0 ? f.rwyNeed : f.ac->rwy) && c > 170;
         float cost = rl + (back ? c * 1.3f + 200 : 0.0f);
         if (cost < bestCost) { bestCost = cost; best = r; entry = (int)n; bt = back; }
     }
@@ -1162,6 +1193,16 @@ bool Sim::departPlan(const Flight& f, DepPlan& dp) const {
 int Sim::holdStep(const Flight& f, const std::vector<RouteStep>& r, const Flight& holder) const {
     DepPlan dp;
     if (activeRwy < 0 || !departPlan(holder, dp)) return -1;
+    // nor may it stand where any other parked aircraft has to pass to leave: they would wait for
+    // each other for ever
+    std::vector<int> outEdges;
+    for (auto& g : flights) {
+        if (g.id == f.id || g.id == holder.id || (g.ph != Phase::Parked && g.ph != Phase::PushWait)) continue;
+        DepPlan gp;
+        if (!departPlan(g, gp)) continue;
+        for (auto& ds : gp.best) outEdges.push_back(ds.edge);
+        if (gp.altEdge >= 0) outEdges.push_back(gp.altEdge);
+    }
     float L = f.ac->L;
     for (int h = (int)r.size() - 2; h >= 0; h--) {
         const Edge& e = edges[r[h].edge];
@@ -1171,6 +1212,7 @@ int Sim::holdStep(const Flight& f, const std::vector<RouteStep>& r, const Flight
         if (e.len < L + 26.0f + (h == 0 ? ap->runways[activeRwy].width * 0.5f + 35.0f : 22.0f)) bad = true;
         if (r[h].edge == dp.altEdge) bad = true;
         for (auto& ds : dp.best) if (ds.edge == r[h].edge) bad = true;
+        for (int oe : outEdges) if (oe == r[h].edge) bad = true;
         for (auto& g : flights) {
             if (bad) break;
             if (g.id == f.id) continue;
@@ -1245,7 +1287,7 @@ bool Sim::replanFromHold(Flight& f, int standId) {
     int ahead = f.restNodes[0].node;
     RouteStep cur = f.route.back();
     std::vector<RouteStep> r;
-    if (!findRoute(ahead, standNode[si], r, nullptr, cur.edge)) return false;
+    if (!findRoute(ahead, standNode[si], r, nullptr, cur.edge, taxiWidthNeed(f.ac->code))) return false;
     if (routeConflict(r, f.id, -1) >= 0) return false;
     const Stand& st = ap->stands[si];
     float L = f.ac->L, w = 0.25f * L;
@@ -1694,8 +1736,9 @@ void Sim::step(float h) {
         chooseRunway();
     }
     int day = (int)(now / 86400);
-    if (day != plannedDay) planDay(day, plannedDay < 0);
-    if (now - lastGA > 420) { lastGA = now; spawnGA(); }
+    // a closed airport gets no aircraft; who is here already is still served
+    if (opened && day != plannedDay) planDay(day, plannedDay < 0);
+    if (opened && now - lastGA > 420) { lastGA = now; spawnGA(); }
 
     bool tick = (int)(now) != (int)(now - h);   // once a simulated second
     for (size_t i = 0; i < flights.size(); i++) {

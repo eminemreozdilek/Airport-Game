@@ -110,6 +110,10 @@ private:
     void drawTutorial();
     char standCode = 'C';
     float lastStandRot = kPi / 2;
+    int standAngle = 15;          // with snap on, a stand's heading goes in steps of this (deg)...
+    mutable std::string rotWhy;   // ...unless it locks to a terminal / apron edge or a nearby stand: what it locked to
+    bool standRow = false;        // the STAND tool lays out a whole row: noses on a line, then the side
+    float rowGap = 3;             // metres left between the stands of a row
     bool layerVis[4] = {true, true, true, true};
 
     // drawing-in-progress
@@ -128,6 +132,7 @@ private:
 
     // navigation
     bool panning = false, rDown = false, rMoved = false;
+    bool touchPan = false;   // touch screens: a finger dragged from empty map moves the view
     Vector2 rStart{}, lastMouse{};
 
     // command line + property editing
@@ -164,7 +169,18 @@ private:
     void buildGrips();
     int gripAt(Vector2 px) const;
     void applyDrag(Vec2 w);
-    float standRotFromMouse(Vec2 centre) const;
+    float standRotFromMouse(Vec2 centre, int excludeId = -1) const;
+    // A stand heading (nose angle, radians) snapped: square to / along the nearest terminal or apron
+    // edge, or the same as a stand nearby, when close to one; else to standAngle steps (snap on).
+    float snapStandRot(Vec2 centre, float a, int excludeId = -1) const;
+    // The stands a row would get: noses on the line a-b, parked on the side of `sidePt`.
+    // ok[i] = false where one would lie outside the aprons or on a stand that is there.
+    std::vector<Stand> rowStands(Vec2 a, Vec2 b, Vec2 sidePt, std::vector<bool>& ok) const;
+    Vec2 rowEnd(Vec2 a, Vec2 raw) const;           // the second point of a row: its direction and length snapped
+    void createRow(Vec2 a, Vec2 b, Vec2 sidePt);
+    int copyStand(int standId, int dir, bool fill); // copies beside it (dir +1 left, -1 right); fill = to the apron's end
+    bool standClash(const Stand& s, int ignoreId) const;
+    void addStandNamed(Stand s);                    // names it after its apron and adds it (no undo, no resolve)
     void setStandLength(Stand& s, float length);   // keeps the front edge where it is; the code follows the size
 
     // input
@@ -204,6 +220,7 @@ private:
     bool field(const char* label, std::string& val, const char* key);
     void infoLine(const char* text, Color c);
     bool propButton(const char* label);
+    int propButtons(const std::vector<std::string>& labels, int active = -1);   // a row of small buttons: the one clicked, or -1
     void drawSnapMarker(const std::string& readout);
     void drawJetways();
     void drawSettingsItems(float& y);
@@ -236,6 +253,19 @@ private:
     void drawTermNav(int pass);                  // 0 = rooms (under the walls), 1 = lines, gate links, problems
 public:
     void debugTerminal(int floor, Vec2 centre, float pxPerMetre, int selItem = -1);
+    void debugPlace(int rotDeg);
+    void debugHelp() { helpOn = true; }
+    // Screenshots: the STAND tool armed; row = laying a row with these points clicked so far, the
+    // cursor at `mouse`.
+    void debugStandTool(bool row, std::vector<Vec2> clicked, Vec2 mouse) {
+        setTool(Tool::Stand);
+        standRow = row;
+        pend = clicked;
+        dbgMouse = true;
+        dbgMouseAt = mouse;
+    }
+    bool dbgMouse = false;   // screenshots: the cursor is taken to stand at dbgMouseAt
+    Vec2 dbgMouseAt{0, 0};
 private:
     bool termCommand(const std::string& cmd, const std::string& arg);
     std::string termPrompt() const;

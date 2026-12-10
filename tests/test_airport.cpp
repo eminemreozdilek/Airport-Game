@@ -3,6 +3,7 @@
 #include "kit.h"
 #include "test.h"
 #include "tut2.h"
+#include "sim.h"
 
 using namespace kit;
 
@@ -132,6 +133,40 @@ TEST(link_jetway_needs_a_near_stand) {
     CHECK(changed && ap.findStand(near)->boarding != Boarding::Jetway);
 }
 
+TEST(jetway_docks_on_the_side_of_its_gate) {
+    for (float gx : {17.0f, 43.0f}) {   // the gate left, then right of the stand's centre line
+        Airport ap;
+        area(ap, EntType::Apron, box(-100, -200, 200, 0));
+        int t = area(ap, EntType::Terminal, box(0, 0, 100, 30));
+        floors(ap, t, 2);
+        int st = stand(ap, {30, -30}, 90);
+        int g = item(ap, t, 1, ItemType::Gate, {gx, 0});
+        CHECK(link(ap, t, 1, g, st));
+        const Stand& s = *ap.findStand(st);
+        JetGeom jg = jetGeom(ap, s, nullptr);
+        CHECK(jg.ok);
+        // the door and the cab are on the gate's side of the centre line: no diagonal across the nose
+        float gateSide = dot(Vec2{gx, 0} - s.pos, s.side()), doorSide = dot(jg.door - s.pos, s.side());
+        CHECK_MSG(gateSide * doorSide > 0, TextFormat("gate x %.0f: gate side %.1f, door side %.1f", gx, gateSide, doorSide));
+        CHECK(gateSide * dot(jg.cab - s.pos, s.side()) > 0);
+    }
+}
+
+TEST(stands_overlap_only_when_they_share_ground) {
+    Stand a, b;
+    a.pos = {0, 0}; a.width = 42; a.length = 48; a.rot = kPi / 2;
+    b = a;
+    b.pos = {42, 0};          // side by side, edges touching: a row
+    CHECK(!standsOverlap(a, b));
+    b.pos = {40, 0};          // 2 m into each other
+    CHECK(standsOverlap(a, b));
+    b.pos = {0, 50};
+    b.rot = kPi / 4;          // turned 45 deg, its corner reaching into a
+    CHECK(standsOverlap(a, b));
+    b.pos = {0, 70};
+    CHECK(!standsOverlap(a, b));
+}
+
 TEST(link_ground_gate_far_stand_goes_by_bus) {
     Airport ap;
     area(ap, EntType::Apron, box(-100, -300, 300, 0));
@@ -145,6 +180,36 @@ TEST(link_ground_gate_far_stand_goes_by_bus) {
     CHECK(ap.findStand(far)->boarding == Boarding::Bus);
     CHECK(ap.findStand(near)->boarding != Boarding::Bus);
     CHECK_EQ(ap.standsOfGate(g), 2);
+}
+
+TEST(remote_stand_with_a_domestic_and_an_international_ground_gate) {
+    Airport ap;
+    area(ap, EntType::Apron, box(-100, -300, 300, 0));
+    int t = area(ap, EntType::Terminal, box(0, 0, 100, 30));
+    floors(ap, t, 1);
+    zone(ap, t, 0, TZoneType::Secured, box(0, 0, 100, 15));
+    zone(ap, t, 0, TZoneType::Intl, box(50, 0, 100, 15));
+    int far = stand(ap, {200, -200}, 90);
+    int gDom = item(ap, t, 0, ItemType::BusGate, {20, 0});
+    int gInt = item(ap, t, 0, ItemType::BusGate, {80, 0});
+    CHECK(link(ap, t, 0, gDom, far));
+    CHECK(link(ap, t, 0, gInt, far));   // the second one joins it, it does not replace the first
+    const Stand& s = *ap.findStand(far);
+    CHECK(s.boarding == Boarding::Bus);
+    CHECK_EQ(s.gate2Id, gInt);
+    CHECK_EQ(ap.standServes(s), 3);      // domestic and international flights
+    const TermItem* d = ap.gateOfStand(s, nullptr, nullptr, false, 0);
+    const TermItem* i = ap.gateOfStand(s, nullptr, nullptr, false, 1);
+    CHECK(d && d->id == gDom);
+    CHECK(i && i->id == gInt);
+    CHECK_EQ(ap.standsOfGate(gDom), 1);
+    CHECK_EQ(ap.standsOfGate(gInt), 1);
+    // a second gate in the same zone replaces the first, as before
+    int gDom2 = item(ap, t, 0, ItemType::BusGate, {30, 0});
+    CHECK(link(ap, t, 0, gInt, far));    // unlink the international one
+    CHECK(link(ap, t, 0, gDom2, far));
+    CHECK_EQ(ap.findStand(far)->gateId, gDom2);
+    CHECK_EQ(ap.findStand(far)->gate2Id, -1);
 }
 
 TEST(taxi_paths_split_where_joined) {

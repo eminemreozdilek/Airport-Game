@@ -46,7 +46,8 @@ void DriveGrid::build(const Airport& ap) {
             const Vec2 sample[5] = {p, p + Vec2{k, k}, p + Vec2{-k, k}, p + Vec2{k, -k}, p + Vec2{-k, -k}};
             for (const Vec2& q : sample) {
                 for (auto& a : ap.aprons) if (!drive && pointInPoly(q, a.pts)) drive = true;
-                for (auto& a : ap.vparks) if (!drive && pointInPoly(q, a.pts)) drive = true;
+                // a fuel depot: only the lane along its loading bay, the tanks stand in the rest
+                for (auto& a : ap.vparks) if (!drive && pointInPoly(q, a.pts) && (!isDepot(a.kind) || depotLane(a.pts, q))) drive = true;
                 for (auto& r : ap.roads)
                     for (size_t i = 0; i + 1 < r.pts.size() && !road; i++)
                         if (distPointSeg(q, r.pts[i], r.pts[i + 1]) <= r.width * 0.5f + 0.8f) road = true;
@@ -219,7 +220,6 @@ std::string vehicleReachProblem(const Airport& ap) {
     DriveGrid g;
     g.build(ap);
     if (g.w == 0) return last;
-    static const char* kindName[] = {"GSE", "FUEL TRUCKS", "APRON BUSES"};
     std::string bad;
     int nBad = 0;
     auto standReached = [&](Vec2 from, const Stand& s) {
@@ -227,32 +227,44 @@ std::string vehicleReachProblem(const Airport& ap) {
             if (g.reach(from, to, -1, -1)) return true;
         return false;
     };
-    // every stand: reached from a park of each kind there is
-    for (int kind = 0; kind < 3; kind++) {
-        std::vector<Vec2> parks;
-        for (auto& v : ap.vparks) if (v.kind == kind) parks.push_back(polyCentroid(v.pts));
-        if (parks.empty()) continue;
-        for (size_t si = 0; si < ap.stands.size(); si++) {
-            const Stand& s = ap.stands[si];
-            if (s.use != 0 || (kind == VP_BUS && s.boarding != Boarding::Bus)) continue;
-            bool ok = false;
-            for (Vec2 from : parks) if (!ok && standReached(from, s)) ok = true;
-            if (ok) continue;
-            if (nBad++ < 4) bad += (bad.empty() ? "" : ", ") + s.name + " (" + kindName[kind] + ")";
-        }
-    }
-    // every park: its vehicles reach at least one stand
+    // where the vehicles start from: the middle of a park, the loading bay of a depot
+    std::vector<Vec2> parks, depots;
     for (auto& v : ap.vparks) {
+        if (v.pts.size() < 3) continue;
+        if (!isDepot(v.kind)) { parks.push_back(polyCentroid(v.pts)); continue; }
+        Vec2 p;
+        float r;
+        depotBay(v.pts, p, r);
+        depots.push_back(p);
+    }
+    // every airline stand: reached from a vehicle park
+    for (auto& s : ap.stands) {
+        if (s.use != 0 || parks.empty()) continue;
         bool ok = false;
-        for (auto& s : ap.stands) if (!ok && s.use == 0 && standReached(polyCentroid(v.pts), s)) ok = true;
-        if (ok) continue;
-        if (nBad++ < 4) bad += (bad.empty() ? "" : ", ") + std::string("PARK ") + v.name + " (" + kindName[std::max(0, std::min(2, v.kind))] + ")";
+        for (Vec2 from : parks) if (!ok && standReached(from, s)) ok = true;
+        if (!ok && nBad++ < 4) bad += (bad.empty() ? "" : ", ") + std::string("STAND ") + s.name;
+    }
+    // every park: its vehicles reach at least one stand; every depot: the fuel trucks reach it from a park
+    size_t pi = 0, di = 0;
+    for (auto& v : ap.vparks) {
+        if (v.pts.size() < 3) continue;
+        bool ok = false;
+        if (isDepot(v.kind)) {
+            Vec2 at = depots[di++];
+            if (parks.empty()) { for (auto& s : ap.stands) if (!ok && s.use == 0 && standReached(at, s)) ok = true; }
+            else for (Vec2 from : parks) if (!ok && g.reach(from, at, -1, -1)) ok = true;
+            if (!ok && nBad++ < 4) bad += (bad.empty() ? "" : ", ") + std::string("FUEL DEPOT ") + v.name;
+            continue;
+        }
+        Vec2 at = parks[pi++];
+        for (auto& s : ap.stands) if (!ok && s.use == 0 && standReached(at, s)) ok = true;
+        if (!ok && nBad++ < 4) bad += (bad.empty() ? "" : ", ") + std::string("VEHICLE PARK ") + v.name;
     }
     if (nBad) {
         char b[160];
         snprintf(b, sizeof b, "%d PLACE(S) THE VEHICLES CANNOT DRIVE BETWEEN ON APRONS AND ROADS: ", nBad);
         last = b + bad + (nBad > 4 ? " ..." : "") +
-               ". DO THIS: DRAW A SERVICE ROAD BETWEEN THE VEHICLE PARK AND THAT APRON (OR PUT THE PARK ON THE APRON) - VEHICLES DRIVE ON APRONS AND ROADS ONLY, UNTIL THEN THEY CROSS THE GRASS";
+               ". DO THIS: DRAW A SERVICE ROAD BETWEEN THE VEHICLE PARK (OR FUEL DEPOT) AND THAT APRON, OR PUT IT ON THE APRON - VEHICLES DRIVE ON APRONS AND ROADS ONLY, UNTIL THEN THEY CROSS THE GRASS";
     }
     return last;
 }

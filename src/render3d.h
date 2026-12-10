@@ -24,13 +24,24 @@ enum {
 };
 inline Color mt(Color c, int m) { c.a = (unsigned char)(255 - m); return c; }
 
-// Parameters of the fuselage painter for one aircraft type + livery.
+// Parameters of the fuselage painter for one aircraft type + livery. Lengths along the fuselage
+// are metres from the tip of the nose, heights metres from the middle line of the fuselage.
 struct AcPaint {
-    float A[4];      // length, nose length, tail length, half height
-    float B[4];      // ground offset (zg), window line height, first window, last window (from the nose)
-    float C[4];      // door half width, door height, window pitch, second window row height (0 = none)
-    float D[4];      // half width, nose droop, flight-deck sill height, unused
-    float doors[4];  // door positions from the nose (0 = unused)
+    float A[4];          // length, nose length, tail length, half height
+    float B[4];          // ground offset (zg), window line height, window pitch, half width
+    float N[4];          // nose: where the sides reach the full width, how full they are, length of the dark radome (0 = painted), radome seam
+    float rows[2][3];    // rows of cabin windows: height, first, last
+    int rowCount;
+    float doors[12][4];  // doors: middle, half width, foot, head
+    float doorKind[12];  // 0 a door, 1 an exit over the wing, 2 a hold door (right side only)
+    int doorCount;
+    float panes[40][3];  // flight-deck glass: up to 8 panes of 5 sides each in the side view; a side is
+                         // the way out of the pane (x, z) and how far along it the side lies
+    int paneCount;       // the first pane is the windscreen, parted on the middle line
+    float mask[16][3];   // the black surround of the glass on some types, as sides; maskCount 0 = none
+    int maskCount;
+    float G[4];          // the box all the glass lies in: from, to (along), bottom, top
+    float Gz[2];         // sill of the glass, its height
     float tail[3], belly[3], stripe[3];
     int scheme;
 };

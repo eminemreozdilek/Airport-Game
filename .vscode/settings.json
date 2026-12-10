@@ -1,0 +1,13 @@
+{
+    // g++ and gdb are available in this workspace's integrated terminal without changing the system PATH:
+    // MSYS2 when it is installed, then the toolchain that setup.bat downloads.
+    "terminal.integrated.env.windows": {
+        "PATH": "C:\\msys64\\ucrt64\\bin;${workspaceFolder}\\tools\\w64devkit\\bin;${env:PATH}"
+    },
+    // This project is built by build.bat / build_debug.bat (see .vscode/tasks.json), not by CMake.
+    "cmake.configureOnOpen": false,
+    "files.associations": { "*.h": "cpp" },
+    // Do not index or search the 300 MB toolchain.
+    "files.watcherExclude": { "**/tools/**": true, "**/bin/**": true },
+    "search.exclude": { "tools": true, "external": true, "bin": true }
+}

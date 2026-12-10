@@ -600,13 +600,14 @@ struct PaxOps {
     void throughGate(int i) {
         Pax& a = W.pax[i];
         Flight* f = flight(a.flight);
-        if (!f || f->doorsClosed || f->streamGate < 0 || a.missed) {   // too late
+        if (!f || f->doorsClosed || (f->streamGate < 0 && !f->busBoard) || a.missed) {   // too late
             if (f && !a.missed) { a.missed = true; f->paxMissed++; S.missedPax++; }
             a.goal = G_EXIT;
             next(i);
             return;
         }
-        S.streams[f->streamGate].start.push_back(S.now + 0.3);
+        // by bus: who is through waits at the door until a bus has room (Sim::updParked sends them out)
+        if (!f->busBoard) S.streams[f->streamGate].start.push_back(S.now + 0.3);
         f->paxGate++;
         if (!a.screened) { S.secBreaches++; S.book(L_PEN_BREACH, kBreachFine); }
         if (a.intl && !a.stamped) S.borderBreaches++;
@@ -779,7 +780,7 @@ struct PaxOps {
         TermNav& nav = *T.nav;
         int gi = gateIndex(T, f.gateItem);
         f.paxInit = true;
-        f.paxDep = f.ac->seats;
+        f.paxDep = f.paxOut;
         f.paxGate = f.paxMissed = 0;
         if (gi < 0) return;
         const NavGate& g = nav.gates[gi];
@@ -940,12 +941,12 @@ struct PaxOps {
             int al = nav.services[Q.services[0]].airline;
             if (al >= 0) { if (al == f.airline) f.desks.push_back(qi); continue; }   // a desk that belongs to an airline
             float load = 0;
-            for (int id : T.q[qi].flights) if (Flight* g = flight(id)) load += (float)g->ac->seats;
+            for (int id : T.q[qi].flights) if (Flight* g = flight(id)) load += (float)g->paxOut;
             common.push_back({load / (float)Q.services.size(), qi});
         }
         if (f.desks.empty()) {   // no desks of its own: common-use lines, the least busy first
             std::sort(common.begin(), common.end());
-            size_t want = f.ac->seats > 110 ? 2 : 1;
+            size_t want = f.paxOut > 110 ? 2 : 1;
             for (size_t k = 0; k < common.size() && k < want; k++) f.desks.push_back(common[k].second);
         }
         for (int qi : f.desks) T.q[qi].flights.push_back(f.id);
@@ -1008,8 +1009,9 @@ struct PaxOps {
         if (f.gateItem < 0) return;
         TermRt& T = W.terms[f.gateTerm];
         // arriving passengers step in at the gate as they reach it
-        if (f.streamTerm >= 0) {
-            int fin = S.streamCount(f.streamTerm, true);
+        if (!f.termStreams.empty()) {
+            int fin = 0;
+            for (int si : f.termStreams) fin += S.streamCount(si, true);
             while (f.debSpawned < fin) { arrive(f); f.debSpawned++; }
         }
         if (gone || f.ph > Phase::PushWait) {
@@ -1329,6 +1331,14 @@ std::string Sim::paxDump() const {
             if (T.q[qi].line.empty() && T.q[qi].heading == 0) continue;
             snprintf(b, sizeof b, "  %s#%d %d(+%d)", svcName(nav.queues[qi].kind), (int)qi, (int)T.q[qi].line.size(), T.q[qi].heading);
             s += b;
+            if (nav.queues[qi].kind == SV_GATEDESK && !T.q[qi].line.empty()) {   // who is first, and what the desks do
+                const Pax& h = pw->pax[T.q[qi].line[0]];
+                const Flight* f = flightById(h.flight);
+                snprintf(b, sizeof b, "[first %s %.1f m gate %s qs %.2f; desks", f ? f->call.c_str() : "?", dist(h.pos, nav.queues[qi].pts[0]), f && f->gateOpen ? "open" : "shut", h.qs);
+                s += b;
+                for (int sv : nav.queues[qi].services) { snprintf(b, sizeof b, " %d:%s%s", sv, T.busy[sv] >= 0 ? "busy" : "free", T.staffed[sv] ? "" : "/nostaff"); s += b; }
+                s += "]";
+            }
         }
         snprintf(b, sizeof b, "  | stuck %d\n", stuck);
         s += b;

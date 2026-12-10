@@ -40,8 +40,41 @@ const char* typeName(EntType t) {
     }
 }
 
-const char* vparkName(int kind) {
-    return kind == VP_FUEL ? "FUEL TRUCKS" : kind == VP_BUS ? "APRON BUSES" : "GSE";
+const char* vparkName(int kind) { return kind == VP_DEPOT ? "FUEL DEPOT" : "VEHICLE PARK"; }
+
+int depotTanks(const std::vector<Vec2>& outline) {
+    if (outline.size() < 3) return 0;
+    return std::max(1, std::min(6, (int)(fabsf(polyArea(outline)) / 450.0f)));
+}
+
+void depotBay(const std::vector<Vec2>& outline, Vec2& pos, float& rot) {
+    pos = {0, 0};
+    rot = 0;
+    size_t n = outline.size();
+    if (n < 3) return;
+    size_t bi = 0;
+    float best = -1;
+    for (size_t i = 0; i < n; i++) {
+        float l = dist(outline[i], outline[(i + 1) % n]);
+        if (l > best) { best = l; bi = i; }
+    }
+    Vec2 a = outline[bi], b = outline[(bi + 1) % n], ax = normalize(b - a), in = perp(ax);
+    Vec2 mid = (a + b) * 0.5f;
+    if (dot(polyCentroid(outline) - mid, in) < 0) in = in * -1.0f;
+    pos = mid + in * 5.0f;
+    rot = atan2f(ax.y, ax.x);
+}
+
+bool depotLane(const std::vector<Vec2>& outline, Vec2 p) {
+    size_t n = outline.size();
+    if (n < 3) return false;
+    size_t bi = 0;
+    float best = -1;
+    for (size_t i = 0; i < n; i++) {
+        float l = dist(outline[i], outline[(i + 1) % n]);
+        if (l > best) { best = l; bi = i; }
+    }
+    return distPointSeg(p, outline[bi], outline[(bi + 1) % n]) <= 10.0f;
 }
 
 TaxiPath* Airport::findRoad(int id) {
@@ -75,11 +108,28 @@ void standSizeForCode(char code, float& w, float& l) {
     switch (code) {
         case 'A': w = 20; l = 18; break;
         case 'B': w = 30; l = 28; break;
-        case 'D': w = 60; l = 62; break;
-        case 'E': w = 72; l = 76; break;
+        case 'D': w = 60; l = 64; break;   // a 767-400 is 61 m long
+        case 'E': w = 72; l = 80; break;   // a 777-9 is 77 m long
         case 'F': w = 88; l = 82; break;
-        default: w = 42; l = 45; break;  // C
+        default: w = 42; l = 48; break;    // C: an A321 is 44.5 m long
     }
+}
+
+bool standsOverlap(const Stand& a, const Stand& b) {
+    Vec2 ca[4], cb[4];
+    a.corners(ca);
+    b.corners(cb);
+    const Vec2 axes[4] = {a.nose(), a.side(), b.nose(), b.side()};
+    for (const Vec2& ax : axes) {   // separating axis test of the two rectangles
+        float a0 = 1e30f, a1 = -1e30f, b0 = 1e30f, b1 = -1e30f;
+        for (int i = 0; i < 4; i++) {
+            float p = dot(ca[i], ax), q = dot(cb[i], ax);
+            a0 = std::min(a0, p); a1 = std::max(a1, p);
+            b0 = std::min(b0, q); b1 = std::max(b1, q);
+        }
+        if (a1 <= b0 + 0.1f || b1 <= a0 + 0.1f) return false;
+    }
+    return true;
 }
 
 float TaxiPath::length() const {
@@ -226,11 +276,17 @@ void Airport::resolve() {
         // on foot only where the stand lies right at the terminal; otherwise the apron bus
         if (s.use == 0 && !near && (s.boarding == Boarding::Walk || s.boarding == Boarding::StairCar)) s.boarding = Boarding::Bus;
         // the second floor of a bridge: another jetway gate, on another floor of the same terminal
+        // ... or of a remote / walk-out stand: a second ground gate, one domestic and one international
         if (s.gate2Id >= 0) {
             const PolyArea* t2 = nullptr;
             int f2 = 0;
-            const TermItem* g2 = s.boarding == Boarding::Jetway ? findGate(s.gate2Id, &t2, &f2) : nullptr;
-            if (!g2 || g2->type != ItemType::Gate || t2 != gt || f2 == gf || f2 < 1 || f2 > kJetwayMaxFloor || s.gate2Id == s.gateId) s.gate2Id = -1;
+            const TermItem* g2 = findGate(s.gate2Id, &t2, &f2);
+            const TermItem* g1 = findGate(s.gateId, &gt, &gf);
+            bool jet = s.boarding == Boarding::Jetway && g2 && g2->type == ItemType::Gate && t2 == gt && f2 != gf && f2 >= 1 && f2 <= kJetwayMaxFloor;
+            bool ground = s.boarding != Boarding::Jetway && g2 && g2->type == ItemType::BusGate && (!g1 || g1->type == ItemType::BusGate);
+            if (!g1 && ground) { s.gateId = s.gate2Id; s.gate2Id = -1; }   // the first gate went: the second one is its gate now
+            else if ((!jet && !ground) || s.gate2Id == s.gateId) s.gate2Id = -1;
+            else if (ground) s.bridgeUse = BU_DOM_INTL;
         }
     }
     // a jetway gate through which only arriving passengers come: the arrival gate of a two-floor
@@ -806,11 +862,11 @@ Airport Airport::demo() {
         p.id = ap.newId(); p.name = name; p.kind = kind; p.pts = std::move(pts);
         ap.vparks.push_back(p);
     };
-    vpark("VP1", VP_BUS, rect(-545, 382, -480, 420));
+    vpark("VP1", VP_GSE, rect(-545, 382, -480, 420));
     vpark("VP2", VP_GSE, rect(480, 358, 545, 400));
-    vpark("VP3", VP_FUEL, rect(500, 220, 560, 268));
-    vpark("VP4", VP_GSE, rect(968, 205, 1026, 247));    // equipment for the remote apron
-    vpark("VP5", VP_FUEL, rect(960, 256, 1000, 304));   // against the remote apron: the trucks drive out onto it
+    vpark("FD1", VP_DEPOT, rect(500, 220, 560, 268));   // the fuel depot: the trucks fill up at its loading bay
+    vpark("VP3", VP_GSE, rect(968, 205, 1026, 247));    // vehicles for the remote apron
+    vpark("VP4", VP_GSE, rect(960, 256, 1000, 304));    // against the remote apron: they drive straight out onto it
     ap.normalizeJoins();
     return ap;
 }
@@ -1035,8 +1091,9 @@ char standCodeForSize(float width, float length) {
     for (char c = 'A'; c <= 'F'; c++) {
         float w, l;
         standSizeForCode(c, w, l);
-        if (w <= width + 0.01f && l <= length + 0.01f) best = c;
+        if (w <= width + 0.01f) best = c;   // the code letter goes by wingspan, so by the width
     }
+    (void)length;   // whether a type also fits the length is asked of the type (aircraftFitsStand)
     return best;
 }
 
@@ -1472,8 +1529,9 @@ int placeItem(Airport& ap, PolyArea& t, int fi, ItemType type, Vec2 at, float ro
             dk.pos = dp;
             dk.rot = std::atan2(-wallOut.y, -wallOut.x);
             dk.name = freeItemName(t, fi, ItemType::GateDesk);
+            dk.staff = 2;   // two agents, two lines: a full aircraft boards in half the time
             t.floors[fi].items.push_back(dk);
-            note("Gate desk " + dk.name + " added beside the gate (move or delete it like any object).");
+            note("Gate desk " + dk.name + " added beside the gate with two agents and two lines (select it to change that; move or delete it like any object).");
             break;
         }
     }
@@ -1548,12 +1606,27 @@ std::string linkStandToGate(Airport& ap, PolyArea& t, int fi, int gid, int sid, 
         }
     } else {
         bool walk = gap <= kJetwayMaxGap;
-        st->gate2Id = -1;
-        if (!walk) st->boarding = Boarding::Bus;
-        else if (st->boarding == Boarding::Bus || st->boarding == Boarding::Jetway) st->boarding = Boarding::StairCar;
-        st->gateId = gid;
-        if (walk) snprintf(b, sizeof b, "Stand %s -> ground gate %s: the stand lies at the terminal, passengers walk out to the aircraft.", sname.c_str(), gname.c_str());
-        else snprintf(b, sizeof b, "Stand %s -> ground gate %s: remote stand, %.0f m from the terminal - passengers go by apron bus.", sname.c_str(), gname.c_str(), gap);
+        // a second ground gate in the other zone: domestic flights use one, international ones the other
+        const PolyArea* t1 = nullptr;
+        int f1 = 0;
+        const TermItem* g1 = st->boarding != Boarding::Jetway && st->gate2Id < 0 ? ap.findGate(st->gateId, &t1, &f1) : nullptr;
+        bool i2 = gateZone(t, fi, *g) == PaxZone::Intl;
+        bool i1 = g1 && t1 && gateZone(*t1, f1, *g1) == PaxZone::Intl;
+        if (g1 && g1->type == ItemType::BusGate && i1 != i2) {
+            st->gate2Id = gid;
+            st->bridgeUse = BU_DOM_INTL;
+            snprintf(b, sizeof b, "Stand %s now has two ground gates: domestic flights board at %s, international ones at %s.",
+                     sname.c_str(), i1 ? gname.c_str() : g1->name.c_str(), i1 ? g1->name.c_str() : gname.c_str());
+        } else {
+            st->gate2Id = -1;
+            if (!walk) st->boarding = Boarding::Bus;
+            else if (st->boarding == Boarding::Bus || st->boarding == Boarding::Jetway) st->boarding = Boarding::StairCar;
+            st->gateId = gid;
+            if (walk) snprintf(b, sizeof b, "Stand %s -> ground gate %s: the stand lies at the terminal, passengers walk out to the aircraft. A ground gate in the %s zone can be linked too.",
+                               sname.c_str(), gname.c_str(), i2 ? "domestic" : "international");
+            else snprintf(b, sizeof b, "Stand %s -> ground gate %s: remote stand, %.0f m from the terminal - passengers go by apron bus. Link a ground gate in the %s zone too and it serves both.",
+                          sname.c_str(), gname.c_str(), gap, i2 ? "domestic" : "international");
+        }
     }
     ap.resolve();
     if (changed) *changed = true;
@@ -1617,7 +1690,7 @@ const TermItem* Airport::gateOfStand(const Stand& s, const PolyArea** term, int*
         // a bridge to two floors: which gate, by what the stand's bridge is set to (BridgeUse)
         const PolyArea* t2 = nullptr;
         int f2 = 0;
-        const TermItem* g2 = s.boarding == Boarding::Jetway ? findGate(s.gate2Id, &t2, &f2) : nullptr;
+        const TermItem* g2 = s.boarding == Boarding::Jetway || s.bridgeUse == BU_DOM_INTL ? findGate(s.gate2Id, &t2, &f2) : nullptr;
         bool second = false;
         if (g2 && s.bridgeUse == BU_DOM_INTL) {
             bool i2 = gateZone(*t2, f2, *g2) == PaxZone::Intl, i1 = gateZone(*t1, f1, *g) == PaxZone::Intl;
@@ -1667,12 +1740,12 @@ int Airport::standServes(const Stand& s) const {
     const TermItem* g = gateOfStand(s, &t, &fi);
     if (!g || !t) return 0;
     int m = gateZone(*t, fi, *g) == PaxZone::Intl ? 2 : 1;
-    if (s.boarding == Boarding::Jetway && s.bridgeUse == BU_DOM_INTL && bridgeProblem(s).empty()) m = 3;
+    if (s.gate2Id >= 0 && s.bridgeUse == BU_DOM_INTL && bridgeProblem(s).empty()) m = 3;
     return m;
 }
 
 std::string Airport::bridgeProblem(const Stand& s) const {
-    if (s.boarding != Boarding::Jetway || s.gate2Id < 0 || s.bridgeUse != BU_DOM_INTL) return "";
+    if (s.gate2Id < 0 || s.bridgeUse != BU_DOM_INTL) return "";
     const PolyArea *t1 = nullptr, *t2 = nullptr;
     int f1 = 0, f2 = 0;
     const TermItem* g1 = findGate(s.gateId, &t1, &f1);
@@ -1689,7 +1762,7 @@ int Airport::standsOfGate(int gateId, std::string* names) const {
     int n = 0;
     for (auto& s : stands) {
         const TermItem* g = gateOfStand(s);
-        if ((!g || g->id != gateId) && !(s.boarding == Boarding::Jetway && (s.gateId == gateId || s.gate2Id == gateId))) continue;
+        if ((!g || g->id != gateId) && !((s.boarding == Boarding::Jetway || s.gate2Id >= 0) && (s.gateId == gateId || s.gate2Id == gateId))) continue;
         if (names) *names += (n ? " " : "") + s.name;
         n++;
     }

@@ -1,0 +1,40 @@
+{
+    // F5 (from any file, e.g. main.cpp) rebuilds the whole project and starts it under gdb.
+    // Pick the configuration once in the Run and Debug side bar; VS Code remembers it.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            // For computers with MSYS2 in C:\msys64: its gdb shows the contents of std::vector and std::string.
+            "name": "Debug Aerodrome (MSYS2 gdb)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/bin/Aerodrome_debug.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "PATH", "value": "C:\\msys64\\ucrt64\\bin;${env:PATH}" }],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "C:/msys64/ucrt64/bin/gdb.exe",
+            "setupCommands": [
+                { "description": "Readable STL values (std::vector, std::string)", "text": "-enable-pretty-printing", "ignoreFailures": true }
+            ],
+            "preLaunchTask": "Build Aerodrome (debug)"
+        },
+        {
+            // Needs nothing but setup.bat: the gdb in tools\w64devkit (no pretty STL values).
+            "name": "Debug Aerodrome (bundled gdb, no MSYS2 needed)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/bin/Aerodrome_debug.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "PATH", "value": "${workspaceFolder}\\tools\\w64devkit\\bin;${env:PATH}" }],
+            "externalConsole": false,
+            "MIMode": "gdb",
+            "miDebuggerPath": "${workspaceFolder}/tools/w64devkit/bin/gdb.exe",
+            "preLaunchTask": "Build Aerodrome (debug)"
+        }
+    ]
+}

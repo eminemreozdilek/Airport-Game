@@ -9,9 +9,21 @@
 
 enum class EntType { None, Runway, Taxiway, TaxiPath, Apron, Stand, Terminal, FreeZone, Road, VehiclePark };
 
-// Vehicle parking areas for ground service equipment.
-enum VParkKind { VP_GSE = 0, VP_FUEL = 1, VP_BUS = 2 };
+// Vehicle parking areas. A vehicle park takes every kind of ground vehicle (kinds 0 to 2 are the
+// three separate kinds of park of older files: they are all the same park now). VP_DEPOT is the
+// fuel depot: storage tanks that are filled from outside, and a loading bay where the fuel trucks
+// fill up.
+enum VParkKind { VP_GSE = 0, VP_FUEL = 1, VP_BUS = 2, VP_DEPOT = 3 };
 const char* vparkName(int kind);
+inline bool isDepot(int kind) { return kind == VP_DEPOT; }
+// How many storage tanks stand in a depot of that outline (1 to 6), and what one tank holds (kg).
+int depotTanks(const std::vector<Vec2>& outline);
+constexpr double kTankKg = 400000.0;
+// The loading bay of a depot: where a fuel truck stands to fill up (inside, along its longest
+// edge), and the way it faces.
+void depotBay(const std::vector<Vec2>& outline, Vec2& pos, float& rot);
+// The part of a depot where vehicles drive: the lane along the longest edge, past the loading bay.
+bool depotLane(const std::vector<Vec2>& outline, Vec2 p);
 
 // The four main structure zones. Every entity type belongs to exactly one.
 enum class Zone { Runway = 0, Apron = 1, Terminal = 2, Free = 3 };
@@ -198,9 +210,14 @@ struct Stand {
     void corners(Vec2 out[4]) const;  // rear-left, front-left, front-right, rear-right
     int cls() const { return boarding == Boarding::Jetway ? SC_JETWAY : boarding == Boarding::Bus ? SC_REMOTE : SC_CONTACT; }
 };
+// The side of the aircraft its boarding bridge docks on: +1 = the left (front-left door, side()),
+// -1 = the right, when the gate stands clearly on the right of the stand.
+inline float jetSide(const Stand& s, Vec2 gatePos) { return dot(gatePos - s.pos, s.side()) < -s.width * 0.15f ? -1.0f : 1.0f; }
 
 void standSizeForCode(char code, float& width, float& length);
 float standTerminalGap(const Stand& s, const PolyArea& term);
+// Two stands cover the same ground (touching edges do not count).
+bool standsOverlap(const Stand& a, const Stand& b);
 
 // ---------------------------------------------------------------- taxi paths
 

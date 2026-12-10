@@ -464,15 +464,18 @@ void TermNav::buildQueues(const PolyArea& t, int fi) {
             queues[s.queue].services.push_back((int)si);
             continue;
         }
-        // no line was drawn for it: one forms straight out from the object; all its positions share it
-        for (size_t k = 0; k < queues.size(); k++)
+        // no line was drawn for it: one forms straight out from the object; all its positions share
+        // it - except at a gate desk with two agents, where each agent gets a line of its own
+        bool ownLine = s.kind == SV_GATEDESK;
+        for (size_t k = 0; k < queues.size() && !ownLine; k++)
             if (queues[k].floor == fi && queues[k].wall < 0 && services[queues[k].services[0]].item == s.item) s.queue = (int)k;
         if (s.queue < 0) {
             NavQueue q;
             q.floor = fi; q.kind = s.kind;
             Vec2 head{0, 0};
             int n = 0;
-            for (auto& o : services) if (o.floor == fi && o.item == s.item) { head += o.entry; n++; }
+            if (ownLine) { head = s.entry; n = 1; }
+            else for (auto& o : services) if (o.floor == fi && o.item == s.item) { head += o.entry; n++; }
             head = head / (float)std::max(1, n);
             if (!s.portal) head += s.back * 0.9f;
             q.pts = {head, head + s.back * 8.0f};

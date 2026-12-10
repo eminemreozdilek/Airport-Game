@@ -1,4 +1,5 @@
 #include "menu.h"
+#include "mobile.h"
 #include "ui.h"
 #include "view3d.h"
 #include <algorithm>
@@ -45,8 +46,8 @@ MenuAction MainMenu::frame(bool canResume, bool canLoad) {
     DrawRectangleRec({0, H - 16.0f * U, W, 16.0f * U}, cDosBlue);
     txt("Up/Down = select    Enter = open    mouse = click", 6.0f * U, H - 13.0f * U, WHITE);
 
-    float pw = 330.0f * U, ph = 304.0f * U;
-    float px = 40.0f * U, py = fmaxf(30.0f * U, H * 0.5f - ph * 0.5f);
+    float pw = 400.0f * U, ph = 304.0f * U;   // wide enough for the longest item at heading size
+    float px = 40.0f * U + mobileLeft(), py = fmaxf(30.0f * U, H * 0.5f - ph * 0.5f);
     DrawRectangleRec({px + 6.0f * U, py + 6.0f * U, pw, ph}, Fade(BLACK, 0.6f));  // drop shadow
     DrawRectangleRec({px, py, pw, ph}, cDosBlue);
     DrawRectangleLinesEx({px + 3.0f * U, py + 3.0f * U, pw - 6.0f * U, ph - 6.0f * U}, (float)U, cDosCyan);

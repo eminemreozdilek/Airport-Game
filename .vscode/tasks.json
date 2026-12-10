@@ -1,0 +1,44 @@
+{
+    // The game is many .cpp files plus the raylib library, so it is always built as a whole project,
+    // never as a single file. Ctrl+Shift+B runs "Build Aerodrome (debug)".
+    // The two .bat files compile every src/*.cpp: a new source file needs no change here.
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Build Aerodrome (debug)",
+            "type": "process",
+            "command": "cmd.exe",
+            "args": ["/d", "/c", ".\\build_debug.bat"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$gcc"],
+            "group": { "kind": "build", "isDefault": true },
+            "presentation": { "reveal": "silent", "panel": "shared", "clear": true }
+        },
+        {
+            "label": "Build Aerodrome (release)",
+            "type": "process",
+            "command": "cmd.exe",
+            "args": ["/d", "/c", ".\\build.bat"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$gcc"],
+            "group": "build"
+        },
+        {
+            "label": "Setup (download compiler and raylib)",
+            "type": "process",
+            "command": "cmd.exe",
+            "args": ["/d", "/c", ".\\setup.bat"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": []
+        },
+        {
+            // The editor's "Run / Debug C/C++ File" button asks for a task with exactly this name.
+            // Building main.cpp alone cannot work (no raylib, the other files missing), so the
+            // name is kept and it simply runs the whole-project build above.
+            "label": "C/C++: g++.exe build active file",
+            "dependsOn": ["Build Aerodrome (debug)"],
+            "problemMatcher": [],
+            "detail": "Builds the whole Aerodrome project (debug)."
+        }
+    ]
+}

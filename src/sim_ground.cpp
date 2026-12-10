@@ -164,6 +164,17 @@ void cartsBehind(SimVehicle& v) {
     }
 }
 
+// How deep a bay must be for a vehicle of that kind (a baggage train with its carts is 15 m long).
+float bayNeed(int kind) { return kind == V_BAGS ? 16.0f : kind == V_BUS ? 13.0f : kind == V_FUEL ? 10.0f : kind == V_STAIRS ? 8.5f : 6.5f; }
+
+// The loading bay of a depot, and how far along its edge a truck can drive in and out.
+void depotSpot(const std::vector<Vec2>& outline, Vec2& pos, float& rot, float& reach) {
+    depotBay(outline, pos, rot);
+    float longest = 0;
+    for (size_t i = 0; i < outline.size(); i++) longest = std::max(longest, dist(outline[i], outline[(i + 1) % outline.size()]));
+    reach = clampf(longest * 0.5f - 2.0f, 3.0f, 12.0f);
+}
+
 // Parking bays of a vehicle park, lined up along its longest edge.
 void baySlots(const PolyArea& vp, float vl, float bay, int cap, std::vector<Vec2>& out, float& rot) {
     if (vp.pts.size() < 3) return;
@@ -189,11 +200,12 @@ void baySlots(const PolyArea& vp, float vl, float bay, int cap, std::vector<Vec2
 // ---------------------------------------------------------------- where people walk
 
 // How a stand is served. The bridge needs a gate; small aircraft bring their own stairs.
-struct Mode { bool ga, small, jet, bus, ownStairs; };
+struct Mode { bool ga, small, jet, bus, ownStairs, hand; };
 Mode modeOf(const Airport& ap, const Stand& s, const Flight& f) {
     Mode m;
     m.ga = f.airline < 0;
-    m.small = m.ga || f.ac->code == 'A';
+    m.small = m.ga || ownStairs(f.ac);
+    m.hand = m.ga || f.ac->seats <= 19;   // so few bags that the crew carries them
     m.jet = s.boarding == Boarding::Jetway && jetGeom(ap, s, f.ac).ok;
     m.bus = !m.jet && s.boarding == Boarding::Bus;
     m.ownStairs = !m.jet && (s.boarding == Boarding::Walk || m.small);
@@ -216,10 +228,10 @@ Door wallDoor(const PolyArea& t, const TermItem& it, int fi) {
 
 // The door of the terminal that the passengers of a stand use: its gate. A stand without a gate
 // (old designs) uses the nearest wall, and its passengers are not followed indoors.
-Door standDoorOf(const Airport& ap, const Stand& s) {
+Door standDoorOf(const Airport& ap, const Stand& s, int intl = -1) {
     const PolyArea* t = nullptr;
     int fi = 0;
-    const TermItem* g = ap.gateOfStand(s, &t, &fi);
+    const TermItem* g = ap.gateOfStand(s, &t, &fi, false, intl);
     if (g && t) return wallDoor(*t, *g, fi);
     Door dw;
     Vec2 front = s.pos + s.nose() * (s.length * 0.5f);
@@ -277,6 +289,17 @@ void walkApron(const Airport& ap, const Stand& s, const AircraftInfo* ac, const 
 
 }  // namespace
 
+// The bays operations lay out in a vehicle park (the deepest that fit; see Sim::start below).
+int parkBayCount(const PolyArea& vp) {
+    for (float depth : {16.0f, 13.0f, 10.0f, 6.5f}) {
+        std::vector<Vec2> slots;
+        float rot = 0;
+        baySlots(vp, depth, 4.0f, 80, slots, rot);
+        if (!slots.empty()) return (int)slots.size();
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------- shared geometry
 
 bool standWalkDoor(const Airport& ap, const Stand& s, Vec2& pos, Vec2& out) {
@@ -304,15 +327,15 @@ JetGeom jetGeom(const Airport& ap, const Stand& s, const AircraftInfo* ac) {
     g.gate = gate->pos;
     g.out = normalize(s.pos - gate->pos);
     nearestWall(*t, gate->pos, g.gate, g.out);
-    float sill = 3.4f;
-    g.door = s.door() + s.side() * 1.9f;
+    float sill = 3.4f, sg = jetSide(s, gate->pos);   // the bridge docks on the side its gate is on
+    g.door = s.pos + s.nose() * (s.length * 0.24f) + s.side() * (sg * (s.width * 0.05f + 1.9f));
     if (ac) {
         float fwd, side;
         aircraftDoor(ac, fwd, side, sill);
-        g.door = s.parkPos(ac->L) + s.nose() * fwd + s.side() * side;
+        g.door = s.parkPos(ac->L) + s.nose() * fwd + s.side() * (side * sg);
     }
     g.hDoor = sill;
-    jetwayLayout(g.gate, g.out, g.door, s.side(), g.rotunda, g.cab);
+    jetwayLayout(g.gate, g.out, g.door, s.side() * sg, g.rotunda, g.cab);
     g.ok = true;
     return g;
 }
@@ -322,97 +345,15 @@ double offerSlotMinute(const Offer& o, int offerIdx, int k) {
     return m + (double)((offerIdx * 7 + k * 3) % 5) + o.shift;
 }
 
-// ---------------------------------------------------------------- contracts
-
-std::string Sim::offerProblem(int i, int* conflicts, int* downgrades) const {
-    if (conflicts) *conflicts = 0;
-    if (downgrades) *downgrades = 0;
-    const Offer& o = offers[i];
-    const AircraftInfo* ac = aircraftById(o.type);
-    if (!ac) return "UNKNOWN AIRCRAFT TYPE";
-    if (!ap || standNode.size() != ap->stands.size()) return "NO AIRPORT";
-    bool size = false, zoneOk = false, linked = false;
-    for (size_t si = 0; si < ap->stands.size(); si++) {
-        const Stand& s = ap->stands[si];
-        if (s.use != 0 || ac->span > s.width - 0.1f || ac->L > s.length - 1.0f) continue;
-        size = true;
-        if (!((si < standServe.size() && standServe[si] ? standServe[si] : 1) & (o.intl ? 2 : 1))) continue;
-        zoneOk = true;
-        if (standNode[si] >= 0) linked = true;
-    }
-    char b[120];
-    if (!size) {
-        snprintf(b, sizeof b, "NO AIRLINE STAND BIG ENOUGH - NEEDS %d M WIDE, %d M LONG (CODE %c)", (int)ceilf(ac->span + 0.1f), (int)ceilf(ac->L + 1.0f), ac->code);
-        return b;
-    }
-    if (!zoneOk) return o.intl ? "INTERNATIONAL: NEEDS A STAND WHOSE GATE IS IN AN INTERNATIONAL ZONE" : "DOMESTIC: EVERY STAND THAT FITS HAS ITS GATE IN AN INTERNATIONAL ZONE";
-    if (!linked) return "THE STAND THAT FITS HAS NO TAXI PATH";
-    float longest = 0;
-    for (size_t ri = 0; ri < ap->runways.size(); ri++)
-        if (runwayUsable((int)ri)) longest = std::max(longest, ap->runways[ri].length());
-    if (longest <= 0) return "NO RUNWAY IS CONNECTED TO THE STANDS";
-    if (longest < ac->rwy) {
-        snprintf(b, sizeof b, "RUNWAY TOO SHORT - NEEDS %d M", (int)ac->rwy);
-        return b;
-    }
-    if (conflicts) {
-        // plan one whole day with this contract added and count its flights that find no stand
-        struct Slot { double a, d; int offer; };
-        std::vector<Slot> slots;
-        for (size_t j = 0; j < offers.size(); j++) {
-            if (!offers[j].active && (int)j != i) continue;
-            for (int k = 0; k < offers[j].perDay; k++) {
-                double a = offerSlotMinute(offers[j], (int)j, k) * 60;
-                slots.push_back({a, a + offers[j].stayMin * 60.0, (int)j});
-            }
-        }
-        std::sort(slots.begin(), slots.end(), [](const Slot& x, const Slot& y) { return x.a < y.a; });
-        std::vector<std::vector<Slot>> busy(ap->stands.size());
-        double before = opt[OT_BUFBEFORE] * 60.0, after = opt[OT_BUFAFTER] * 60.0;
-        for (auto& sl : slots) {
-            const Offer& oj = offers[sl.offer];
-            const AircraftInfo* aj = aircraftById(oj.type);
-            int best = -1;
-            float bs = 1e18f;
-            for (size_t si = 0; aj && si < ap->stands.size(); si++) {
-                const Stand& s = ap->stands[si];
-                if (standNode[si] < 0 || !standFits(s, aj, &oj)) continue;
-                bool clash = false;
-                for (auto& u : busy[si]) if (sl.a - before < u.d + after && u.a - before < sl.d + after) { clash = true; break; }
-                if (clash) continue;
-                float sc = standScore(s, oj.want);
-                if (sc < bs) { bs = sc; best = (int)si; }
-            }
-            if (best >= 0) {
-                busy[best].push_back(sl);
-                if (sl.offer == i && downgrades && ap->stands[best].cls() > oj.want) (*downgrades)++;
-            } else if (sl.offer == i) (*conflicts)++;
-        }
-    }
-    return "";
-}
-
-void Sim::setOffer(int i, bool on) {
-    if (i < 0 || i >= (int)offers.size() || offers[i].active == on) return;
-    offers[i].active = on;
-    starterDone = true;
-    // flights that have not called in yet are planned again
-    flights.erase(std::remove_if(flights.begin(), flights.end(), [](const Flight& f) {
-        return f.ph == Phase::Scheduled && f.offer >= 0;
-    }), flights.end());
-    if (ap && plannedDay >= 0) planDay((int)(now / 86400), false);
-    saveState();
-}
-
 // ---------------------------------------------------------------- general aviation
 
 bool Sim::gaSetup(Flight& f, const Stand& s) {
-    static const char* types[] = {"BE20", "C25B", "DHC6"};
-    int start = (int)(rnd() % 3);
+    static const char* types[] = {"BE20", "C25B", "DHC6", "LET410"};
+    int start = (int)(rnd() % 4);
     f.ac = nullptr;
-    for (int k = 0; k < 3 && !f.ac; k++) {
-        const AircraftInfo* ac = aircraftById(types[(start + k) % 3]);
-        if (ac && ac->span <= s.width - 0.1f && ac->L <= s.length - 1.0f) f.ac = ac;
+    for (int k = 0; k < 4 && !f.ac; k++) {
+        const AircraftInfo* ac = aircraftById(types[(start + k) % 4]);
+        if (ac && standFits(s, ac, nullptr)) f.ac = ac;
     }
     if (!f.ac) return false;
     f.airline = -1;
@@ -438,6 +379,7 @@ void Sim::spawnGA() {
         f.stand = s.id;
         f.sta = now + 460 + frand() * 240;
         f.sdt = f.sta + 1500 + frand() * 3000;
+        flightNumbers(f);
         flights.push_back(f);
         return;
     }
@@ -450,7 +392,27 @@ void Sim::buildVehicles() {
     drive.build(*ap);
     offroad = 0;
     offroadWhy.clear();
-    bool have[V_KINDS] = {false, false, false, false, false};
+    bays_.clear();
+    depots_.clear();
+    for (size_t pi = 0; pi < ap->vparks.size(); pi++) {
+        const PolyArea& vp = ap->vparks[pi];
+        if (isDepot(vp.kind)) {
+            if (vp.pts.size() >= 3) depots_.push_back((int)pi);
+            continue;
+        }
+        // the deepest bays that fit: every vehicle can use a 16 m bay, a small park still takes the short ones
+        for (float depth : {16.0f, 13.0f, 10.0f, 6.5f}) {
+            std::vector<Vec2> slots;
+            float rot = 0;
+            baySlots(vp, depth, 4.0f, 80, slots, rot);
+            if (slots.empty()) continue;
+            for (auto& c : slots) { Bay b; b.pos = c; b.rot = rot; b.depth = depth; b.park = (int)pi; bays_.push_back(b); }
+            break;
+        }
+    }
+    // the depots start half full, a present from the supplier
+    if (!fuelInit && !depots_.empty()) { fuelInit = true; fuelStock = fuelCapacity() * 0.5; }
+    fuelStock = std::min(fuelStock, fuelCapacity());
     auto addV = [&](int kind, Vec2 home, float rot, int local, float front, float back) {
         SimVehicle v;
         v.kind = kind;
@@ -459,43 +421,51 @@ void Sim::buildVehicles() {
         v.localStand = local;
         v.bayFront = front;
         v.bayBack = back;
+        v.tank = kind == V_FUEL ? kTruckTank : 0.0f;
         for (int c = 0; c < 3; c++) {
             v.cart[c] = home - dirOf(rot) * (3.6f + 3.4f * c);
             v.cartRot[c] = rot;
         }
         vehicles.push_back(v);
-        have[kind] = true;
     };
-    for (auto& vp : ap->vparks) {
-        std::vector<Vec2> slots;
-        float rot = 0;
-        bool gse = vp.kind == VP_GSE;
-        baySlots(vp, gse ? 16.0f : vp.kind == VP_FUEL ? 9.6f : 13.0f, gse ? 3.6f : 4.4f, gse ? 18 : vp.kind == VP_FUEL ? 6 : 4, slots, rot);   // a baggage train with its carts is 15 m
-        float half = gse ? 8.0f : vp.kind == VP_FUEL ? 4.8f : 6.5f;   // half the depth of a row of bays
-        for (size_t k = 0; k < slots.size(); k++) {
-            int kind = vp.kind == VP_FUEL ? V_FUEL : vp.kind == VP_BUS ? V_BUS : k % 3 == 0 ? V_TUG : k % 3 == 1 ? V_BAGS : V_STAIRS;
-            float fwd = gse ? 4.0f : 0.0f;
-            addV(kind, slots[k] + dirOf(rot) * fwd, rot, -1, half - fwd, half + fwd);
+    if (!bays_.empty()) {
+        // the fleet the airport owns, one of each kind in turn so that every park gets a mix
+        if (!fleetInit) {
+            fleetInit = true;
+            for (int k = 0; k < V_KINDS; k++) fleet[k] = fleetNeed(k);
         }
+        int left[V_KINDS];
+        for (int k = 0; k < V_KINDS; k++) left[k] = fleet[k];
+        static const int order[] = {V_BAGS, V_BUS, V_FUEL, V_STAIRS, V_TUG};   // the long ones first: they need the deep bays
+        for (bool any = true; any;) {
+            any = false;
+            for (int kind : order) {
+                if (left[kind] <= 0) continue;
+                left[kind]--;
+                if (addFleetVehicle(kind)) any = true;
+                else left[kind] = 0;   // no bay takes this kind any more
+            }
+        }
+        for (auto& v : vehicles) cartsBehind(v);
+        return;
     }
-    // An airport without a vehicle park of a kind keeps that equipment at each stand: in the front
-    // corners of the stand itself, beside the nose of the aircraft - not on the stand next door.
-    bool parkHas[V_KINDS];
-    for (int k = 0; k < V_KINDS; k++) parkHas[k] = have[k];
+    // An airport without a vehicle park keeps the equipment at each stand: in the front corners of
+    // the stand itself, beside the nose of the aircraft - not on the stand next door.
     for (size_t si = 0; si < ap->stands.size(); si++) {
         const Stand& s = ap->stands[si];
         // what the aircraft that fit this stand take up, parked (and, for the back corners, on the way in)
         std::vector<GroundBox> acBox, acSwept, taken, acOnly;
         for (int i = 0; i < aircraftTypeCount(); i++) {
             const AircraftInfo* a = aircraftType(i);
-            if (a->span > s.width - 0.1f || a->L > s.length - 1.0f) continue;
+            if (!aircraftFitsStand(a, s.width, s.length)) continue;
+            if (a->base[0] || !aircraftInService(a, year)) continue;   // a version with winglets takes the same room
             aircraftBoxes(a, s.parkPos(a->L), s.rot, acBox, 0.8f);
             aircraftBoxes(a, s.parkPos(a->L), s.rot, acOnly, 0.8f);
             jobSpots(s, a, acBox, 1.0f);   // and the places the vehicles work at
             for (float u = -s.length * 0.5f; u < 0; u += 3.0f) aircraftBoxes(a, s.pos + s.nose() * u, s.rot, acSwept, 0.8f);
         }
         for (int kind : {V_BUS, V_BAGS, V_FUEL, V_STAIRS, V_TUG}) {   // the biggest first: they get the outer corners
-            if (parkHas[kind]) continue;
+            if (kind == V_FUEL && depots_.empty()) continue;   // nothing to fill it from
             if (kind == V_STAIRS && s.boarding != Boarding::StairCar && s.boarding != Boarding::Bus) continue;
             if (kind == V_BUS && s.boarding != Boarding::Bus) continue;
             // a baggage train is 14 m with its carts; it parks facing the tail, carts towards the front edge
@@ -532,6 +502,102 @@ int Sim::vehiclesFree(int kind) const {
     int n = 0;
     for (auto& v : vehicles) if (v.kind == kind && v.flight < 0 && v.pauseIdx < 0) n++;
     return n;
+}
+
+// A new vehicle of the fleet, into a free bay that is deep enough: in the park that has the fewest
+// of its kind, so that every park gets a mix.
+bool Sim::addFleetVehicle(int kind) {
+    std::vector<char> used(bays_.size(), 0);
+    std::vector<int> ofKind(ap->vparks.size(), 0);
+    for (auto& v : vehicles) {
+        if (v.bay >= 0 && v.bay < (int)used.size()) used[v.bay] = 1;
+        if (v.kind == kind && v.park >= 0 && v.park < (int)ofKind.size()) ofKind[v.park]++;
+    }
+    int best = -1;
+    for (size_t b = 0; b < bays_.size(); b++) {
+        if (used[b] || bays_[b].depth + 0.01f < bayNeed(kind)) continue;
+        if (best < 0 || ofKind[bays_[b].park] < ofKind[bays_[best].park]) best = (int)b;
+    }
+    if (best < 0) return false;
+    const Bay& bay = bays_[best];
+    float half = bay.depth * 0.5f, len = kind == V_BAGS ? 3.2f : vehLength(kind);
+    float fwd = half - 1.0f - len * 0.5f;   // its front a metre inside the front of the bay
+    SimVehicle v;
+    v.kind = kind;
+    v.home = v.pos = bay.pos + dirOf(bay.rot) * fwd;
+    v.homeRot = v.rot = v.finalRot = bay.rot;
+    v.bayFront = half - fwd;
+    v.bayBack = half + fwd;
+    v.bay = best;
+    v.park = bay.park;
+    v.tank = kind == V_FUEL ? kTruckTank : 0.0f;
+    cartsBehind(v);
+    vehicles.push_back(v);
+    return true;
+}
+
+// One vehicle less (sold): every index that points past it moves down.
+void Sim::eraseVehicle(int vi) {
+    if (vi < 0 || vi >= (int)vehicles.size()) return;
+    vehicles.erase(vehicles.begin() + vi);
+    auto fix = [&](int& x) { if (x == vi) x = -1; else if (x > vi) x--; };
+    for (auto& f : flights) {
+        fix(f.vStairs); fix(f.vBus); fix(f.vFuel); fix(f.vBags); fix(f.vTug); fix(f.vBusNext);
+        for (auto& t : f.busTrips) fix(t.veh);
+    }
+    for (auto& v : vehicles) fix(v.blockedBy);
+}
+
+// The depot a fuel truck fills up at: the one nearest to its home.
+bool Sim::depotBayOf(const SimVehicle& v, Vec2& pos, float& rot) const {
+    float bd = 1e18f;
+    for (int di : depots_) {
+        Vec2 p;
+        float r, reach;
+        depotSpot(ap->vparks[di].pts, p, r, reach);
+        float d = dist(p, v.home);
+        if (d < bd) { bd = d; pos = p; rot = r; }
+    }
+    return bd < 1e17f;
+}
+
+// An idle fuel truck drives to the depot, fills up and comes home.
+void Sim::sendToDepot(int vi) {
+    SimVehicle& v = vehicles[vi];
+    Vec2 bay;
+    float brot;
+    if (!depotBayOf(v, bay, brot)) return;
+    float reach = 8;
+    for (int di : depots_) { Vec2 p; float r, rc; depotSpot(ap->vparks[di].pts, p, r, rc); if (dist(p, bay) < 0.5f) reach = rc; }
+    std::vector<Vec2> p = {v.pos};
+    std::vector<unsigned char> anc = {1};
+    v.revUntil = 0;
+    if (v.state == 0) { p.push_back(v.pos + dirOf(v.rot) * (v.bayFront + 5.0f)); anc.push_back(1); }
+    else if (v.state == 2 && v.exitPath.size() > 1) {
+        for (size_t k = 1; k < v.exitPath.size(); k++) { p.push_back(v.exitPath[k]); anc.push_back(1); }
+        v.revUntil = dist(p[0], p[1]);
+    }
+    // into the lane at the end that is nearer, so that it stands along the lane at the loading bay;
+    // from there the way home goes on through the far end if there is a way out, or back
+    Vec2 ax = dirOf(brot), e0 = bay - ax * reach, e1 = bay + ax * reach;
+    Vec2 in = dist(p.back(), e0) <= dist(p.back(), e1) ? e0 : e1;
+    driveLeg(vi, p.back(), in, p, anc);
+    p.push_back(in);
+    anc.push_back(1);
+    p.push_back(bay);
+    anc.push_back(1);
+    int stop = (int)p.size() - 1;
+    homeLeg(vi, p, anc);
+    v.exitPath.clear();
+    v.state = 3;
+    v.finalRot = v.homeRot;
+    v.atPause = false;
+    v.hasStop = false;
+    setPath(v, p, anc);
+    v.revFrom = p.size() >= 2 ? v.cum[p.size() - 2] : 1e9f;
+    v.pauseIdx = stop;
+    v.pause = 20;
+    v.refuel = true;
 }
 
 // Where a vehicle stands to do its job at an aircraft, and how it drives in from the edge of the stand.
@@ -648,7 +714,7 @@ void Sim::sendVeh(int vi, const std::vector<Vec2>& via, float finalRot) {
 }
 
 // Takes the nearest free vehicle of a kind and sends it to the aircraft. -1 = none free.
-int Sim::acquire(int kind, Flight& f) {
+int Sim::acquire(int kind, Flight& f, bool staged) {
     int si = standIndex(f.stand);
     if (si < 0) return -1;
     int out = 0;
@@ -663,10 +729,13 @@ int Sim::acquire(int kind, Flight& f) {
         const SimVehicle& v = vehicles[i];
         if (v.kind != kind || v.flight >= 0 || v.pauseIdx >= 0) continue;
         if (v.localStand >= 0 && v.localStand != si) continue;
+        if (kind == V_FUEL && v.tank < 500) continue;   // empty: it has to fill up first
         float d = dist(v.pos, via[0]);
+        if (kind == V_FUEL && v.tank + 1 < f.fuelKg - f.fuelGot) d += 400;   // rather one that carries all of it
         if (d < bd) { bd = d; best = (int)i; }
     }
     if (best < 0) return -1;
+    if (staged) via.resize(1);   // it waits where the way into the stand begins
     float fwd, side, sill;
     aircraftDoor(f.ac, fwd, side, sill);
     vehicles[best].flight = f.id;
@@ -683,7 +752,13 @@ void Sim::releaseVeh(int& slot) {
     slot = -1;
     v.flight = -1;
     v.attached = false;
+    v.aboard = 0;
     if (v.state == 0) return;
+    if (v.kind == V_FUEL && v.tank < kTruckTank * 0.5f && fuelStock > 500 && !depots_.empty()) {
+        bool busy = false;   // one truck at a time at the loading bay
+        for (auto& o : vehicles) if (o.refuel) busy = true;
+        if (!busy) { sendToDepot(vi); return; }
+    }
     std::vector<Vec2> p = {v.pos};
     std::vector<unsigned char> anc = {1};
     v.revUntil = 0;
@@ -721,7 +796,7 @@ void Sim::homeLeg(int vi, std::vector<Vec2>& p, std::vector<unsigned char>& anc)
 void Sim::busRun(int vi, const Flight& f, bool toStand) {
     SimVehicle& v = vehicles[vi];
     const Stand& s = ap->stands[standIndex(f.stand)];
-    Door d = standDoorOf(*ap, s);
+    Door d = standDoorOf(*ap, s, f.offer >= 0 && offers[f.offer].intl ? 1 : 0);   // the gate of its kind of flight
     // its place at the bus gate: the first one along the wall that no other bus has taken
     Vec2 stop = d.pos + d.out * 6.0f;
     if (d.ok) {
@@ -875,9 +950,15 @@ void Sim::updVehicle(SimVehicle& v, float h) {
         return;
     }
     if (v.atPause) {
+        if (v.refuel) {   // at the depot's loading bay: 200 kg a second out of the tanks
+            float d = (float)std::min({200.0 * h, (double)(kTruckTank - v.tank), fuelStock});
+            v.tank += d;
+            fuelStock -= d;
+            v.pause = v.tank < kTruckTank - 1 && fuelStock > 1 ? 5.0f : std::min(v.pause, 1.0f);
+        }
         v.pause -= h;
         v.v = 0;
-        if (v.pause <= 0) { v.atPause = false; v.pauseIdx = -1; v.hasStop = false; }   // its place at the gate is free again
+        if (v.pause <= 0) { v.atPause = false; v.pauseIdx = -1; v.hasStop = false; v.refuel = false; }   // its place is free again
         return;
     }
     if (v.path.size() < 2) { v.state = v.state == 1 ? 2 : 0; return; }
@@ -948,16 +1029,17 @@ void Sim::updVehicle(SimVehicle& v, float h) {
 
 // ---------------------------------------------------------------- passenger streams
 
-int Sim::addStream(Flight& f, bool boarding, int count, double t0, float gap, int role, int part, bool open) {
+int Sim::addStream(Flight& f, bool boarding, int count, double t0, float gap, int role, int part, bool open, int busVeh) {
     int si = standIndex(f.stand);
     if (si < 0 || (count <= 0 && !open)) return -1;
     const Stand& s = ap->stands[si];
     Mode m = modeOf(*ap, s, f);
-    Door d = standDoorOf(*ap, s);
+    Door d = standDoorOf(*ap, s, f.offer >= 0 && offers[f.offer].intl ? 1 : 0);
     std::vector<WP> w;
     if (part == 2) {   // between the bus at the bus gate and the door
         Vec2 busStop = d.ok ? d.pos + d.out * 6.0f : s.pos;
-        if (f.vBus >= 0 && vehicles[f.vBus].hasStop) busStop = vehicles[f.vBus].stopAt;
+        if (busVeh < 0) busVeh = f.vBus;
+        if (busVeh >= 0 && busVeh < (int)vehicles.size() && vehicles[busVeh].hasStop) busStop = vehicles[busVeh].stopAt;
         w.push_back({busStop, 0.4f, -2});
         w.push_back({d.pos + d.out * 4.2f, 0, -1});
         w.push_back({d.pos + d.out * 0.6f, 0, -1});
@@ -969,7 +1051,7 @@ int Sim::addStream(Flight& f, bool boarding, int count, double t0, float gap, in
     st.flight = f.id;
     st.role = role;
     st.open = open;
-    st.seed = hashU((unsigned)f.id * 977u + (boarding ? 31u : 7u) + (unsigned)part * 131u + (unsigned)role * 17u);
+    st.seed = hashU((unsigned)f.id * 977u + (boarding ? 31u : 7u) + (unsigned)part * 131u + (unsigned)role * 17u + (unsigned)streams.size() * 7919u);
     for (auto& p : w) {
         st.pts.push_back({p.p.x, p.p.y, p.h});
         st.where.push_back((signed char)p.tag);
@@ -1126,7 +1208,7 @@ void Sim::updParked(Flight& f, float h) {
     if (si < 0) { f.ph = Phase::Cancelled; f.tPhase = now; return; }
     const Stand& st = ap->stands[si];
     const AircraftInfo* ac = f.ac;
-    const int seats = ac->seats;
+    const int paxIn = f.paxIn, paxOut = f.paxOut;
     bool tick = (int)now != (int)(now - h);
     Mode m = modeOf(*ap, st, f);
     // a ramp team takes the aircraft over; without one nothing starts
@@ -1147,19 +1229,20 @@ void Sim::updParked(Flight& f, float h) {
     };
     if (f.tBoardPlan == 0) {
         paxGate(f);
-        f.tBoardPlan = f.sdt - (seats * paxBoardSecs(f) + 360);
-        if (m.bus) {   // by bus it takes longer: the drive out to the stand, then up the stairs one by one
-            const TermItem* g = ap->gateOfStand(st);
-            f.tBoardPlan -= seats * 3.3 + 60 + (g ? dist(g->pos, st.pos) / 8.0 : 60.0);
+        f.tBoardPlan = f.sdt - (paxOut * paxBoardSecs(f) + 360);
+        if (m.bus) {   // by bus it takes longer: forty at a time, the drive out to the stand, then up the stairs one by one
+            const TermItem* g = ap->gateOfStand(st, nullptr, nullptr, false, f.offer >= 0 && offers[f.offer].intl ? 1 : 0);
+            int loads = (paxOut + kBusSeats - 1) / kBusSeats;
+            f.tBoardPlan -= paxOut * 3.3 + loads * (70 + (g ? dist(g->pos, st.pos) / 8.0 : 60.0));
         }
-        if (f.deb < seats) f.debTotal = seats;
+        if (f.deb < paxIn) f.debTotal = paxIn;
     }
     // Passengers that are followed through the terminal come to the gate on their own feet and
     // are let through by the gate agents; the others (private aircraft, stands without a gate)
     // simply appear at the wall.
     const bool agents = f.gateItem >= 0 && !m.ga;
-    const int booked = agents && f.paxInit ? f.paxDep - f.paxMissed : seats;
-    float bagDur = 60 + seats * 1.1f, fuelDur = 150 + seats * 1.2f;
+    const int booked = agents && f.paxInit ? f.paxDep - f.paxMissed : paxOut;
+    float bagDur = 60 + std::max(paxIn, paxOut) * 1.1f;
 
     // 1. the way off the aircraft: bridge, stair truck, or the aircraft's own stairs
     if (!f.doorsClosed) {
@@ -1176,45 +1259,98 @@ void Sim::updParked(Flight& f, float h) {
         }
     }
 
-    // 2. passengers off (bus stands: into the apron bus). At the terminal door they become
-    //    passengers of the terminal (sim_pax.cpp).
-    if (f.deb < seats) {
-        bool busReady = true;
-        if (m.bus) {
-            if (f.vBus < 0 && tick) f.vBus = acquire(V_BUS, f);
-            busReady = f.vBus >= 0 && vehicles[f.vBus].state == 2;
-            if (need.empty() && f.vBus < 0) need = lack(V_BUS);
-            else if (need.empty() && !busReady) need = "APRON BUS ON ITS WAY";
+    // buses that are under way with a load: to the terminal with arriving passengers, or out to the
+    // aircraft with departing ones
+    for (auto& t : f.busTrips) {
+        if (t.veh < 0) continue;
+        SimVehicle& b = vehicles[t.veh];
+        if (!t.board) {
+            if (b.atPause || b.state == 0) {   // at the terminal: its passengers walk in through the ground gate
+                int s = addStream(f, false, t.n, now + 4, 0.9f, -1, 2, false, t.veh);
+                if (s >= 0) f.termStreams.push_back(s);
+                b.aboard = 0;
+                b.flight = -1;
+                t.veh = -1;
+            }
+        } else {
+            if (!t.there && b.state == 2) { t.there = true; t.stream = addStream(f, true, t.n, now + 8, 3.3f, -1, 1); }
+            if (t.there) {
+                int up = t.stream >= 0 ? streamCount(t.stream, true) : t.n;
+                b.aboard = std::max(0, t.n - (t.stream >= 0 ? streamCount(t.stream, false) : t.n));
+                if (up >= t.n) {   // everybody is up the stairs: the bus goes home
+                    f.brdDone += t.n;
+                    int v = t.veh;
+                    t.veh = -1;
+                    releaseVeh(v);
+                }
+            }
         }
+    }
+    f.busTrips.erase(std::remove_if(f.busTrips.begin(), f.busTrips.end(), [](const Flight::BusTrip& t) { return t.veh < 0; }), f.busTrips.end());
+
+    // 2. passengers off. At the terminal door they become passengers of the terminal (sim_pax.cpp).
+    if (!m.bus) {
+        if (f.deb < paxIn) {
+            if (f.streamDeb < 0 && f.connected && since > 20) {
+                float gap = m.jet ? 2.2f : 2.9f;
+                f.streamDeb = addStream(f, false, paxIn, now + 12, gap, -1, 0);
+                if (f.streamDeb >= 0) f.termStreams.push_back(f.streamDeb);
+                double last = now + 12 + gap * paxIn;
+                if (!m.ga) addStream(f, false, 6, last + 50, 4.0f, R_CREW, 0);
+                f.crewOff = true;
+                f.tDebEnd = last + (m.ga ? 25 : 95);
+            }
+            if (f.streamDeb >= 0) f.deb = (float)std::min(paxIn, streamCount(f.streamDeb, false));
+        }
+    } else if (f.debBase < paxIn) {
+        // by apron bus, forty at a time: one bus at the foot of the stairs, the next one waiting
+        // beside the stand for its turn
+        if (f.vBus < 0 && tick) {
+            if (f.vBusNext >= 0) {
+                f.vBus = f.vBusNext;
+                f.vBusNext = -1;
+                std::vector<Vec2> via;
+                float rot = 0;
+                jobPath(f, V_BUS, via, rot);
+                sendVeh(f.vBus, via, rot);
+            } else f.vBus = acquire(V_BUS, f);
+        }
+        bool busReady = f.vBus >= 0 && vehicles[f.vBus].state == 2;
+        if (need.empty() && f.vBus < 0) need = lack(V_BUS);
+        else if (need.empty() && !busReady) need = "APRON BUS ON ITS WAY";
+        if (f.vBus >= 0 && f.vBusNext < 0 && tick && f.connected && paxIn - f.debBase > kBusSeats) f.vBusNext = acquire(V_BUS, f, true);
         if (f.streamDeb < 0 && f.connected && busReady && since > 20) {
-            float gap = m.jet ? 2.2f : 2.9f;
-            f.streamDeb = addStream(f, false, seats, now + 12, gap, -1, m.bus ? 1 : 0);
-            if (!m.bus) { f.streamTerm = f.streamDeb; f.debSpawned = 0; }
-            double last = now + 12 + gap * seats;
-            if (!m.ga && !m.bus) addStream(f, false, 6, last + 50, 4.0f, R_CREW, 0);
-            f.crewOff = true;
-            f.tDebEnd = last + (m.ga ? 25 : 95);
+            f.debLoad = std::min(kBusSeats, paxIn - f.debBase);
+            f.streamDeb = addStream(f, false, f.debLoad, now + (f.debBase ? 5 : 12), 2.9f, -1, 1);
         }
-        if (f.streamDeb >= 0) f.deb = (float)std::min(seats, streamCount(f.streamDeb, false));
+        if (f.streamDeb >= 0 && f.vBus >= 0) {
+            f.deb = (float)(f.debBase + std::min(f.debLoad, streamCount(f.streamDeb, false)));
+            int in = streamCount(f.streamDeb, true);
+            vehicles[f.vBus].aboard = in;
+            if (in >= f.debLoad) {   // this load is aboard: off to the terminal
+                Flight::BusTrip t;
+                t.veh = f.vBus;
+                t.n = f.debLoad;
+                busRun(f.vBus, f, false);
+                f.busTrips.push_back(t);
+                f.debBase += f.debLoad;
+                f.debLoad = 0;
+                f.streamDeb = -1;
+                f.vBus = -1;
+                if (f.debBase >= paxIn) {
+                    f.deb = (float)paxIn;
+                    f.crewOff = true;
+                    f.tDebEnd = now + 40;
+                    if (f.vBusNext >= 0) releaseVeh(f.vBusNext);   // not needed after all
+                }
+            }
+        }
     }
-    bool debDone = f.deb >= seats && now >= f.tDebEnd;
-    if (m.bus && f.debTotal > 0 && debDone && f.vBus >= 0 && !f.busOut && !f.brdOpen) {
-        busRun(f.vBus, f, false);
-        f.busOut = true;
-    }
-    if (f.busOut && !f.busAway && f.vBus >= 0 && (vehicles[f.vBus].atPause || vehicles[f.vBus].state == 0)) {
-        // the bus is at the terminal: its passengers walk in through the bus gate
-        f.busAway = true;
-        f.streamDeb = addStream(f, false, seats, now + 4, 0.9f, -1, 2);
-        f.streamTerm = f.streamDeb;
-        f.debSpawned = 0;
-        vehicles[f.vBus].flight = -1;
-        f.vBus = -1;
-    }
+    bool debDone = f.deb >= paxIn && now >= f.tDebEnd && (!m.bus || f.debBase >= paxIn || paxIn == 0);
 
     // 3. baggage off, to the reclaim belt
     if (f.bagOff < 1) {
-        if (m.small) f.bagOff = 1;
+        if (m.hand) f.bagOff = 1;
         else {
             if (f.vBags < 0 && tick) f.vBags = acquire(V_BAGS, f);
             if (f.vBags >= 0 && vehicles[f.vBags].state == 2) {
@@ -1225,23 +1361,46 @@ void Sim::updParked(Flight& f, float h) {
     }
     if (f.bagOff >= 1 && !f.bagsOut) {
         f.bagsOut = true;
-        f.tBags = now + (m.small ? 60 : 150);
+        f.tBags = now + (m.hand ? 60 : 150);
     }
 
-    // 4. fuel
-    if (f.fuel < 1 && since > 45) {
-        if (f.vFuel < 0 && tick) f.vFuel = acquire(V_FUEL, f);
+    // 4. fuel: a truck pumps what the route needs. An empty truck drives to the depot, the next one comes.
+    if (f.fuelKg <= 0) f.fuel = 1;
+    else if (f.fuel < 1 && since > 45) {
+        if (f.vFuel < 0 && tick) {
+            f.vFuel = acquire(V_FUEL, f);
+            if (f.vFuel >= 0) f.fuelTrucks++;
+        }
         if (f.vFuel >= 0 && vehicles[f.vFuel].state == 2) {
-            f.fuel = std::min(1.0f, f.fuel + h / fuelDur);
-            if (f.fuel >= 1) releaseVeh(f.vFuel);
-        } else if (need.empty() && f.vFuel < 0 && now > f.tBoardPlan) need = lack(V_FUEL);
+            SimVehicle& t = vehicles[f.vFuel];
+            float rate = ac->kind == 'w' ? 60.0f : 30.0f;   // kilograms a second: a wide-body is filled through two hoses
+            float d = std::min({rate * h, f.fuelKg - f.fuelGot, t.tank});
+            t.tank -= d;
+            f.fuelGot += d;
+            book(L_FUEL, d * fuelSellPrice());
+            today().fuelKg += d;
+            f.fuel = std::min(0.999f, f.fuelGot / f.fuelKg);
+            if (f.fuelGot >= f.fuelKg - 0.5f) { f.fuel = 1; releaseVeh(f.vFuel); }
+            else if (t.tank <= 0.5f) releaseVeh(f.vFuel);
+        } else if (f.vFuel < 0) {
+            if (need.empty() && now > f.tBoardPlan) need = lack(V_FUEL);
+            // no fuel to be had anywhere: a short flight leaves with what is in its tanks
+            bool dry = fuelStock < 500;
+            for (auto& v : vehicles) if (v.kind == V_FUEL && v.tank >= 500) dry = false;
+            bool shortHop = f.offer < 0 || offers[f.offer].distKm <= 1500;
+            if (dry && shortHop && now > f.sdt + 600) {
+                f.fuelKg = f.fuelGot;
+                f.fuel = 1;
+                f.note = "LEFT WITHOUT REFUELLING: NO FUEL IN THE DEPOT";
+            }
+        }
     }
 
     // 5. cabin cleaning once everybody is off
     if (debDone && f.clean < 1) {
         if (!f.cleanTeam && (m.ga || 2 * (teamsBusy(true) + 1) <= hired[SR_CLEANER])) f.cleanTeam = true;
         if (f.cleanTeam) {
-            f.clean = std::min(1.0f, f.clean + h / (120 + seats * 0.5f));
+            f.clean = std::min(1.0f, f.clean + h / (120 + std::max(paxIn, paxOut) * 0.5f));
             if (f.clean >= 1) f.cleanTeam = false;
         } else {
             if (need.empty()) need = "NO FREE CLEANING TEAM (HR: HIRE CLEANERS)";
@@ -1259,39 +1418,91 @@ void Sim::updParked(Flight& f, float h) {
     if (!f.brdOpen && now >= f.tBoardPlan && debDone && f.clean >= 1 && f.connected) {
         f.brdOpen = true;
         f.tBoard = now;
-        if (agents && !m.bus) f.streamGate = addStream(f, true, 0, now, 1, -1, 0, true);   // by bus: when the bus stands at the gate
-        if (!m.bus) f.streamBrd = agents ? f.streamGate : addStream(f, true, seats, now + 5, 3.3f, -1, 0);
-    }
-    if (f.brdOpen && m.bus && !f.busIn) {
-        if (f.vBus < 0 && tick) {
-            f.vBus = acquire(V_BUS, f);
-            if (f.vBus >= 0) busRun(f.vBus, f, true);
+        if (!m.bus) {
+            if (agents) f.streamGate = addStream(f, true, 0, now, 1, -1, 0, true);
+            f.streamBrd = agents ? f.streamGate : addStream(f, true, paxOut, now + 5, 3.3f, -1, 0);
+        } else {
+            f.busBoard = true;
+            f.gateLast = now;
         }
-        if (f.vBus < 0) { if (need.empty()) need = lack(V_BUS); }
+    }
+    if (f.brdOpen && m.bus && !f.doorsClosed) {
+        // by bus: the gate agents let the passengers through all the time; who is through waits at
+        // the door. A bus at the ground gate takes forty of them, drives out to the stand and sets
+        // them down at the stairs; meanwhile the next one loads.
+        int through = (agents ? f.paxGate : booked) - f.paxPre;   // passengers that are ready to ride
+        int atDoor = through - f.gateBase - f.gateLoad;            // ... and have no bus yet
+        int toSend = booked - f.paxPre - f.gateBase;               // passengers that still have to leave the gate
+        bool lastKnown = !agents || (f.paxInit && f.paxGate >= booked);
+        bool prevDone = true;   // the bus before has set its passengers down
+        for (auto& t : f.busTrips) if (t.board) prevDone = false;
+        if (f.vBus < 0 && tick && (toSend > 0 || (agents && !f.paxInit))) {
+            f.vBus = acquire(V_BUS, f);
+            if (f.vBus >= 0) { busRun(f.vBus, f, true); f.gateLoad = 0; }
+        }
+        if (f.vBus < 0) { if (need.empty() && toSend > 0) need = lack(V_BUS); }
         else {
             SimVehicle& bus = vehicles[f.vBus];
-            if (agents && bus.atPause) {
-                // the bus waits at the bus gate until everybody is through the gate and aboard
-                if (f.streamGate < 0) f.streamGate = addStream(f, true, 0, now, 1, -1, 2, true);   // from the door to where this bus stands
-                f.gateOpen = true;
-                bool all = f.paxInit && f.paxGate >= booked && (f.streamGate < 0 || streamCount(f.streamGate, true) >= f.paxGate);
-                bus.pause = all ? std::min(bus.pause, 6.0f) : 600.0f;
-            }
-            if (bus.state == 2) {
-                f.busIn = true;
-                f.gateOpen = false;
-                f.streamBrd = addStream(f, true, agents ? f.paxGate - f.paxPre : seats, now + 8, 3.3f, -1, 1);
-            } else if (need.empty() && !bus.atPause) need = "APRON BUS ON ITS WAY TO THE BUS GATE";
+            if (bus.atPause) {
+                bool go = false;
+                if (agents) {
+                    if (f.streamGate < 0) f.streamGate = addStream(f, true, 0, now, 1, -1, 2, true, f.vBus);   // from the door to where this bus stands
+                    // one after the other they walk out to it
+                    while (f.streamGate >= 0 && atDoor > 0 && f.gateLoad < kBusSeats && now >= f.gateLast + 0.7) {
+                        f.gateLast = std::max(f.gateLast + 0.7, now - 2.0);
+                        streams[f.streamGate].start.push_back(now + 0.3);
+                        f.gateLoad++;
+                        atDoor--;
+                    }
+                    int in = f.streamGate >= 0 ? streamCount(f.streamGate, true) : f.gateLoad;
+                    bus.aboard = in;
+                    // it leaves when it is full, when everybody has come, or when nobody else has come for a while
+                    bool full = f.gateLoad >= kBusSeats, nobody = atDoor <= 0 && now > f.gateLast + 90;
+                    go = (full || (lastKnown && atDoor <= 0) || (nobody && f.gateLoad > 0)) && in >= f.gateLoad && prevDone;
+                } else {
+                    f.gateLoad = std::min(kBusSeats, toSend);
+                    bus.aboard = f.gateLoad;
+                    go = prevDone;
+                }
+                bus.pause = go ? std::min(bus.pause, 6.0f) : std::max(bus.pause, 30.0f);
+                if (go) {
+                    if (f.streamGate >= 0) streams[f.streamGate].open = false;
+                    f.streamGate = -1;
+                    if (f.gateLoad > 0) {
+                        Flight::BusTrip t;
+                        t.veh = f.vBus;
+                        t.n = f.gateLoad;
+                        t.board = true;
+                        f.busTrips.push_back(t);
+                        f.gateBase += f.gateLoad;
+                        f.vBus = -1;
+                    } else releaseVeh(f.vBus);   // nobody came: the bus goes home
+                    f.gateLoad = 0;
+                }
+            } else if (need.empty() && bus.state == 1 && f.busTrips.empty()) need = "APRON BUS ON ITS WAY TO THE BUS GATE";
         }
     }
-    if (!m.bus) f.gateOpen = agents && f.brdOpen && !f.doorsClosed;
-    if (f.brdOpen && (!m.bus || f.busIn)) f.brd = (float)std::min(seats, f.paxPre + (f.streamBrd >= 0 ? streamCount(f.streamBrd, true) : 0));
-    bool aboard = (!agents || f.paxInit) && f.brd >= booked && (!m.bus || f.busIn || booked == 0);
-    if (m.bus && f.busIn && aboard && f.vBus >= 0) releaseVeh(f.vBus);
+    f.gateOpen = agents && f.brdOpen && !f.doorsClosed;
+    bool busBusy = false;
+    if (f.brdOpen) {
+        int n = f.paxPre;
+        if (!m.bus) n += f.streamBrd >= 0 ? streamCount(f.streamBrd, true) : 0;
+        else {
+            n += f.brdDone;
+            for (auto& t : f.busTrips) {
+                if (!t.board) continue;
+                busBusy = true;
+                if (t.there && t.stream >= 0) n += streamCount(t.stream, true);
+            }
+            if (f.vBus >= 0) busBusy = true;
+        }
+        f.brd = (float)std::min(std::max(paxOut, booked), n);
+    }
+    bool aboard = (!agents || f.paxInit) && f.brd >= booked && (!m.bus || !busBusy || booked == 0);
 
     // 8. baggage on
     if (f.bagOn < 1) {
-        if (m.small) { if (f.brdOpen) f.bagOn = 1; }
+        if (m.hand) { if (f.brdOpen) f.bagOn = 1; }
         else if (f.bagOff >= 1 && now >= f.tBoardPlan - 240) {
             if (f.vBags < 0 && tick) f.vBags = acquire(V_BAGS, f);
             if (f.vBags >= 0 && vehicles[f.vBags].state == 2) {
@@ -1314,6 +1525,10 @@ void Sim::updParked(Flight& f, float h) {
         if (f.streamGate >= 0) streams[f.streamGate].open = false;
         if (f.vStairs >= 0) releaseVeh(f.vStairs);
         if (f.vBus >= 0) releaseVeh(f.vBus);
+        if (f.vBusNext >= 0) releaseVeh(f.vBusNext);
+        for (auto& t : f.busTrips) if (t.veh >= 0) { int v = t.veh; t.veh = -1; releaseVeh(v); }
+        f.busTrips.clear();
+        today().pax += paxIn + (int)f.brd;
     }
     if (f.doorsClosed) {
         if (m.jet) f.bridge = std::max(0.0f, f.bridge - h / 30.0f);
@@ -1327,11 +1542,11 @@ void Sim::updParked(Flight& f, float h) {
 
     char b[96];
     if (f.doorsClosed) f.status = m.jet && f.bridge > 0 ? "DOORS CLOSED - JETWAY RETRACTING" : "DOORS CLOSED - READY AT " + hhmm(f.sdt - 90);
-    else if (f.deb < seats) {
-        snprintf(b, sizeof b, "DEBOARDING %d/%d", (int)f.deb, seats);
-        f.status = f.streamDeb >= 0 ? b : "ON STAND - ENGINES OFF";
+    else if (f.deb < paxIn) {
+        snprintf(b, sizeof b, "DEBOARDING %d/%d", (int)f.deb, paxIn);
+        f.status = f.streamDeb >= 0 || f.debBase > 0 ? b : "ON STAND - ENGINES OFF";
     } else if (!f.brdOpen) {
-        if (!debDone) f.status = "CREW LEAVING THE AIRCRAFT";
+        if (!debDone) f.status = m.bus && f.debBase < paxIn ? "THE LAST BUS IS LOADING" : "CREW LEAVING THE AIRCRAFT";
         else if (f.clean < 1) f.status = "CABIN CLEANING";
         else f.status = "READY - BOARDING AT " + hhmm(f.tBoardPlan);
     } else if (!aboard) {
@@ -1433,12 +1648,15 @@ const char* const* simRules(int& count) {
         "DEPARTING PASSENGERS: ENTRANCE - CHECK-IN - SECURITY - GATE LOUNGE, WHERE THEY WAIT (SEE 7).",
         "BOARDING OPENS WHEN: IT IS TIME (9.4 S PER SEAT AND GATE AGENT, + 6 MIN BEFORE DEPARTURE), THE CABIN",
         "  IS CLEAN, THE BRIDGE OR STAIRS ARE IN PLACE. THE BAGGAGE TRAIN LOADS THE HOLD MEANWHILE.",
-        "  BY BUS IT OPENS EARLIER: THE BUS WAITS AT THE GROUND GATE UNTIL ALL ARE THROUGH, DRIVES OUT TO THE",
-        "  STAND, AND THEN EVERYBODY CLIMBS THE STAIRS (3.3 S EACH).",
+        "  BY BUS IT OPENS EARLIER: THE GATE AGENTS LET PASSENGERS THROUGH TO THE DOOR, A BUS TAKES UP TO 40.",
+        "  IT LEAVES WHEN FULL, WHEN EVERYBODY HAS COME, OR AFTER 90 S WITH NOBODY NEW; THE NEXT BUS TAKES THE",
+        "  REST. AT THE STAND EVERYBODY CLIMBS THE STAIRS (3.3 S EACH).",
         "DOORS CLOSE WHEN EVERY PASSENGER WHO MADE IT TO THE GATE IS ABOARD, BAGS LOADED, FUELLING DONE - NOT",
         "  EARLIER THAN 4 MIN BEFORE DEPARTURE TIME. STAIRS LEAVE OR THE BRIDGE RETRACTS (30 S).",
-        "VEHICLES COME FROM THE VEHICLE PARKS, EACH WITH A DRIVER (HR). IF NO VEHICLE OR NO DRIVER IS FREE",
-        "  THE FLIGHT WAITS AND SAYS SO.",
+        "VEHICLES COME FROM THE VEHICLE PARKS (EVERY KIND SHARES THEM), EACH WITH A DRIVER (HR). IF NO VEHICLE",
+        "  OR NO DRIVER IS FREE THE FLIGHT WAITS AND SAYS SO. THE COO BUYS AND SELLS VEHICLES (COO > 6 FLEET).",
+        "FUEL IS BOUGHT IN (CFO > 3 FUEL) AND KEPT IN THE FUEL DEPOT; A FUEL TRUCK FILLS UP THERE (40 T) AND",
+        "  PUMPS WHAT EACH FLIGHT NEEDS FOR ITS ROUTE. NO FUEL IN THE DEPOT = THE AIRCRAFT WAITS.",
         "# 5  DEPARTURE - WHAT AN OUTBOUND AIRCRAFT WAITS FOR",
         "PUSHBACK NEEDS: A TUG COUPLED TO THE NOSE GEAR, AND A TAXI ROUTE TO THE RUNWAY THAT CAN BE RESERVED",
         "  (NOBODY COMING THE OTHER WAY, NOBODY ROUTED OVER THE TAXI PATH THE TAIL IS PUSHED INTO).",
@@ -1488,10 +1706,12 @@ const char* const* simRules(int& count) {
         "THERE ARE TWO KINDS OF GATE:",
         "  JETWAY GATE  ON FLOOR 1 OR 2 OF THE TERMINAL. A BRIDGE LEADS FROM IT TO ONE STAND THAT LIES WITHIN",
         "               10 M OF THE BUILDING. ONE BRIDGE MAY SERVE TWO JETWAY GATES ON DIFFERENT FLOORS: THEN",
-        "               PASSENGERS BOARD FROM THE UPPER FLOOR AND ARRIVE THROUGH THE LOWER ONE.",
+        "               PASSENGERS BOARD FROM THE UPPER FLOOR AND ARRIVE THROUGH THE LOWER ONE (OR ONE GATE",
+        "               IS DOMESTIC, THE OTHER INTERNATIONAL). THE BRIDGE DOCKS ON THE SIDE ITS GATE IS ON.",
         "  GROUND GATE  ON THE GROUND FLOOR. PASSENGERS WALK OUT TO A STAND THAT LIES AT THE TERMINAL (WITHIN",
         "               10 M), OR AN APRON BUS TAKES THEM TO A STAND FARTHER OUT. ONE GROUND GATE MAY SERVE",
-        "               SEVERAL STANDS.",
+        "               SEVERAL STANDS. A STAND MAY HAVE TWO GROUND GATES, ONE DOMESTIC AND ONE IN THE",
+        "               INTERNATIONAL ZONE: EACH FLIGHT USES THE ONE OF ITS KIND.",
         "THAT GIVES THREE CLASSES OF STAND:",
         "  JETWAY   AT THE TERMINAL, WITH A BRIDGE.            STAND FEE 4.00 PER SEAT   UPKEEP 900 A DAY",
         "  CONTACT  AT THE TERMINAL, ON FOOT FROM A GROUND GATE.   STAND FEE 2.00 PER SEAT   UPKEEP 350 A DAY",

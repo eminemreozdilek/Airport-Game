@@ -24,7 +24,7 @@ struct Have2 {
     int jetF1 = 0, jetF2 = 0;                           // stands with a bridge from F1 / F2
     int remoteLinked = 0;                               // remote stands that use the ground gate
     int dualStands = 0;                                 // stands whose bridge serves a domestic and an international gate
-    int parks[3] = {0, 0, 0};                           // by VParkKind
+    int parks[2] = {0, 0};                              // [0] vehicle parks, [1] fuel depots
     int roads = 0;
     int groundGate = -1;
     std::vector<const Stand*> sa, sb;                   // the stands of the two aprons, west to east
@@ -108,7 +108,7 @@ Have2 look(const Airport& ap) {
         if (s.boarding == Boarding::Bus && h.groundGate >= 0 && s.gateId == h.groundGate) h.remoteLinked++;
         if (s.gate2Id >= 0 && s.bridgeUse == BU_DOM_INTL && ap.standServes(s) == 3) h.dualStands++;
     }
-    for (auto& v : ap.vparks) if (v.kind >= 0 && v.kind < 3) h.parks[v.kind]++;
+    for (auto& v : ap.vparks) h.parks[isDepot(v.kind) ? 1 : 0]++;
     h.roads = (int)ap.roads.size();
     return h;
 }
@@ -127,7 +127,7 @@ std::vector<TutStep> CadEditor::tutSteps2() {
         return st.back();
     };
     // ---- tools
-    auto airSetup = [this](Tool t) { return [this, t]() { setTool(t); rectMode = true; }; };
+    auto airSetup = [this](Tool t) { return [this, t]() { setTool(t); rectMode = true; standRow = false; }; };
     auto airArmed = [this](Tool t) { return [this, t]() { return termId < 0 && tool == t; }; };
     auto goInside = [this]() { if (termId < 0 && !ap->terminals.empty()) enterTerminal(ap->terminals[0].id); };
     auto inside = [this](int fl, TTool t) { return [this, fl, t]() { return termId >= 0 && floorIdx == fl && ttool == t; }; };
@@ -434,17 +434,17 @@ std::vector<TutStep> CadEditor::tutSteps2() {
         {}, teMn, teMx, [this]() { return termId < 0; }, [this]() { if (termId >= 0) setTTool(TTool::Select); }, always, {"< BACK TO AIRPORT"});
 
     // ================================================================ ground service
-    add("BUS PARKING",
-        {"Apron buses, fuel trucks and baggage", "tractors need a place to park. VEHICLE", "PARK, kind BUSES: marks 1, 2, 3. It", "reaches up to where the service road", "will run."},
-        {kParkBus[0], kParkBus[1], kParkBus[2]}, {150, 200}, {420, 320}, [hv]() { return hv.parks[VP_BUS] >= 1; },
-        [this]() { setTool(Tool::VehiclePark); rectMode = true; vparkKind = VP_BUS; }, airArmed(Tool::VehiclePark), {"  VEHICLE PARK:"});
-    add("FUEL TRUCK PARKING",
-        {"The kind is FUEL TRUCKS now: marks", "1, 2, 3."},
-        {kParkFuel[0], kParkFuel[1], kParkFuel[2]}, {150, 200}, {420, 320}, [hv]() { return hv.parks[VP_FUEL] >= 1; },
-        [this]() { setTool(Tool::VehiclePark); rectMode = true; vparkKind = VP_FUEL; }, airArmed(Tool::VehiclePark), {"  VEHICLE PARK:"});
-    add("GSE PARKING",
-        {"And GSE: tugs and baggage trains.", "Marks 1, 2, 3."},
-        {kParkGse[0], kParkGse[1], kParkGse[2]}, {150, 200}, {420, 320}, [hv]() { return hv.parks[VP_GSE] >= 1; },
+    add("VEHICLE PARK",
+        {"Apron buses, fuel trucks, tugs, stair", "trucks and baggage trains all share one", "VEHICLE PARK: marks 1, 2, 3. It reaches", "up to where the service road will run."},
+        {kParkBus[0], kParkBus[1], kParkBus[2]}, {150, 200}, {420, 320}, [hv]() { return hv.parks[0] >= 1; },
+        [this]() { setTool(Tool::VehiclePark); rectMode = true; vparkKind = VP_GSE; }, airArmed(Tool::VehiclePark), {"  VEHICLE PARK:"});
+    add("FUEL DEPOT",
+        {"Fuel is bought in and stored in a FUEL", "DEPOT; the fuel trucks refill there. The", "kind is FUEL DEPOT now: marks 1, 2, 3."},
+        {kParkFuel[0], kParkFuel[1], kParkFuel[2]}, {150, 200}, {420, 320}, [hv]() { return hv.parks[1] >= 1; },
+        [this]() { setTool(Tool::VehiclePark); rectMode = true; vparkKind = VP_DEPOT; }, airArmed(Tool::VehiclePark), {"  VEHICLE PARK:"});
+    add("SECOND VEHICLE PARK",
+        {"A second vehicle park, so the vehicles", "have room. Marks 1, 2, 3."},
+        {kParkGse[0], kParkGse[1], kParkGse[2]}, {150, 200}, {420, 320}, [hv]() { return hv.parks[0] >= 2; },
         [this]() { setTool(Tool::VehiclePark); rectMode = true; vparkKind = VP_GSE; }, airArmed(Tool::VehiclePark), {"  VEHICLE PARK:"});
     add("SERVICE ROAD",
         {"Vehicles drive on aprons, in their parks", "and on SERVICE ROADS only - never over", "the grass. This road joins both aprons",

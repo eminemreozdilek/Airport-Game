@@ -9,6 +9,7 @@ TEST(sim_demo_airport_runs) {
     CHECK_MSG(navFor(ap.terminals[0]).issues.empty(), kit::issues(navFor(ap.terminals[0])));
     Sim sim;
     sim.attach(&ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     for (int i = 0; i < 2400; i++) sim.update(0.1f);   // four hours
     CHECK(sim.handled > 5);
@@ -30,6 +31,7 @@ TEST(sim_stuck_passenger_explains) {
     CHECK(nav.orphans.size() >= 4);
     Sim sim;
     sim.attach(&ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     for (int i = 0; i < 1200; i++) sim.update(0.1f);
     std::string w = sim.paxWarning();

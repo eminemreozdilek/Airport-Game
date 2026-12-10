@@ -160,6 +160,15 @@ void CadEditor::debugTerminal(int floor, Vec2 centre, float pxPerMetre, int selI
     }
 }
 
+// Screenshots: the item tool armed with a gate desk turned rotDeg, the cursor on the middle of the view.
+void CadEditor::debugPlace(int rotDeg) {
+    ttool = TTool::Item;
+    itemType = ItemType::GateDesk;
+    itemRot = rad((float)rotDeg);
+    dbgMouse = true;
+    dbgMouseAt = cam;
+}
+
 void CadEditor::leaveTerminal() {
     if (termId >= 0) snapStep = snapOuter;
     termId = -1;
@@ -1097,8 +1106,39 @@ void CadEditor::drawTerminalMode() {
         Color c = ok && gp.empty() ? itemColor(itemType) : cWarn;
         Vec2 k[4];
         ghost.corners(k);
+        {   // the ghost: filled, its front edge thick, an arrow out of the front and what stands where
+            Vector2 p[4];
+            for (int i = 0; i < 4; i++) p[i] = w2s(k[i]);
+            DrawTriangle(p[0], p[1], p[2], Fade(c, 0.3f));
+            DrawTriangle(p[0], p[2], p[3], Fade(c, 0.3f));
+            DrawTriangle(p[0], p[2], p[1], Fade(c, 0.3f));
+            DrawTriangle(p[0], p[3], p[2], Fade(c, 0.3f));
+        }
         for (int i = 0; i < 4; i++) neonLine(w2s(k[i]), w2s(k[(i + 1) % 4]), c);
-        neonLine(w2s(k[1]), w2s(k[2]), c, 2.2f);
+        neonLine(w2s(k[1]), w2s(k[2]), c, 3.0f);
+        {
+            Vec2 fd = {cosf(ghost.rot), sinf(ghost.rot)}, sd = perp(fd);
+            float iw, id;
+            itemSize(itemType, iw, id);
+            float px = std::max(id * zoom, 1.0f), arrowLen = std::max(id * 0.5f + 18.0f * U / std::max(zoom, 0.01f), id * 0.9f);
+            Vector2 a0 = w2s(ghost.pos), a1 = w2s(ghost.pos + fd * arrowLen);
+            Vector2 h0 = w2s(ghost.pos + fd * (arrowLen - 6.0f * U / std::max(zoom, 0.01f)) + sd * (4.0f * U / std::max(zoom, 0.01f)));
+            Vector2 h1 = w2s(ghost.pos + fd * (arrowLen - 6.0f * U / std::max(zoom, 0.01f)) - sd * (4.0f * U / std::max(zoom, 0.01f)));
+            DrawLineEx(a0, a1, 2.0f * U, cDosYel);
+            DrawTriangle(a1, h0, h1, cDosYel);
+            DrawTriangle(a1, h1, h0, cDosYel);
+            char sh = itemShape(itemType);
+            bool staffed = sh == 'd' || sh == 'k' || sh == 'o' || itemType == ItemType::Security;
+            const char* what = itemOnWall(itemType) ? "OUTSIDE" : itemOpening(itemType) ? "WALKED THROUGH THIS WAY" : staffed ? "PASSENGERS QUEUE HERE" : "FRONT";
+            Vector2 tp = w2s(ghost.pos + fd * (arrowLen + 9.0f * U / std::max(zoom, 0.01f)));
+            centredText(what, tp.x, tp.y, cDosYel);
+            if (staffed && px > 6.0f * U) {   // the staff side, behind the counter
+                Vector2 bp = w2s(ghost.pos - fd * (id * 0.5f + 7.0f * U / std::max(zoom, 0.01f)));
+                centredText(itemType == ItemType::GateDesk ? "AGENTS (2 LINES)" : "STAFF", bp.x, bp.y, Fade(cDosYel, 0.8f));
+            }
+            Vector2 cp = w2s(ghost.pos);
+            centredText(TextFormat("%.0f DEG  (R = TURN 90, SHIFT+R = 15)", fmodf(deg(ghost.rot) + 720.0f, 360.0f)), cp.x, cp.y + std::max(px, iw * zoom) * 0.5f + 18.0f * U, WHITE);
+        }
         if (!ok) readout = "outside terminal";
         else if (!gp.empty()) readout = std::string(itemName(itemType)) + ": " + gp;
         else readout = TextFormat("%s  -  %s ZONE  OK", itemName(itemType), paxZoneName(zoneAt(*f, cur)));
@@ -1430,10 +1470,12 @@ void CadEditor::drawTermProps() {
                 if (sv.item == it->id && sv.gate >= 0)
                     if (const TermItem* g = byId(f->items, sv.gate)) v = g->name;
             field("BOARDS GATE", v, nullptr);
-            if (propButton(TextFormat("AGENTS AT THIS DESK: %d", it->staff == 2 ? 2 : 1))) {
+            infoLine("AGENTS (CLICK) - EACH HAS ITS OWN LINE:", cDosGray);
+            if (int k = propButtons({"1 AGENT, 1 LINE", "2 AGENTS, 2 LINES"}, it->staff == 2 ? 1 : 0); k >= 0 && k + 1 != (it->staff == 2 ? 2 : 1)) {
                 pushUndo();
-                it->staff = it->staff == 2 ? 1 : 2;
-                say("Gate desk %s: %d agent(s). Each agent lets passengers through, so two board twice as fast.", it->name.c_str(), it->staff);
+                it->staff = k == 1 ? 2 : 1;
+                say("Gate desk %s: %d agent(s), %d line(s). Each agent lets passengers through, so two board twice as fast (two gate agents are hired for it).",
+                    it->name.c_str(), it->staff, it->staff);
             }
         }
         if (it->type == ItemType::CheckIn) {
@@ -1619,7 +1661,7 @@ void CadEditor::drawPalette() {
     Vector2 m = GetMousePosition();
     float rowH = 11.0f * U, y = r.y + 4.0f * U;
     txt("OBJECTS", r.x + 6.0f * U, y, cDosYel);
-    const char* hint = "click, then click floor";
+    const char* hint = "PICK, THEN CLICK";
     txt(hint, r.x + r.width - txtW(hint) - 6.0f * U, y, cDosGray);
     y += rowH + 3.0f * U;
     for (int c = 0; c < IC_COUNT; c++) {

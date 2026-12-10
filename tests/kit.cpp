@@ -239,12 +239,20 @@ Tut2 tutorial2() {
     link(ap, k.term, 1, k.gateDual, k.jetStands[2]);
     for (int sid : k.remoteStands) link(ap, k.term, 0, k.groundGate, sid);
     // ground service
-    area(ap, EntType::VehiclePark, rect3(kParkBus[0], kParkBus[1], kParkBus[2]), VP_BUS);
-    area(ap, EntType::VehiclePark, rect3(kParkFuel[0], kParkFuel[1], kParkFuel[2]), VP_FUEL);
+    area(ap, EntType::VehiclePark, rect3(kParkBus[0], kParkBus[1], kParkBus[2]), VP_GSE);
+    area(ap, EntType::VehiclePark, rect3(kParkFuel[0], kParkFuel[1], kParkFuel[2]), VP_DEPOT);
     area(ap, EntType::VehiclePark, rect3(kParkGse[0], kParkGse[1], kParkGse[2]), VP_GSE);
     road(ap, {kRoad[0], kRoad[1]});
     ap.resolve();
     return k;
+}
+
+int jetOffer(const Sim& sim, bool intl) {
+    for (size_t i = 0; i < sim.offers.size(); i++) {
+        const AircraftInfo* a = aircraftById(sim.offers[i].type);
+        if (a && a->kind == 'n' && a->code == 'C' && sim.offers[i].intl == intl && sim.offerProblem((int)i).empty()) return (int)i;
+    }
+    return -1;
 }
 
 }  // namespace kit

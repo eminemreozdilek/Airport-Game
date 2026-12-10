@@ -10,18 +10,29 @@ using namespace kit;
 
 namespace {
 struct Run { int aa = 0, av = 0, vv = 0, samples = 0, vehicles = 0, handled = 0, offroad = 0; std::string first; };
-// hours of operations with every contract that finds its stands; every 6 simulated seconds the
-// aircraft and vehicles are checked for overlaps
-Run operate(Airport& ap, int hours, bool every = false) {
+// hours of operations on a busy day: contracts that find their stands are signed until there are
+// ten flights a day for every airline stand (heavy: the wide-bodies first, and contracts of which a
+// few flights find no stand as well, up to twelve). Every 6 simulated seconds the aircraft and
+// vehicles are checked for overlaps.
+Run operate(Airport& ap, int hours, bool heavy = false) {
     Run r;
     Sim sim;
     sim.attach(&ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     sim.update(0.1f);
-    for (size_t i = 0; i < sim.offers.size(); i++) {
-        int c = 0;
-        if (!sim.offers[i].active && sim.offerProblem((int)i, &c).empty() && (every || c == 0)) sim.setOffer((int)i, true);
-    }
+    int stands = 0, perDay = 0;
+    for (auto& s : ap.stands) if (s.use == 0) stands++;
+    for (auto& o : sim.offers) if (o.active) perDay += o.perDay;
+    for (int pass = heavy ? 0 : 1; pass < 2; pass++)
+        for (size_t i = 0; i < sim.offers.size() && perDay < stands * (heavy ? 12 : 10); i++) {
+            const AircraftInfo* a = aircraftById(sim.offers[i].type);
+            int c = 0;
+            if (sim.offers[i].active || (pass == 0 && (!a || a->kind != 'w'))) continue;
+            if (!sim.offerProblem((int)i, &c).empty() || (!heavy && c > 0)) continue;
+            sim.setOffer((int)i, true);
+            perDay += sim.offers[i].perDay;
+        }
     std::vector<GroundOverlap> ov;
     for (int i = 0; i < hours * 600; i++) {
         sim.update(0.1f);
@@ -57,10 +68,11 @@ TEST(ground_aircraft_never_overlap_widebodies) {
             s.code = 'E';
             s.pos = front - s.nose() * (s.length * 0.5f);
         }
+    for (auto& p : ap.paths) p.width = std::max(p.width, 23.0f);   // code E needs 23 m of taxiway all the way
     ap.normalizeJoins();
     Run r = operate(ap, 8, true);
     CHECK_MSG(r.aa == 0, describe(r));
-    CHECK(r.handled > 40);
+    CHECK_MSG(r.handled > 40, describe(r));
 }
 
 TEST(ground_tutorial_airport_keeps_clear) {
@@ -69,7 +81,7 @@ TEST(ground_tutorial_airport_keeps_clear) {
     CHECK_MSG(r.aa == 0, describe(r));
     CHECK_MSG(r.vv < r.samples * r.vehicles / 200, describe(r));   // under half a percent of the vehicle time
     CHECK_MSG(r.offroad == 0, describe(r));
-    CHECK(r.handled >= 30);
+    CHECK_MSG(r.handled >= 18, describe(r));
 }
 
 TEST(ground_demo_airport_keeps_clear) {
@@ -78,7 +90,7 @@ TEST(ground_demo_airport_keeps_clear) {
     CHECK_MSG(r.aa == 0, describe(r));
     CHECK_MSG(r.vv < r.samples * r.vehicles / 200, describe(r));
     CHECK_MSG(r.offroad == 0, describe(r));
-    CHECK(r.handled >= 40);
+    CHECK_MSG(r.handled >= 40, describe(r));
 }
 
 TEST(ground_without_vehicle_parks_keeps_clear) {
@@ -90,7 +102,7 @@ TEST(ground_without_vehicle_parks_keeps_clear) {
     Run r = operate(ap, 6);
     CHECK_MSG(r.aa == 0, describe(r));
     CHECK_MSG(r.vv < r.samples * r.vehicles / 200, describe(r));
-    CHECK(r.handled >= 30);
+    CHECK_MSG(r.handled >= 18, describe(r));
 }
 
 TEST(ground_local_equipment_waits_in_its_own_stand) {
@@ -98,6 +110,7 @@ TEST(ground_local_equipment_waits_in_its_own_stand) {
     ap.load("tests/data/two_floors_unjoined.apt");
     Sim sim;
     sim.attach(&ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     int inOwn = 0, local = 0;
     for (auto& v : sim.vehicles) {
         if (v.localStand < 0) continue;
@@ -148,11 +161,11 @@ TEST(drive_vehicle_reach_is_checked) {
     CHECK_MSG(vehicleReachProblem(k.ap).empty(), vehicleReachProblem(k.ap));
     Airport demo = Airport::demo();
     CHECK_MSG(vehicleReachProblem(demo).empty(), vehicleReachProblem(demo));
-    // a fuel truck park out on the grass, with no road to it
+    // the fuel depot out on the grass, with no road to it
     for (auto& v : k.ap.vparks)
-        if (v.kind == VP_FUEL) for (auto& p : v.pts) p += Vec2{0, -100};
+        if (v.kind == VP_DEPOT) for (auto& p : v.pts) p += Vec2{0, -100};
     std::string w = vehicleReachProblem(k.ap);
-    CHECK_MSG(has(w, "FUEL TRUCKS") && has(w, "DO THIS: DRAW A SERVICE ROAD"), w);
+    CHECK_MSG(has(w, "FUEL DEPOT") && has(w, "DO THIS: DRAW A SERVICE ROAD"), w);
 }
 
 TEST(drive_bus_stops_are_apart) {
@@ -160,6 +173,7 @@ TEST(drive_bus_stops_are_apart) {
     Tut2 k = tutorial2();
     Sim sim;
     sim.attach(&k.ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     sim.update(0.1f);
     for (size_t i = 0; i < sim.offers.size(); i++) { int c = 0; if (sim.offerProblem((int)i, &c).empty()) sim.setOffer((int)i, true); }

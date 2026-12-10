@@ -77,6 +77,7 @@ TEST(usersave_passengers_get_stuck_and_are_told_why) {
     ap.load(kSave);
     Sim sim;
     sim.attach(&ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     std::string warn;
     for (int i = 0; i < 1500; i++) sim.update(0.1f);   // 2.5 hours
@@ -91,6 +92,7 @@ TEST(usersave_fixed_runs_without_trapped_passengers) {
     ap.resolve();
     Sim sim;
     sim.attach(&ap, "");
+    sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     for (int i = 0; i < 2400; i++) sim.update(0.1f);   // 4 hours
     CHECK_EQ(sim.trapped, 0);

@@ -415,14 +415,22 @@ void DemoPlayer::afterFrame(int state) {
                  "ffmpeg -y -loglevel error -f rawvideo -pixel_format rgba -video_size %dx%d -framerate 30 -i - "
                  "-vf \"scale='min(1600,iw)':-2\" -c:v libx264 -preset medium -crf 21 -pix_fmt yuv420p -movflags +faststart \"%s\"",
                  frameW, frameH, outFile.c_str());
+#ifdef _WIN32
         pipe = _popen(cmd, "wb");
+#else
+        pipe = popen(cmd, "w");
+#endif
         if (!pipe) fail("cannot start ffmpeg (is it on the PATH?)");
     }
     if (pipe && img.width == frameW && img.height == frameH) fwrite(img.data, 1, (size_t)frameW * frameH * 4, pipe);
     UnloadImage(img);
     frames++;
     if (done && pipe) {
+#ifdef _WIN32
         _pclose(pipe);
+#else
+        pclose(pipe);
+#endif
         pipe = nullptr;
         report += "video: " + std::to_string(frames) + " frames, " + std::to_string(frames / 30) + " s\n";
     }

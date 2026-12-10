@@ -8,6 +8,7 @@
 #include "sim.h"
 #include "termnav.h"
 #include "ui.h"
+#include "vehicles3d.h"
 #include "rlgl.h"
 #include <algorithm>
 #include <string>
@@ -483,8 +484,10 @@ static void tableSetAt(Vec2 p, float rot, float base, unsigned sd) {
     }
 }
 
-// One terminal object as 3D furniture. base = floor level, floorH = storey height.
-static void drawItem3D(const TermItem& it, float base, float floorH) {
+// One terminal object as 3D furniture. base = floor level, floorH = storey height. topEnd = it is
+// the upper end of stairs / an escalator that comes up from the floor below: drawn as the opening
+// they arrive through, not as another flight going up.
+static void drawItem3D(const TermItem& it, float base, float floorH, bool topEnd = false) {
     if (itemOnWall(it.type)) { drawWallItem3D(it, base); return; }
     float w, d;
     itemSize(it.type, w, d);
@@ -517,6 +520,37 @@ static void drawItem3D(const TermItem& it, float base, float floorH) {
             if ((hashU(sd + q) % 3) == 0) person(at(u + o.x, v + o.y), base, rot + a + kPi, sd + q, true);
         }
     };
+    if (topEnd && (itemShape(it.type) == 'e' || itemShape(it.type) == 'x')) {
+        bool esc = itemShape(it.type) == 'e';
+        float hw = esc ? w * 0.3f : w * 0.42f, L = d;
+        Vec2 a0 = it.pos - f * (L * 0.5f), a1 = it.pos + f * (L * 0.5f);
+        // the well: dark, with the steps going down into it (lighter nosings, darker risers)
+        const int N = esc ? 14 : 16;
+        for (int i = 0; i < N; i++) {
+            Vec2 p0 = lerp(a0, a1, (float)i / N), p1 = lerp(a0, a1, (float)(i + 1) / N);
+            Color c = i % 2 ? K(70, 72, 78, MAT_METAL) : K(28, 30, 34);
+            if (i < N / 3) c = K(14, 15, 18);   // deep down, in shadow
+            DrawTriangle3D(P(p0 + s * hw, base + 0.01f), P(p1 + s * hw, base + 0.01f), P(p1 - s * hw, base + 0.01f), c);
+            DrawTriangle3D(P(p0 + s * hw, base + 0.01f), P(p1 - s * hw, base + 0.01f), P(p0 - s * hw, base + 0.01f), c);
+        }
+        // glass balustrades round the opening (open only at the arrival end), with a black hand rail on top
+        for (float sg : {-1.0f, 1.0f}) {
+            Vec2 o = s * ((hw + 0.08f) * sg);
+            wallQ(a0 + o, base, base + 1.05f, a1 + o, base, base + 1.05f, glass);
+            wallQ(a0 + o, base + 1.0f, base + 1.1f, a1 + o, base + 1.0f, base + 1.1f, rubber);
+            wallQ(a0 + o, base - 0.02f, base + 0.12f, a1 + o, base - 0.02f, base + 0.12f, steel);
+        }
+        wallQ(a0 + s * (hw + 0.08f), base, base + 1.05f, a0 - s * (hw + 0.08f), base, base + 1.05f, glass);
+        wallQ(a0 + s * (hw + 0.08f), base + 1.0f, base + 1.1f, a0 - s * (hw + 0.08f), base + 1.0f, base + 1.1f, rubber);
+        if (esc) {
+            // the newels where the hand rails turn down at the top, the comb plate, the floor plate beyond it
+            for (float sg : {-1.0f, 1.0f}) bx(d * 0.5f + 0.25f, sg * (hw + 0.08f), 0.5f, 0.14f, 0, 1.05f, steel);
+            bx(d * 0.5f + 0.12f, 0, 0.24f, hw * 2, 0, 0.03f, K(230, 190, 40, MAT_PAINT));
+            bx(d * 0.5f + 0.75f, 0, 1.0f, hw * 2 + 0.3f, 0, 0.025f, steel);
+            bx(d * 0.5f + 0.75f, 0, 0.12f, hw * 2 + 0.3f, 2.3f, 2.6f, sign);   // the lit sign over the way down
+        }
+        return;
+    }
     switch (itemShape(it.type)) {
         case 'r': {  // room: low walls (cut open), a glazed front with a door gap and a lit sign
             const float th = 0.2f, Hh = 1.5f;
@@ -745,8 +779,17 @@ static void drawItem3D(const TermItem& it, float base, float floorH) {
                 wallQ(a0 + o, base, base + 1.0f, a1 + o, base + Hs, base + Hs + 1.0f, glass);
                 wallQ(a0 + o * 1.25f, base, base + 0.25f, a1 + o * 1.25f, base + Hs - 0.25f, base + Hs + 0.05f, steel);
             }
-            DrawTriangle3D(P(a0 + s * hw, base + 0.1f), P(a1 + s * hw, base + Hs), P(a1 - s * hw, base + Hs), rubber);
-            DrawTriangle3D(P(a0 + s * hw, base + 0.1f), P(a1 - s * hw, base + Hs), P(a0 - s * hw, base + 0.1f), rubber);
+            for (int i = 0; i < 18; i++) {   // the steps: grooved treads, a yellow edge on every other one
+                float t0 = i / 18.0f, t1 = (i + 1) / 18.0f;
+                Vec2 p0 = lerp(a0, a1, t0), p1 = lerp(a0, a1, t1);
+                float h0 = base + 0.1f + (Hs - 0.1f) * t0, h1 = base + 0.1f + (Hs - 0.1f) * t1;
+                Color c = i % 2 ? K(70, 72, 78, MAT_METAL) : K(40, 42, 46, MAT_METAL);
+                DrawTriangle3D(P(p0 + s * hw, h0), P(p1 + s * hw, h1), P(p1 - s * hw, h1), c);
+                DrawTriangle3D(P(p0 + s * hw, h0), P(p1 - s * hw, h1), P(p0 - s * hw, h0), c);
+                if (i % 2 == 0) wallQ(p1 + s * hw, h1, h1 + 0.02f, p1 - s * hw, h1, h1 + 0.02f, K(230, 190, 40, MAT_PAINT));
+            }
+            for (float sg : {-1.0f, 1.0f})   // the black hand rails on the glass
+                wallQ(a0 + s * (hw * sg), base + 1.0f, base + 1.08f, a1 + s * (hw * sg), base + Hs + 1.0f, base + Hs + 1.08f, rubber);
             bx(-d * 0.5f - 0.3f, 0, 0.6f, w * 0.7f, 0, 0.1f, steel);
             break;
         }
@@ -1077,106 +1120,58 @@ static void drawTerminalCut(const PolyArea& t, int fi) {
             }
         }
     }
-    for (auto& it : fl.items) drawItem3D(it, base + 0.08f, fl.height);
+    for (auto& it : fl.items) {
+        bool top = isFloorLink(it.type) && it.type != ItemType::Elevator && fi > 0 && floorLinkPartner(t, fi, it, fi - 1) >= 0 &&
+                   (fi + 1 >= (int)t.floors.size() || floorLinkPartner(t, fi, it, fi + 1) < 0);
+        drawItem3D(it, base + 0.08f, fl.height, top);
+    }
 }
 
 // ---------------------------------------------------------------- ground vehicles
 
-static void wheels(Vec2 c, float rot, float len, float wid, float r = 0.45f) {
-    Vec2 f = {cosf(rot), sinf(rot)}, s = {-sinf(rot), cosf(rot)};
-    const Color tyre = K(30, 30, 34, MAT_RUBBER), hub = K(170, 174, 180, MAT_METAL);
-    for (float u : {-0.32f, 0.32f})
-        for (float sg : {-1.0f, 1.0f}) {
-            Vec2 p = c + f * (len * u) + s * (sg * (wid * 0.5f - 0.12f));
-            box(p, rot, r * 2, 0.3f, 0.0f, r * 2, tyre);
-            box(p + s * (sg * 0.13f), rot, r * 0.9f, 0.06f, r * 0.55f, r * 1.45f, hub);
-        }
+// The models themselves are in vehicles3d.cpp; here is what ties them to the scene.
+void vehSeatedFigure(Vec2 p, float base, float rot, unsigned seed) { person(p, base, rot, seed, true, R_RAMP); }
+
+static float vehCamDist(Vec2 p) {
+    float dx = p.x - gCam.x, dz = -p.y - gCam.z;
+    return sqrtf(dx * dx + gCam.y * gCam.y + dz * dz);
 }
 
-static void drawFuelTruck(Vec2 c, float rot) {
-    Vec2 f = {cosf(rot), sinf(rot)};
-    const Color white = K(238, 240, 242, MAT_PAINT), red = K(206, 44, 36, MAT_PAINT), glass = K(50, 80, 105, MAT_GLASS), chassis = K(56, 58, 64);
-    wheels(c, rot, 9.0f, 2.5f, 0.5f);
-    wheels(c - f * 1.2f, rot, 3.0f, 2.5f, 0.5f);
-    box(c, rot, 9.6f, 2.2f, 0.6f, 1.1f, chassis);
-    box(c + f * 3.8f, rot, 2.0f, 2.4f, 1.1f, 2.9f, white);                        // cab
-    box(c + f * 4.55f, rot, 0.6f, 2.2f, 1.9f, 2.75f, glass);                      // windscreen
-    box(c + f * 3.7f, rot, 1.0f, 2.44f, 1.9f, 2.7f, glass);                       // side windows
-    DrawCylinderEx(P(c - f * 4.4f, 2.25f), P(c + f * 2.5f, 2.25f), 1.15f, 1.15f, 16, red);   // tank
-    DrawCylinderEx(P(c - f * 1.3f, 2.25f), P(c - f * 0.4f, 2.25f), 1.17f, 1.17f, 16, white);
-    box(c - f * 1.0f, rot, 6.6f, 2.3f, 1.0f, 1.25f, K(170, 174, 180, MAT_METAL));
-    box(c - f * 4.6f, rot, 0.5f, 2.0f, 0.9f, 2.0f, K(120, 124, 130, MAT_METAL));  // pump unit
-    box(c + f * 3.8f, rot, 0.5f, 0.4f, 2.9f, 3.1f, K(255, 170, 30, MAT_EMISSIVE));           // beacon
+// A vehicle of the still life: standing, nobody aboard, lamps off. Its seed comes from where it stands.
+static VehState vehStill(Vec2 p) {
+    VehState st;
+    st.driver = false;
+    st.seed = hashU((unsigned)((int)(p.x * 2.0f) * 73856093 ^ (int)(p.y * 2.0f) * 19349663));
+    st.camDist = vehCamDist(p);
+    return st;
 }
 
-static void drawBus(Vec2 c, float rot) {
-    Vec2 f = {cosf(rot), sinf(rot)};
-    const Color body = K(240, 198, 36, MAT_PAINT), glass = K(46, 76, 100, MAT_GLASS), roof = K(244, 244, 246, MAT_PAINT);
-    wheels(c, rot, 12.0f, 2.8f, 0.5f);
-    box(c, rot, 13.0f, 2.7f, 0.35f, 1.25f, body);
-    box(c, rot, 12.9f, 2.72f, 1.25f, 2.55f, glass);     // window band
-    for (float u = -5.2f; u <= 5.3f; u += 2.6f) box(c + f * u, rot, 0.14f, 2.74f, 1.25f, 2.55f, body);   // pillars
-    box(c, rot, 13.0f, 2.7f, 2.55f, 3.0f, roof);
-    box(c + f * 2.0f, rot, 3.0f, 1.8f, 3.0f, 3.25f, K(200, 204, 208, MAT_METAL));     // air conditioning
-    box(c + f * 6.52f, rot, 0.06f, 2.0f, 2.62f, 2.92f, K(255, 150, 40, MAT_EMISSIVE));   // destination sign
-}
+static void drawFuelTruck(Vec2 c, float rot) { drawFuelTruck3D(c, rot, 0.7f, false, vehStill(c)); }
 
-static void drawTug(Vec2 c, float rot) {
-    Vec2 f = {cosf(rot), sinf(rot)};
-    wheels(c, rot, 3.4f, 1.9f, 0.4f);
-    box(c, rot, 3.8f, 1.8f, 0.35f, 1.05f, K(240, 168, 28, MAT_PAINT));
-    box(c - f * 0.6f, rot, 1.4f, 1.6f, 1.05f, 1.2f, K(60, 64, 72));
-    box(c - f * 1.15f, rot, 0.1f, 1.5f, 1.2f, 1.95f, K(60, 90, 110, MAT_GLASS));
-    box(c + f * 0.3f, rot, 0.5f, 0.9f, 1.05f, 1.5f, K(50, 52, 58));
-    person(c - f * 0.5f, 0.75f, rot, 77u, true, R_RAMP);
-}
+static void drawBus(Vec2 c, float rot) { drawApronBus3D(c, rot, 0, true, vehStill(c)); }
 
+// The still life calls the tractor of its baggage train "tug" and stands it facing its own carts:
+// it is drawn turned round, the carts follow behind it.
+static void drawTug(Vec2 c, float rot) { drawBaggageTractor3D(c, rot + kPi, vehStill(c)); }
+
+// The still life spaces its train 0.6 m wider than the drawbars reach: the carts close up.
 static void drawBaggageCart(Vec2 c, float rot, unsigned seed) {
-    Vec2 f = {cosf(rot), sinf(rot)};
-    wheels(c, rot, 2.6f, 1.6f, 0.25f);
-    box(c, rot, 3.0f, 1.6f, 0.4f, 0.55f, K(60, 62, 68));
-    for (float u : {-1.45f, 1.45f}) box(c + f * u, rot, 0.06f, 1.6f, 0.55f, 1.7f, K(160, 164, 172, MAT_METAL));
-    box(c, rot, 3.0f, 1.62f, 1.7f, 1.76f, K(170, 176, 186, MAT_METAL));
-    for (int i = 0; i < 5; i++) {   // bags
-        unsigned h = hashU(seed + i);
-        box(c + f * (-1.1f + i * 0.55f), rot, 0.5f, 1.3f, 0.55f, 0.95f + (h % 40) * 0.01f, K(50 + h % 170, 50 + (h >> 8) % 120, 60 + (h >> 16) % 140));
-    }
+    VehState st = vehStill(c);
+    st.seed = seed;
+    drawBaggageCart3D(c + Vec2{cosf(rot), sinf(rot)} * 0.6f, rot, 0.25f + (float)(hashU(seed) % 70) * 0.01f, st);
 }
 
 // Mobile stairs: the top platform sits at the aircraft door, the truck stands away from the fuselage.
-static void drawStairCar(Vec2 door, Vec2 away, float sill) {
-    float run = std::max(3.0f, sill * 1.5f), rot = atan2f(away.y, away.x);
-    Vec2 top = door + away * 1.4f, foot = top + away * run;
-    Vec2 n = perp(away) * 0.9f;
-    const Color tread = K(150, 154, 160, MAT_METAL), rail = K(238, 200, 40, MAT_PAINT), white = K(236, 238, 240, MAT_PAINT);
-    box(door + away * 0.7f, rot, 1.4f, 1.8f, sill - 0.12f, sill, tread);             // top platform
-    const int steps = 12;
-    for (int i = 0; i < steps; i++) {
-        float u0 = (float)i / steps, u1 = (float)(i + 1) / steps;
-        float h = sill - (sill - 0.5f) * u1;
-        Vec2 a = lerp(top, foot, u0), b = lerp(top, foot, u1);
-        DrawTriangle3D(P(a + n, h), P(b + n, h), P(b - n, h), tread);
-        DrawTriangle3D(P(a + n, h), P(b - n, h), P(a - n, h), tread);
-        wallQ(a + n, a - n, h, h + (sill - 0.5f) / steps, tread);
-    }
-    for (float s : {-1.0f, 1.0f}) {
-        Vec2 o = n * s;
-        wallQ(door + away * 0.05f + o, sill, sill + 1.05f, top + o, sill, sill + 1.05f, rail);
-        wallQ(top + o, sill, sill + 1.05f, foot + o, 0.5f, 1.55f, rail);
-        wallQ(top + o, sill - 0.5f, sill, foot + o, 0.1f, 0.5f, white);
-    }
-    Vec2 mid = lerp(top, foot, 0.2f);
-    box(mid, rot, 0.25f, 1.2f, 0.6f, sill * 0.8f, K(90, 94, 100, MAT_METAL));
-    Vec2 tc = foot - away * 1.6f;
-    wheels(tc, rot, 4.5f, 2.1f, 0.4f);
-    box(tc, rot, 5.4f, 2.0f, 0.4f, 0.6f, white);
-    box(foot + away * 0.9f, rot, 1.6f, 2.0f, 0.5f, 2.1f, white);                     // cab
-    box(foot + away * 1.35f, rot, 0.7f, 1.8f, 1.3f, 2.0f, K(50, 80, 105, MAT_GLASS));
-}
+static void drawStairCar(Vec2 door, Vec2 away, float sill) { drawStairTruck3D(door, away, sill, vehStill(door)); }
 
-// Fills a vehicle parking area with the vehicles of its kind, lined up in bays.
+// Fills a vehicle parking area: the fuel depot stands on its own ground, any other park holds a
+// mix of every kind of vehicle lined up in bays.
 static void drawParkedVehicles(const PolyArea& vp) {
     if (vp.pts.size() < 3) return;
+    if (isDepot(vp.kind)) {   // the fuel depot
+        drawFuelDepot3D(vp.pts, 0.7f, (unsigned)vp.id);
+        return;
+    }
     // bays follow the longest edge of the area
     Vec2 ax = {1, 0};
     float best = 0;
@@ -1185,22 +1180,53 @@ static void drawParkedVehicles(const PolyArea& vp) {
         if (len(e) > best) { best = len(e); ax = normalize(e); }
     }
     Vec2 ay = perp(ax), o = polyCentroid(vp.pts);
-    float vl = vp.kind == VP_BUS ? 13.0f : vp.kind == VP_FUEL ? 9.6f : 4.0f;   // vehicle length
-    float bay = vp.kind == VP_GSE ? 3.2f : 4.4f, row = vl + 4.0f;
-    float rot = atan2f(ay.y, ay.x);
-    int placed = 0;
-    for (int j = -6; j <= 6 && placed < 24; j++)
-        for (int i = -20; i <= 20 && placed < 24; i++) {
-            Vec2 c = o + ax * (i * bay) + ay * (j * row);
-            Vec2 h = ay * (vl * 0.5f + 0.5f), w = ax * (bay * 0.4f);
-            if (!pointInPoly(c + h + w, vp.pts) || !pointInPoly(c + h - w, vp.pts) ||
-                !pointInPoly(c - h + w, vp.pts) || !pointInPoly(c - h - w, vp.pts)) continue;
-            if (vp.kind == VP_BUS) drawBus(c, rot);
-            else if (vp.kind == VP_FUEL) drawFuelTruck(c, rot);
-            else if ((i + j) & 1) drawTug(c, rot);
-            else drawBaggageCart(c, rot, (unsigned)(i * 31 + j * 17 + vp.id));
-            placed++;
+    const float bay = 4.2f;
+    // Long bays take a bus, a refueller, a baggage train or a stair truck with a tug behind it;
+    // an area too shallow for those gets short bays. Two rows back to back when they fit, else one.
+    struct Slot { Vec2 c; int i, j; };
+    std::vector<Slot> slots;
+    bool longBays = true;
+    for (int tryNo = 0; tryNo < 4 && slots.size() < 2; tryNo++) {
+        longBays = tryNo < 2;
+        float vl = longBays ? 14.6f : 7.6f, row = vl + 4.0f, shift = tryNo % 2 ? 0.0f : 0.5f;
+        slots.clear();
+        for (int j = -6; j <= 6; j++)
+            for (int i = -20; i <= 20; i++) {
+                Vec2 c = o + ax * (i * bay) + ay * ((j + shift) * row);
+                Vec2 h = ay * (vl * 0.5f + 0.4f), w = ax * (bay * 0.4f);
+                if (pointInPoly(c + h + w, vp.pts) && pointInPoly(c + h - w, vp.pts) && pointInPoly(c - h + w, vp.pts) && pointInPoly(c - h - w, vp.pts))
+                    slots.push_back({c, i, j});
+            }
+    }
+    if (slots.size() > 24) slots.resize(24);
+    for (auto& sl : slots) {
+        Vec2 f = sl.j < 0 ? ay * -1.0f : ay;   // every row noses out towards its own edge of the area
+        float rot = atan2f(f.y, f.x);
+        int pick = ((sl.i * 3 + sl.j * 5) % 4 + 4) % 4;
+        Vec2 c = sl.c;
+        if (!longBays) {
+            if (pick == 0) drawPushbackTug3D(c, rot, vehStill(c));
+            else if (pick == 2) drawStairTruckDriving3D(c, rot, vehStill(c));
+            else {
+                drawBaggageTractor3D(c + f * 1.9f, rot, vehStill(c + f * 1.9f));
+                VehState st = vehStill(c - f * 1.7f);
+                drawBaggageCart3D(c - f * 1.7f, rot, pick == 1 ? 0.0f : 0.6f, st);
+            }
+        } else if (pick == 0) drawApronBus3D(c, rot, 0, false, vehStill(c));
+        else if (pick == 1) drawFuelTruck3D(c + f * 1.4f, rot, 0.4f + (float)(hashU((unsigned)(sl.i * 7 + sl.j)) % 60) * 0.01f, false, vehStill(c));
+        else if (pick == 2) {
+            Vec2 t = c + f * 5.6f;
+            drawBaggageTractor3D(t, rot, vehStill(t));
+            for (int k = 0; k < 3; k++) {
+                Vec2 q = t - f * (3.6f + 3.4f * k);
+                VehState st = vehStill(q);
+                drawBaggageCart3D(q, rot, (st.seed >> 4) % 3 == 0 ? 0.0f : (float)((st.seed >> 8) % 100) * 0.01f, st);
+            }
+        } else {
+            drawStairTruckDriving3D(c + f * 3.6f, rot, vehStill(c + f * 3.6f));
+            drawPushbackTug3D(c - f * 4.2f, rot, vehStill(c - f * 4.2f));
         }
+    }
 }
 
 // ---------------------------------------------------------------- stands, aircraft, jetways
@@ -1213,10 +1239,10 @@ static const AircraftInfo* standAircraft(const Stand& s) {
 }
 
 // Map position (on the fuselage skin) and sill height of the front-left door of the parked aircraft.
-static Vec2 standDoor(const Stand& s, const AircraftInfo* ac, float& sill) {
+static Vec2 standDoor(const Stand& s, const AircraftInfo* ac, float& sill, float sg = 1) {
     float fwd, side;
     aircraftDoor(ac, fwd, side, sill);
-    return s.parkPos(ac->L) + s.nose() * fwd + s.side() * side;
+    return s.parkPos(ac->L) + s.nose() * fwd + s.side() * (side * sg);
 }
 
 // How far the bridge is docked right now, 0 (parked, swung away) .. 1 (at the door). Until the
@@ -1238,10 +1264,10 @@ static void drawJetway3D(const Airport& ap, const Stand& s, const AircraftInfo* 
     float hg = floorBase(*t, fi) + 0.3f;
     Vec2 gp = g->pos, out = normalize(s.pos - g->pos);
     nearestWall(*t, g->pos, gp, out);
-    float sill = 3.4f;
-    Vec2 door = ac ? standDoor(s, ac, sill) : s.door() + s.side() * 1.9f;
+    float sill = 3.4f, sg = jetSide(s, g->pos);   // the bridge docks on the side its gate is on
+    Vec2 door = ac ? standDoor(s, ac, sill, sg) : s.pos + s.nose() * (s.length * 0.24f) + s.side() * (sg * (s.width * 0.05f + 1.9f));
     Vec2 rotunda, cab;
-    jetwayLayout(gp, out, door, s.side(), rotunda, cab);
+    jetwayLayout(gp, out, door, s.side() * sg, rotunda, cab);
     float hr = sill - 0.05f;   // bridge floor at the aircraft end = door sill
 
     const Color white = K(228, 232, 236, MAT_PAINT), white2 = K(206, 212, 218, MAT_PAINT), glass = K(84, 130, 160, MAT_GLASS);
@@ -1361,7 +1387,7 @@ static void drawGround(const Airport& ap) {
     for (auto& a : ap.aprons) polyFill(a.pts, concrete);
     for (auto& v : ap.vparks) {
         polyFill(v.pts, K(76, 78, 84, MAT_ASPHALT));
-        polyOutline(v.pts, 0.3f, v.kind == VP_FUEL ? red : white);
+        polyOutline(v.pts, 0.3f, isDepot(v.kind) ? red : white);
     }
     for (auto& r : ap.roads) {
         for (size_t i = 0; i + 1 < r.pts.size(); i++) {
@@ -1409,19 +1435,42 @@ struct SceneDyn {
 
 static void drawSimVehicle(const Airport& ap, const Sim& sim, const SimVehicle& v) {
     Vec2 f = {cosf(v.rot), sinf(v.rot)};
-    float lamp = 0;
-    switch (v.kind) {
-        case V_STAIRS: {
-            float run = std::max(3.0f, v.sill * 1.5f);
-            drawStairCar(v.pos + f * (run - 0.2f), f * -1.0f, v.sill);
-            break;
+    bool moving = v.state == 1 || v.state == 3;
+    const Flight* fl = v.flight >= 0 ? sim.flightById(v.flight) : nullptr;
+    VehState st;
+    st.beacon = v.working;
+    st.brake = v.state == 2;
+    st.lights = moving;
+    st.driver = moving || v.attached || (v.state == 2 && (v.kind == V_BUS || v.kind == V_TUG));   // the others get out to work
+    st.seed = (unsigned)(&v - sim.vehicles.data());
+    st.camDist = vehCamDist(v.pos);
+    st.roll = v.s;
+    if (moving && v.path.size() >= 2 && v.cum.size() == v.path.size()) {   // the front wheels point at the way ahead
+        size_t k = 1;
+        while (k + 1 < v.path.size() && v.cum[k] < v.s + 3.0f) k++;
+        Vec2 d = v.path[k] - v.pos;
+        bool rev = v.s < v.revUntil - 0.05f || v.s > v.revFrom + 0.05f;
+        if (len(d) > 0.5f) {
+            float turn = remainderf(atan2f(d.y, d.x) + (rev ? kPi : 0.0f) - v.rot, 2 * kPi);
+            st.steer = std::max(-0.6f, std::min(0.6f, turn * (rev ? -1.5f : 1.5f)));
         }
-        case V_BUS: drawBus(v.pos, v.rot); break;
+    }
+    switch (v.kind) {
+        case V_STAIRS:
+            if (v.state == 2) {
+                float run = std::max(3.0f, v.sill * 1.5f);
+                drawStairTruck3D(v.pos + f * (run - 0.2f), f * -1.0f, v.sill, st);
+            } else drawStairTruckDriving3D(v.pos + f * 0.5f, v.rot, st);   // 0.5 m ahead: where the truck of the raised stairs stands
+            break;
+        case V_BUS:
+            // the doors are open whenever it stands at a stop
+            drawApronBus3D(v.pos, v.rot, v.aboard, v.state == 2 || v.atPause, st);
+            break;
         case V_FUEL: {
-            drawFuelTruck(v.pos, v.rot);
-            const Flight* fl = v.state == 2 ? sim.flightById(v.flight) : nullptr;
-            const Stand* s = fl ? ap.findStand(fl->stand) : nullptr;
-            if (s && fl->fuel < 1) {   // the hose to the wing
+            // the gauge shows how full its tank is; the pump runs while it stands at the aircraft
+            drawFuelTruck3D(v.pos, v.rot, std::max(0.0f, std::min(1.0f, v.tank / kTruckTank)), v.state == 2, st);
+            const Stand* s = fl && v.state == 2 ? ap.findStand(fl->stand) : nullptr;
+            if (s && fl->fuel < 1) {   // the hose from the reel in the side cabinet to the wing
                 Vec2 a = v.pos + f * 1.0f + perp(f) * 1.2f, b = s->pos - s->side() * (fl->ac->W * 0.5f + 2.6f) - s->nose() * (fl->ac->L * 0.06f);
                 Vec2 m = lerp(a, b, 0.5f);
                 DrawCylinderEx(P(a, 1.0f), P(m, 0.12f), 0.06f, 0.06f, 6, K(30, 30, 34, MAT_RUBBER));
@@ -1429,23 +1478,44 @@ static void drawSimVehicle(const Airport& ap, const Sim& sim, const SimVehicle& 
             }
             break;
         }
-        case V_BAGS:
-            drawTug(v.pos, v.rot);
-            for (int c = 0; c < 3; c++) drawBaggageCart(v.cart[c], v.cartRot[c], (unsigned)(v.home.x * 3 + c));
-            lamp = 2.0f;
+        case V_BAGS: {
+            drawBaggageTractor3D(v.pos, v.rot, st);
+            // The bags on the carts: arriving bags pile up as the hold empties, departing ones go as it fills.
+            // on the road: full on the way to load, empty otherwise
+            float load = 0;
+            if (fl && v.state == 2) load = fl->bagOff < 1 ? fl->bagOff : 1 - fl->bagOn;
+            else if (fl && v.state == 1 && fl->bagOff >= 1) load = 1;
+            for (int c = 0; c < 3; c++) {
+                VehState cs = st;
+                cs.seed = st.seed * 3u + (unsigned)c + 1u;
+                cs.camDist = vehCamDist(v.cart[c]);
+                drawBaggageCart3D(v.cart[c], v.cartRot[c], std::max(0.0f, std::min(1.0f, load * 3 - (float)c)), cs);
+            }
             break;
+        }
         default:
-            drawTug(v.pos, v.rot);
-            lamp = 2.0f;
+            drawPushbackTug3D(v.pos, v.rot, st);
+            if (fl && fl->ac && (v.attached || v.state == 2)) {   // the tow bar from the tug's front coupling to the nose gear
+                Vec2 n = {cosf(fl->pose.rot), sinf(fl->pose.rot)};
+                Vec2 a = v.pos + f * 2.62f, b = fl->pose.pos + n * (fl->ac->L * 0.5f - fl->ac->W * 0.85f - 0.3f);
+                if (dist(a, b) < 12.0f) {
+                    DrawCylinderEx(P(a, 0.52f), P(b, 0.4f), 0.07f, 0.07f, 8, K(244, 196, 24, MAT_PAINT));
+                    box(lerp(a, b, 0.55f), atan2f(n.y, n.x), 0.3f, 0.9f, 0.0f, 0.3f, K(30, 30, 34, MAT_RUBBER));
+                }
+            }
             break;
     }
-    if (lamp > 0 && v.working && fmodf(r3dTime() * 1.6f, 1.0f) < 0.5f)
-        box(v.pos - f * 1.15f, v.rot, 0.22f, 0.22f, lamp - 0.05f, lamp + 0.16f, K(255, 170, 30, MAT_EMISSIVE));
 }
 
 static void drawSimScene(const Airport& ap, int cutFloor, const SceneDyn& dyn) {
     const Sim& sim = *dyn.sim;
     for (auto& v : sim.vehicles) drawSimVehicle(ap, sim, v);
+    {   // the fuel depots: their tanks show how much fuel is in stock
+        double cap = sim.fuelCapacity();
+        float fill = cap > 0 ? (float)std::min(1.0, sim.fuelStock / cap) : 0.0f;
+        for (auto& vp : ap.vparks)
+            if (isDepot(vp.kind)) drawFuelDepot3D(vp.pts, fill, (unsigned)vp.id);
+    }
     for (auto& s : ap.stands) {
         if (s.boarding != Boarding::Jetway) continue;
         const Flight* f = sim.flightOnStand(s.id);
@@ -1465,7 +1535,7 @@ static void drawSimScene(const Airport& ap, int cutFloor, const SceneDyn& dyn) {
         }
         // small aircraft and walk-out stands: the aircraft's own stairs
         bool jet = s->boarding == Boarding::Jetway && jetGeom(ap, *s, f.ac).ok;
-        bool own = !jet && (s->boarding == Boarding::Walk || f.airline < 0 || f.ac->code == 'A');
+        bool own = !jet && (s->boarding == Boarding::Walk || f.airline < 0 || ownStairs(f.ac));
         if (own && f.connected) {
             float fwd, side, sill;
             aircraftDoor(f.ac, fwd, side, sill);

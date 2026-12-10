@@ -113,7 +113,7 @@ std::vector<TutStep> CadEditor::tutSteps1() {
 
     // ---- step builders
     auto airSetup = [this](Tool t) {
-        return [this, t]() { setTool(t); rectMode = true; };
+        return [this, t]() { setTool(t); rectMode = true; standRow = false; };
     };
     auto airArmed = [this](Tool t) {
         return [this, t]() { return termId < 0 && tool == t; };
@@ -364,12 +364,12 @@ std::vector<TutStep> CadEditor::tutSteps1() {
         [this]() { return termId < 0; },
         [this]() { if (termId >= 0) setTTool(TTool::Select); }, always);
 
-    add("FUEL TRUCK PARKING",
-        {"Ground vehicles need a place to park.", "VEHICLE PARK is picked, kind FUEL TRUCKS:",
-         "click marks 1, 2, 3 on the apron."},
+    add("VEHICLE PARKING",
+        {"Ground vehicles need a place to park.", "VEHICLE PARK is picked (every kind of",
+         "vehicle parks there): click marks 1, 2, 3."},
         {{75, 110}, {95, 110}, {95, 150}}, apMn, apMx,
         [this]() { return !ap->vparks.empty(); },
-        [this]() { setTool(Tool::VehiclePark); rectMode = true; vparkKind = VP_FUEL; },
+        [this]() { setTool(Tool::VehiclePark); rectMode = true; vparkKind = VP_GSE; },
         airArmed(Tool::VehiclePark));
 
     add("SERVICE ROAD",

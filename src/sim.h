@@ -26,7 +26,17 @@ struct Offer {
     bool intl = false;     // international: needs a stand whose gate lies in an international zone
     int want = SC_CONTACT; // the stand class the airline asks and pays for (StandClass)
     int shift = 0;         // minutes by which the COO moved all its slots
+    int cabin = CAB_STANDARD;   // how the cabin is fitted out (CabinCfg): that many passengers come and go
+    int distKm = 800;      // the route flown from here: it sets the runway it needs and the fuel it takes
+    const char* dest = ""; // where the route goes
+    std::string key;       // its name in the save file: airline, type and cabin
 };
+// What an offer needs and whether it can be signed (worked out once, then remembered).
+struct OfferCheck { unsigned ver = 0; std::string prob; int conflicts = 0, downgrades = 0; };
+
+// The taxi path and runway width an aircraft of a code letter needs (metres).
+float taxiWidthNeed(char code);
+float runwayWidthNeed(char code);
 
 // ---------------------------------------------------------------- management: times, money, staff
 
@@ -35,14 +45,16 @@ enum { OT_GROUNDWAIT = 0, OT_BUFBEFORE, OT_BUFAFTER, OT_CIOPEN, OT_CICLOSE, OT_L
 struct OpTimeDef { const char* name; const char* help; int def, mn, mx, step; };
 
 // The books the CFO keeps. Income first, then costs.
-enum Ledger { L_PAX = 0, L_STAND, L_PARKING, L_GA, L_RENT, L_INCOME_END,
-              L_WAGES = L_INCOME_END, L_UPKEEP, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH, L_COUNT };
+enum Ledger { L_PAX = 0, L_STAND, L_PARKING, L_GA, L_RENT, L_FUEL, L_VEHSOLD, L_INCOME_END,
+              L_WAGES = L_INCOME_END, L_UPKEEP, L_FUELBUY, L_VEHBUY, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH, L_COUNT };
 enum VehKind { V_STAIRS = 0, V_BUS, V_FUEL, V_BAGS, V_TUG, V_KINDS };
 struct DayBook {
     int day = 0;
     double v[L_COUNT] = {};
     int flights = 0, late = 0, standChanges = 0, downgrades = 0, groundWaits = 0, skyHolds = 0;
     double delayMin = 0, groundWaitMin = 0, skyHoldMin = 0;
+    double fuelKg = 0;                 // fuel pumped into aircraft
+    int pax = 0;                       // passengers carried (in and out)
     double vehWait[V_KINDS] = {};      // aircraft-minutes spent waiting for a vehicle of that kind
     double teamWait[2] = {};           // ... for a ramp team, for a cleaning team
     double income() const { double s = 0; for (int i = 0; i < L_INCOME_END; i++) s += v[i]; return s; }
@@ -139,14 +151,34 @@ struct Flight {
     // turnaround
     double tPark = 0, tPhase = 0, tReady = 0, tBoard = 0, tBags = -1;
     float deb = 0, brd = 0, bagOff = 0, bagOn = 0, fuel = 0, clean = 0, bridge = 0;
-    bool connected = false, doorsClosed = false, paid = false, crewOff = false, crewOn = false, busAway = false;
+    bool connected = false, doorsClosed = false, paid = false, crewOff = false, crewOn = false;
     int vStairs = -1, vBus = -1, vFuel = -1, vBags = -1, vTug = -1;
     bool wantStairs = false, wantBus = false, wantFuel = false, wantBags = false, wantTug = false;
     int streamDeb = -1, streamBrd = -1;
     double tDebEnd = 0, tBoardPlan = 0;
     double tRwyFree = 0;         // estimate: when it will have left the runway
-    bool brdOpen = false, busIn = false, busOut = false, bagsOut = false;
+    bool brdOpen = false, bagsOut = false;
     int debTotal = 0;            // passengers that had to get off (0 when the day starts on stand)
+
+    // what this flight carries (set when it is planned)
+    int paxIn = 0, paxOut = 0;   // passengers it brings and takes away
+    int cabin = CAB_STANDARD;
+    float fuelKg = 0;            // the fuel it takes on here (0 = it carries enough for the way back)
+    float fuelGot = 0;           // ... pumped so far
+    float rwyNeed = 0;           // the runway length it needs for its route
+    int fuelTrucks = 0;          // fuel trucks that have come to it
+    // apron buses carry kBusSeats at a time: a flight on a remote stand needs several loads
+    struct BusTrip { int veh = -1; int n = 0; int stream = -1; bool there = false, board = false; };
+    std::vector<BusTrip> busTrips;   // buses on their way with a load (to the terminal, or to the aircraft)
+    int vBusNext = -1;           // the next bus, waiting beside the stand for its turn
+    int debBase = 0;             // arriving passengers that left in earlier bus loads
+    int debLoad = 0;             // ... in the load that is filling now
+    int gateBase = 0;            // departing passengers that went through the gate into earlier buses
+    int gateLoad = 0;          // passengers given to the bus that loads at the gate now
+    double gateLast = 0;       // when the last of them walked out to it
+    bool busBoard = false;     // boarding by bus: who is through the gate waits at the door for the next bus     // how many more the gate agents may let through (the seats left in the bus at the gate)
+    int brdDone = 0;             // boarded from buses that have left again
+    std::vector<int> termStreams;   // streams whose walkers step into the terminal at their end
 
     // passengers inside the terminal (sim_pax.cpp)
     int gateTerm = -1, gateItem = -1;   // the gate they use (terminal index, item id); -1 = not followed indoors
@@ -159,7 +191,6 @@ struct Flight {
     int paxPre = 0;              // ... of them already aboard when the day started
     int paxMissed = 0;           // ... left behind
     int debSpawned = 0;          // arriving passengers that have stepped into the terminal
-    int streamTerm = -1;         // the stream whose walkers step into the terminal at its end
     int streamGate = -1;         // the stream that takes the passengers coming through the gate
     int belt = -1;               // baggage belt of the arriving passengers
     std::vector<int> desks;      // check-in lines given to this flight
@@ -195,7 +226,15 @@ struct SimVehicle {
     float ghost = 0;             // seconds left in which it no longer waits for other vehicles (a deadlock is broken)
     Vec2 stopAt;                 // the bus: its place at the bus gate
     bool hasStop = false;
+    float tank = 0;              // fuel truck: kilograms in its tank
+    bool refuel = false;         // fuel truck: its stop on the way home is the depot (it fills up there)
+    int aboard = 0;              // apron bus: passengers inside
+    int park = -1;               // the vehicle park it belongs to (index), -1 = none
+    int bay = -1;                // ... and its bay there (index into the bays)
 };
+
+constexpr int kBusSeats = 40;            // passengers one apron bus carries
+constexpr float kTruckTank = 40000.0f;   // kilograms of fuel one fuel truck carries
 
 // Where ground vehicles may drive (sim_drive.cpp): the aprons, the vehicle parks and the service
 // roads, as a grid of 3 m cells - never a building, a runway or a stand other than the one they
@@ -279,6 +318,43 @@ public:
     double money = 250000;
     int handled = 0, goArounds = 0, diverted = 0;
 
+    // ---- open or closed. A closed airport gets no aircraft at all. Opening it starts the schedule:
+    // the first flights arrive three quarters of an hour later, in the order of their slots.
+    bool opened = false;
+    // warm = the old way of starting, for tests and pictures: every stand is occupied at once.
+    void setOpen(bool on, bool warm = false);
+    std::string openProblem() const;      // what is still missing before it can open, empty = nothing
+    std::vector<std::string> openChecklist(std::vector<int>* state = nullptr) const;   // every line of the check, state 0 ok / 1 advice / 2 missing
+
+    // ---- the aircraft market: which types fly in this year, and who offers them
+    int year = 2026;
+    void setYear(int y);
+    // Why a type on a route of distKm cannot use this airport (stand, taxi path, runway, fuel), empty = it can.
+    // intl: 1 international, 0 domestic, -1 either.
+    std::string typeProblem(const AircraftInfo* ac, float distKm, int intl = -1) const;
+    int offerPax(int i) const;            // passengers per flight (cabin seats x the usual load)
+
+    // ---- the vehicle fleet (COO). The vehicles stand in the vehicle parks.
+    int fleet[V_KINDS];
+    bool autoFleet = true;                // the COO buys what the stands need
+    static int vehiclePrice(int kind);
+    static const char* vehicleName(int kind);
+    int fleetNeed(int kind) const;        // what the stands ask for
+    int fleetParked(int kind) const;      // ... of the owned ones, how many found a bay
+    int parkBays() const;                 // bays in all vehicle parks
+    std::string buyVehicle(int kind);     // what happened, for the status line
+    std::string sellVehicle(int kind);
+    std::string fleetWarning() const;
+
+    // ---- fuel (CFO). Bought from outside into the depots, sold into the aircraft by the fuel trucks.
+    double fuelStock = 0;                 // kilograms in the depots
+    bool autoFuel = true;                 // the CFO orders when the depots run low
+    double fuelCapacity() const;          // what the depots hold (0 = no depot)
+    double fuelPrice() const;             // today's buying price per kilogram
+    static double fuelSellPrice();        // what the airlines pay per kilogram into the aircraft
+    std::string buyFuel(double kg);
+    std::string fuelWarning() const;
+
     // ---- the COO: operating times, and changes to single flights and contracts
     int opt[OT_COUNT];
     static const OpTimeDef& optDef(int i);
@@ -324,6 +400,7 @@ public:
     std::string offerProblem(int i, int* conflicts = nullptr, int* downgrades = nullptr) const;
     void setOffer(int i, bool on);
     float offerIncome(int i) const;       // per turnaround
+    int offerByKey(const std::string& key) const;
 
     // state for drawing
     const Airport* ap = nullptr;
@@ -373,6 +450,27 @@ private:
     void paxPeople(std::vector<SimPerson>& out) const;
     float paxBoardSecs(const Flight& f) const;         // seconds per passenger at the gate
     std::vector<signed char> standServe;  // per stand index: 1 = domestic flights, 2 = international ones, 3 = both (Airport::standServes)
+    std::vector<float> standPathW;        // per stand index: the widest aircraft path from a runway to it (its narrowest piece), 0 = none
+    mutable std::vector<OfferCheck> offerCache_;
+    mutable unsigned baseVer_ = 0;      // the signed contracts alone: how many of their flights find no stand
+    mutable int baseFail_ = 0;
+    int dayFail(int extra, int* own, int* down, int* standsUsed = nullptr) const;   // one day planned with the signed contracts (and offer extra)
+public:
+    int plannedStands() const;   // airline stands that get flights in a whole day of the signed contracts
+private:
+    mutable unsigned planVer_ = 1;        // goes up whenever the contracts, the stands or the times change
+    bool warm_ = false;                   // the next plan starts with every stand occupied
+    bool fleetInit = false, fuelInit = false;
+    struct Bay { Vec2 pos; float rot = 0, depth = 16; int park = -1; };
+    std::vector<Bay> bays_;               // every parking bay of the vehicle parks
+    std::vector<int> depots_;             // indexes into ap->vparks: the fuel depots
+    double autoBuyAt_ = 0;
+    void buildMarket();
+    void flightNumbers(Flight& f) const;  // passengers, fuel and runway of a flight, from its contract
+    void planFlights(double from);        // (re)plans the scheduled flights from that time on
+    void fleetTick();
+    void fuelTick();
+    bool depotBayOf(const SimVehicle& v, Vec2& pos, float& rot) const;
     bool hrInit = false;                  // the staff numbers were set once
     int need_[SR_COUNT] = {0, 0, 0, 0, 0, 0, 0};
     double upkeep_ = 0;
@@ -440,7 +538,7 @@ private:
     void chooseRunway();
 
     int nodeAt(Vec2 p, float tol, bool create);
-    bool findRoute(int from, int to, std::vector<RouteStep>& out, float* len = nullptr, int banEdge = -1) const;
+    bool findRoute(int from, int to, std::vector<RouteStep>& out, float* len = nullptr, int banEdge = -1, float minWidth = 0) const;
     int starvedConflict(const std::vector<RouteStep>& r, int self) const;
     int routeConflict(const std::vector<RouteStep>& r, int self, int excl) const;
     std::string routeNames(const std::vector<RouteStep>& r) const;
@@ -471,7 +569,7 @@ private:
     void updTakeoff(Flight& f, float h);
     double etaThreshold(const Flight& f) const;
 
-    int acquire(int kind, Flight& f);
+    int acquire(int kind, Flight& f, bool staged = false);   // staged: it waits beside the stand for its turn
     void releaseVeh(int& v);
     void sendVeh(int v, const std::vector<Vec2>& via, float finalRot);
     void updVehicle(SimVehicle& v, float h);
@@ -486,11 +584,15 @@ private:
     // The walk outside the terminal. part: 0 = between the aircraft and the terminal door, 1 = between
     // the aircraft and the bus, 2 = between the bus at the bus gate and the door.
     // open = walkers are added one by one later (count may be 0).
-    int addStream(Flight& f, bool boarding, int count, double t0, float gap, int role, int part, bool open = false);
+    int addStream(Flight& f, bool boarding, int count, double t0, float gap, int role, int part, bool open = false, int busVeh = -1);
     int streamCount(int si, bool finished) const;
     double streamEnd(int si) const;
     void killStreams(int flightId);
     void busRun(int v, const Flight& f, bool toStand);
+    void eraseVehicle(int vi);            // takes one vehicle out of the list and keeps every index right
+    bool addFleetVehicle(int kind);       // a new vehicle into a free bay; false = no bay takes it
+    void sendToDepot(int vi);             // a fuel truck: to the depot's loading bay, fill up, then home
+    double openAt_ = -1e9;                // when the airport was opened (the first arrivals come 45 minutes later)
     bool gaSetup(Flight& f, const Stand& s);
 };
 

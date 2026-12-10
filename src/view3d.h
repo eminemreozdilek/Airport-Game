@@ -33,7 +33,8 @@ public:
     // The last part of TUTORIAL 2: contracts until every stand has flights, then watching it run.
     void startTutorial() { tut = 0; tutShown = -1; }
     bool tutorialOn() const { return tut >= 0; }
-    int standsInUse() const;   // airline stands with a flight today
+    int standsInUse() const;   // airline stands with flights in the day plan of the signed contracts
+    int flightStands() const;  // airline stands with a flight today
     bool frame();  // returns true when the user wants to go back to the design map
     // Self-test screenshots: put the camera somewhere specific (cutFloorIdx >= 0 opens the cutaway).
     void debugView(Vec2 tgt, float yawRad, float pitchRad, float dist, int cutFloorIdx = -1);
@@ -67,6 +68,12 @@ private:
     void cooPage(Rectangle body, Vector2 mp, bool click);
     void cfoPage(Rectangle body, Vector2 mp, bool click);
     void hrPage(Rectangle body, Vector2 mp, bool click);
+    void fleetTab(Rectangle body, Vector2 mp);      // COO 6: buy and sell vehicles
+    void aircraftTab(Rectangle body, Vector2 mp);   // COO 7: every aircraft type and what it needs
+    void fuelTab(Rectangle body, Vector2 mp);       // CFO 3: the fuel depot
+    int offerFilter = 0;  // contracts: 0 all, 1 can be signed, 2 signed, 3 cannot come
+    int acFilter = 0;     // aircraft: 0 in service, 1 can come, 2 cannot come, 3 all
+    std::string fleetMsg, fuelMsg;
     void flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam);
     void paxPanel(float W, float H, Vector2 mp, Camera3D cam);
     // tutorial (view3d_ui.cpp)
