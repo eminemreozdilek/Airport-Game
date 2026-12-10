@@ -1,0 +1,2061 @@
+// cad.cpp - the 2D design map (old CAD look: thin neon lines on black, DOS-blue chrome,
+// side screen-menu, command line, crosshair cursor, grips on every corner).
+#include "cad.h"
+#include "ui.h"
+#include <algorithm>
+#include <cctype>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+static const float kPickPx = 8.0f;
+
+static bool isAreaTool(Tool t) {
+    return t == Tool::Taxiway || t == Tool::Apron || t == Tool::Terminal || t == Tool::FreeZone || t == Tool::VehiclePark;
+}
+
+static EntType toolEnt(Tool t) {
+    switch (t) {
+        case Tool::Runway: return EntType::Runway;
+        case Tool::Taxiway: return EntType::Taxiway;
+        case Tool::TaxiPath: return EntType::TaxiPath;
+        case Tool::Apron: return EntType::Apron;
+        case Tool::Stand: return EntType::Stand;
+        case Tool::Terminal: return EntType::Terminal;
+        case Tool::FreeZone: return EntType::FreeZone;
+        case Tool::Road: return EntType::Road;
+        case Tool::VehiclePark: return EntType::VehiclePark;
+        default: return EntType::None;
+    }
+}
+
+static const char* toolName(Tool t) { return t == Tool::Select ? "SELECT" : typeName(toolEnt(t)); }
+
+static std::string num(float v, int dec = 1) {
+    char b[32];
+    snprintf(b, sizeof b, "%.*f", dec, v);
+    return b;
+}
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static void dashLine(Vector2 a, Vector2 b, float dash, float gap, Color c, float th) {
+    float dx = b.x - a.x, dy = b.y - a.y;
+    float L = sqrtf(dx * dx + dy * dy);
+    if (L < 1) return;
+    if (L / (dash + gap) > 1500) { DrawLineEx(a, b, th, c); return; }
+    dx /= L; dy /= L;
+    for (float s = 0; s < L; s += dash + gap) {
+        float e = fminf(L, s + dash);
+        DrawLineEx({a.x + dx * s, a.y + dy * s}, {a.x + dx * e, a.y + dy * e}, th, c);
+    }
+}
+
+static void centredText(const char* s, float cx, float cy, Color c) {
+    txt(s, cx - txtW(s) * 0.5f, cy - 5.0f * U, c);
+}
+
+// ---------------------------------------------------------------- basics
+
+void CadEditor::open(Airport* airport, const std::string& path) {
+    ap = airport;
+    savePath = path;
+    sel = {};
+    pend.clear();
+    undoStack.clear();
+    redoStack.clear();
+    cmdBuf.clear();
+    editKey.clear();
+    log.clear();
+    tool = Tool::Select;
+    if (termId >= 0) snapStep = snapOuter;
+    termId = -1;
+    tutStep = -1;
+    tsel = {};
+    jetGate = -1;
+    dragging = false;
+    dirty = false;
+    needFit = true;
+    say("AIRPORT CAD ready.  F1 = help.  Pick a tool on the right or type a command (RUNWAY, TAXIWAY, APRON, STAND, TAXIPATH ...).");
+}
+
+void CadEditor::debugSelect(EntType t, int index) {
+    sel = {};
+    if (t == EntType::Runway && index < (int)ap->runways.size()) sel = {t, ap->runways[index].id};
+    else if (t == EntType::Stand && index < (int)ap->stands.size()) sel = {t, ap->stands[index].id};
+    else if (t == EntType::TaxiPath && index < (int)ap->paths.size()) sel = {t, ap->paths[index].id};
+    else if (t != EntType::None && t != EntType::Runway && t != EntType::Stand && t != EntType::TaxiPath &&
+             index < (int)ap->polys(t).size()) sel = {t, ap->polys(t)[index].id};
+}
+
+void CadEditor::debugView(Vec2 centre, float pxPerMetre) {
+    cam = centre;
+    zoom = pxPerMetre;
+    needFit = false;
+}
+
+void CadEditor::layout() {
+    float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
+    float top = 16.0f * U, sideW = 190.0f * U, cmdH = 54.0f * U;
+    topbar = {0, 0, W, top};
+    side = {W - sideW, top, sideW, H - top};
+    cmdbar = {0, H - cmdH, W - sideW, cmdH};
+    canvas = {0, top, W - sideW, H - top - cmdH};
+}
+
+Vector2 CadEditor::w2s(Vec2 w) const {
+    return {canvas.x + canvas.width * 0.5f + (w.x - cam.x) * zoom, canvas.y + canvas.height * 0.5f - (w.y - cam.y) * zoom};
+}
+
+Vec2 CadEditor::s2w(Vector2 s) const {
+    return {cam.x + (s.x - canvas.x - canvas.width * 0.5f) / zoom, cam.y - (s.y - canvas.y - canvas.height * 0.5f) / zoom};
+}
+
+void CadEditor::say(const char* fmt, ...) {
+    char buf[256];
+    va_list va;
+    va_start(va, fmt);
+    vsnprintf(buf, sizeof buf, fmt, va);
+    va_end(va);
+    log.push_back(buf);
+    if (log.size() > 50) log.erase(log.begin());
+}
+
+void CadEditor::pushUndo() {
+    undoStack.push_back(*ap);
+    if (undoStack.size() > 100) undoStack.erase(undoStack.begin());
+    redoStack.clear();
+    dirty = true;
+}
+
+void CadEditor::undo() {
+    if (undoStack.empty()) { say("Nothing to undo."); return; }
+    redoStack.push_back(*ap);
+    *ap = undoStack.back();
+    undoStack.pop_back();
+    sel = {};
+    tsel = {};
+    jetGate = -1;
+    pend.clear();
+    dirty = true;
+    say("Undo.");
+}
+
+void CadEditor::redo() {
+    if (redoStack.empty()) { say("Nothing to redo."); return; }
+    undoStack.push_back(*ap);
+    *ap = redoStack.back();
+    redoStack.pop_back();
+    sel = {};
+    tsel = {};
+    jetGate = -1;
+    pend.clear();
+    dirty = true;
+    say("Redo.");
+}
+
+void CadEditor::setTool(Tool t) {
+    if (termId >= 0) snapStep = snapOuter;
+    termId = -1;  // airport tools always leave the terminal-interior mode
+    tsel = {};
+    jetGate = -1;
+    ttool = TTool::Select;
+    if (t != Tool::Select) lastTool = t;
+    tool = t;
+    pend.clear();
+    pendStart = Anchor{};
+    if (t != Tool::Select) sel = {};
+    dragging = false;
+}
+
+void CadEditor::zoomExtents() {
+    Vec2 mn, mx;
+    if (!ap->bounds(mn, mx)) {
+        cam = {0, 0};
+        zoom = canvas.width / 4000.0f;
+        return;
+    }
+    cam = (mn + mx) * 0.5f;
+    float w = fmaxf(mx.x - mn.x, 100.0f), h = fmaxf(mx.y - mn.y, 100.0f);
+    zoom = fminf(canvas.width / (w * 1.15f), canvas.height / (h * 1.15f));
+}
+
+std::string CadEditor::newName(EntType t) const {
+    if (t == EntType::Apron) {
+        for (char c = 'A'; c <= 'Z'; c++) {
+            std::string n(1, c);
+            if (!ap->nameUsed(n)) return n;
+        }
+    }
+    const char* prefix = t == EntType::Taxiway ? "TWY" : t == EntType::Terminal ? "T" : t == EntType::TaxiPath ? "TP"
+                       : t == EntType::Apron ? "AP" : t == EntType::Stand ? "S" : t == EntType::Road ? "RD"
+                       : t == EntType::VehiclePark ? "VP" : "FZ";
+    for (int i = 1;; i++) {
+        std::string n = prefix + std::to_string(i);
+        if (!ap->nameUsed(n)) return n;
+    }
+}
+
+void CadEditor::doSave() {
+    if (ap->save(savePath)) { dirty = false; say("Saved: %s", savePath.c_str()); }
+    else say("ERROR: could not write %s", savePath.c_str());
+}
+
+void CadEditor::doLoad() {
+    Airport tmp;
+    if (!tmp.load(savePath)) { say("No saved airport found at %s", savePath.c_str()); return; }
+    pushUndo();
+    *ap = tmp;
+    sel = {};
+    pend.clear();
+    dirty = false;
+    zoomExtents();
+    say("Loaded: %s", savePath.c_str());
+}
+
+// ---------------------------------------------------------------- snapping / picking
+
+Snap CadEditor::snapPoint(Vec2 raw, bool pathMode, const Vec2* orthoBase, Sel ex) const {
+    Snap s;
+    s.p = raw;
+    float tol = kPickPx * 1.5f * U / zoom;
+    auto skip = [&](EntType t, int id) { return ex.type == t && ex.id == id; };
+
+    // Direction constraint from the previous point: the extension / perpendicular of the
+    // previous segment (tracking) or a global 90 / 45 degree angle lock.
+    bool hasDir = false;
+    Vec2 cdir;
+    int ckind = 0;
+    if (orthoBase) {
+        Vec2 d = raw - *orthoBase;
+        float L = len(d);
+        if (L > 1e-3f) {
+            if (trackOn)
+                for (auto& td : trackDirs)
+                    if (fabsf(dot(d, td)) / L > 0.9925f) { cdir = td; hasDir = true; ckind = 8; break; }
+            if (!hasDir && angleStep > 0) {
+                float st = rad((float)angleStep);
+                float a = roundf(atan2f(d.y, d.x) / st) * st;
+                cdir = {cosf(a), sinf(a)};
+                hasDir = true;
+                ckind = 7;
+            }
+        }
+    }
+    // Distance from the cursor to segment ab. With a direction constraint the candidate is
+    // where the constrained line crosses ab, so the angle is kept while attaching.
+    bool viaDir = false;
+    auto onSeg = [&](Vec2 a, Vec2 b, float& t) -> float {
+        viaDir = false;
+        if (hasDir) {
+            Vec2 e = b - a;
+            float den = cross(e, cdir);
+            if (fabsf(den) > 1e-4f * len(e)) {
+                float tt = cross(*orthoBase - a, cdir) / den;
+                if (tt >= 0 && tt <= 1) {
+                    float d = dist(raw, a + e * tt);
+                    if (d < tol * 2.0f) { t = tt; viaDir = true; return d * 0.5f; }
+                }
+            }
+        }
+        return distPointSeg(raw, a, b, &t);
+    };
+
+    if (pathMode) {
+        // Anchor targets, strongest first: stand entrances, path nodes, runway heads, along a path, runway centreline.
+        float best = tol;
+        for (auto& st : ap->stands) {
+            float d = dist(raw, st.entrance());
+            if (d < best) { best = d; s.p = st.entrance(); s.kind = 4; s.anchor = {AnchorType::StandEntry, st.id, 0, 0}; }
+        }
+        if (s.kind) return s;
+        for (auto& p : ap->paths) {
+            if (skip(EntType::TaxiPath, p.id)) continue;
+            int n = (int)p.pts.size();
+            for (int i = 0; i < n; i++) {
+                float d = dist(raw, p.pts[i]);
+                if (d < best) {
+                    best = d; s.p = p.pts[i]; s.kind = 5;
+                    s.anchor = {AnchorType::PathJoin, p.id, std::min(i, n - 2), i == n - 1 ? 1.0f : 0.0f};
+                }
+            }
+        }
+        if (s.kind) return s;
+        for (auto& r : ap->runways) {
+            if (dist(raw, r.a) < best) { best = dist(raw, r.a); s.p = r.a; s.kind = 3; s.anchor = {AnchorType::RunwayCL, r.id, 0, 0.0f}; }
+            if (dist(raw, r.b) < best) { best = dist(raw, r.b); s.p = r.b; s.kind = 3; s.anchor = {AnchorType::RunwayCL, r.id, 0, 1.0f}; }
+        }
+        if (s.kind) return s;
+        for (auto& p : ap->paths) {
+            if (skip(EntType::TaxiPath, p.id)) continue;
+            for (int i = 0; i + 1 < (int)p.pts.size(); i++) {
+                float t = 0;
+                float d = onSeg(p.pts[i], p.pts[i + 1], t);
+                if (d < best) { best = d; s.p = lerp(p.pts[i], p.pts[i + 1], t); s.kind = 6; s.anchor = {AnchorType::PathJoin, p.id, i, t}; }
+            }
+        }
+        if (s.kind) return s;
+        for (auto& r : ap->runways) {
+            float t = 0;
+            float d = onSeg(r.a, r.b, t);
+            if (d < best) {
+                float L = r.length();
+                if (snapOn && !viaDir && L > 1) t = clampf(roundf(t * L / snapStep) * snapStep / L, 0, 1);
+                best = d; s.p = lerp(r.a, r.b, t); s.kind = 3; s.anchor = {AnchorType::RunwayCL, r.id, 0, t};
+            }
+        }
+        if (s.kind) return s;
+    }
+
+    if (osnapOn) {
+        float best = kPickPx * U / zoom;
+        auto cand = [&](Vec2 p) {
+            float d = dist(raw, p);
+            if (d < best) { best = d; s.p = p; s.kind = 2; }
+        };
+        for (auto& r : ap->runways) {
+            if (skip(EntType::Runway, r.id)) continue;
+            Vec2 c[4];
+            r.corners(c);
+            for (auto& p : c) cand(p);
+            cand(r.a); cand(r.b);
+        }
+        for (auto t : {EntType::Taxiway, EntType::Apron, EntType::Terminal, EntType::FreeZone, EntType::VehiclePark})
+            for (auto& a : ap->polys(t)) {
+                if (skip(t, a.id)) continue;
+                for (auto& p : a.pts) cand(p);
+            }
+        for (auto& p : ap->roads) {
+            if (skip(EntType::Road, p.id)) continue;
+            for (auto& q : p.pts) cand(q);
+        }
+        for (auto& st : ap->stands) {
+            if (skip(EntType::Stand, st.id)) continue;
+            Vec2 c[4];
+            st.corners(c);
+            for (auto& p : c) cand(p);
+            cand(st.entrance());
+        }
+        for (auto& p : ap->paths) {
+            if (skip(EntType::TaxiPath, p.id)) continue;
+            for (auto& q : p.pts) cand(q);
+        }
+        if (const Floor* fl = curFloor()) {  // terminal-interior mode: zone and wall corners
+            for (auto& z : fl->zones) {
+                if (ex.type == EntType::None && ex.id == z.id) continue;
+                for (auto& q : z.pts) cand(q);
+            }
+            for (auto& w : fl->walls) {
+                if (ex.type == EntType::None && ex.id == w.id) continue;
+                for (auto& q : w.pts) cand(q);
+            }
+        }
+        if (s.kind) return s;
+    }
+
+    Vec2 p = raw;
+    if (hasDir) {
+        float sl = dot(raw - *orthoBase, cdir);
+        if (snapOn) sl = roundf(sl / snapStep) * snapStep;
+        p = *orthoBase + cdir * sl;
+        s.kind = ckind;
+    } else if (snapOn) {
+        p.x = roundf(p.x / snapStep) * snapStep;
+        p.y = roundf(p.y / snapStep) * snapStep;
+        s.kind = 1;
+    }
+    s.p = p;
+    return s;
+}
+
+Sel CadEditor::pick(Vec2 w) const {
+    float tol = kPickPx * U / zoom;
+    if (visible(EntType::Stand))
+        for (auto& s : ap->stands) {
+            Vec2 d = w - s.pos;
+            if (fabsf(dot(d, s.nose())) <= s.length * 0.5f + tol && fabsf(dot(d, s.side())) <= s.width * 0.5f + tol)
+                return {EntType::Stand, s.id};
+        }
+    if (visible(EntType::TaxiPath))
+        for (auto& p : ap->paths)
+            for (size_t i = 0; i + 1 < p.pts.size(); i++)
+                if (distPointSeg(w, p.pts[i], p.pts[i + 1]) <= tol * 1.2f) return {EntType::TaxiPath, p.id};
+    if (visible(EntType::Runway))
+        for (auto& r : ap->runways) {
+            Vec2 d = r.dir();
+            float u = dot(w - r.a, d), v = dot(w - r.a, perp(d));
+            if (u >= -tol && u <= r.length() + tol && fabsf(v) <= r.width * 0.5f + tol) return {EntType::Runway, r.id};
+        }
+    if (visible(EntType::Road))
+        for (auto& p : ap->roads)
+            for (size_t i = 0; i + 1 < p.pts.size(); i++)
+                if (distPointSeg(w, p.pts[i], p.pts[i + 1]) <= tol * 1.2f) return {EntType::Road, p.id};
+    for (auto t : {EntType::VehiclePark, EntType::Terminal, EntType::Taxiway, EntType::Apron, EntType::FreeZone}) {
+        if (!visible(t)) continue;
+        for (auto& a : ap->polys(t)) {
+            if (pointInPoly(w, a.pts)) return {t, a.id};
+            size_t n = a.pts.size();
+            for (size_t i = 0; i < n; i++)
+                if (distPointSeg(w, a.pts[i], a.pts[(i + 1) % n]) <= tol) return {t, a.id};
+        }
+    }
+    return {};
+}
+
+void CadEditor::buildGrips() {
+    grips.clear();
+    if (termId >= 0) { termBuildGrips(); return; }
+    if (!sel.valid()) return;
+    switch (sel.type) {
+        case EntType::Runway: {
+            const Runway* r = ap->findRunway(sel.id);
+            if (!r) { sel = {}; break; }
+            grips.push_back({r->a, G_VERTEX, 0});
+            grips.push_back({r->b, G_VERTEX, 1});
+            grips.push_back({(r->a + r->b) * 0.5f + perp(r->dir()) * (r->width * 0.5f), G_WIDTH, 0});
+            break;
+        }
+        case EntType::Stand: {
+            const Stand* s = ap->findStand(sel.id);
+            if (!s) { sel = {}; break; }
+            grips.push_back({s->pos + s->nose() * (s->length * 0.5f + 16.0f * U / zoom), G_ROTATE, 0});
+            grips.push_back({s->pos + s->nose() * (s->length * 0.5f), G_LENGTH, 0});
+            grips.push_back({s->pos + s->side() * (s->width * 0.5f), G_WIDTH, 0});
+            break;
+        }
+        case EntType::Road:
+        case EntType::TaxiPath: {
+            const TaxiPath* p = sel.type == EntType::Road ? ap->findRoad(sel.id) : ap->findPath(sel.id);
+            if (!p) { sel = {}; break; }
+            for (int i = 0; i < (int)p->pts.size(); i++) grips.push_back({p->pts[i], G_VERTEX, i});
+            for (int i = 0; i + 1 < (int)p->pts.size(); i++) grips.push_back({(p->pts[i] + p->pts[i + 1]) * 0.5f, G_MID, i});
+            break;
+        }
+        default: {
+            const PolyArea* a = ap->findPoly(sel.type, sel.id);
+            if (!a) { sel = {}; break; }
+            int n = (int)a->pts.size();
+            for (int i = 0; i < n; i++) grips.push_back({a->pts[i], G_VERTEX, i});
+            for (int i = 0; i < n; i++) grips.push_back({(a->pts[i] + a->pts[(i + 1) % n]) * 0.5f, G_MID, i});
+            break;
+        }
+    }
+}
+
+int CadEditor::gripAt(Vector2 px) const {
+    int best = -1;
+    float bd = kPickPx * U;
+    for (int i = 0; i < (int)grips.size(); i++) {
+        Vector2 g = w2s(grips[i].pos);
+        float d = fmaxf(fabsf(g.x - px.x), fabsf(g.y - px.y));
+        if (grips[i].kind != G_VERTEX) d += 0.5f;  // corners win ties
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+float CadEditor::standRotFromMouse(Vec2 centre) const {
+    Vec2 d = mouseWorld - centre;
+    if (len(d) < 0.5f) return lastStandRot;
+    float a = atan2f(d.y, d.x);
+    if (snapOn) a = roundf(a / rad(5)) * rad(5);
+    return a;
+}
+
+void CadEditor::applyDrag(Vec2 w) {
+    if (termId >= 0) { termApplyDrag(w); return; }
+    *ap = dragBase;
+    Vec2 d = w - dragStart;
+    if (snapOn) { d.x = roundf(d.x / snapStep) * snapStep; d.y = roundf(d.y / snapStep) * snapStep; }
+    int gi = dragGrip.index;
+
+    switch (sel.type) {
+        case EntType::Runway: {
+            Runway* r = ap->findRunway(sel.id);
+            if (!r) break;
+            if (dragGrip.kind == G_VERTEX) {
+                Vec2& head = gi == 0 ? r->a : r->b;
+                Vec2 other = gi == 0 ? r->b : r->a;
+                Vec2 p = snapPoint(w, false, &other, sel).p;
+                if (dist(p, other) >= 20) head = p;
+            } else if (dragGrip.kind == G_WIDTH) {
+                float v = fabsf(dot(w - r->a, perp(r->dir())));
+                r->width = clampf(roundf(v * 2), 10, 120);
+            } else {
+                r->a += d; r->b += d;
+            }
+            break;
+        }
+        case EntType::Stand: {
+            Stand* s = ap->findStand(sel.id);
+            if (!s) break;
+            if (dragGrip.kind == G_ROTATE) s->rot = standRotFromMouse(s->pos);
+            else if (dragGrip.kind == G_WIDTH) s->width = clampf(roundf(fabsf(dot(w - s->pos, s->side())) * 2), 10, 120);
+            else if (dragGrip.kind == G_LENGTH) s->length = clampf(roundf(fabsf(dot(w - s->pos, s->nose())) * 2), 10, 120);
+            else s->pos += d;
+            break;
+        }
+        case EntType::Road: {  // service road: plain polyline, no anchors
+            TaxiPath* p = ap->findRoad(sel.id);
+            if (!p) break;
+            int n = (int)p->pts.size();
+            if (dragGrip.kind == G_MID) p->pts.insert(p->pts.begin() + gi + 1, snapPoint(w, false, nullptr, sel).p);
+            else if (dragGrip.kind == G_VERTEX && gi >= 0 && gi < n) p->pts[gi] = snapPoint(w, false, nullptr, sel).p;
+            else if (dragGrip.kind == G_MOVE) for (auto& q : p->pts) q += d;
+            break;
+        }
+        case EntType::TaxiPath: {
+            TaxiPath* p = ap->findPath(sel.id);
+            if (!p) break;
+            int n = (int)p->pts.size();
+            if (dragGrip.kind == G_MID) {
+                p->pts.insert(p->pts.begin() + gi + 1, snapPoint(w, false, nullptr, sel).p);
+            } else if (dragGrip.kind == G_VERTEX && gi >= 0 && gi < n) {
+                if (gi == 0 || gi == n - 1) {
+                    Snap sn = snapPoint(w, true, nullptr, sel);
+                    p->pts[gi] = sn.p;
+                    (gi == 0 ? p->start : p->end) = sn.anchor;
+                } else {
+                    p->pts[gi] = snapPoint(w, false, nullptr, sel).p;
+                }
+            }
+            break;
+        }
+        default: {
+            PolyArea* a = ap->findPoly(sel.type, sel.id);
+            if (!a) break;
+            int n = (int)a->pts.size();
+            if (dragGrip.kind == G_VERTEX && gi >= 0 && gi < n) a->pts[gi] = snapPoint(w, false, nullptr, sel).p;
+            else if (dragGrip.kind == G_MID) a->pts.insert(a->pts.begin() + gi + 1, snapPoint(w, false, nullptr, sel).p);
+            else if (dragGrip.kind == G_MOVE) {
+                for (auto& q : a->pts) q += d;
+                if (sel.type == EntType::Apron)
+                    for (auto& s : ap->stands) if (s.apronId == a->id) s.pos += d;
+                if (sel.type == EntType::Terminal) shiftTerminalContents(*a, d);
+            }
+            break;
+        }
+    }
+    ap->normalizeJoins();  // a path end dropped onto the middle of another path splits it
+}
+
+// ---------------------------------------------------------------- creating things
+
+void CadEditor::createArea(std::vector<Vec2> pts) {
+    EntType t = toolEnt(tool);
+    if (pts.size() < 3 || fabsf(polyArea(pts)) < 1.0f) { say("Shape is too small - ignored."); pend.clear(); return; }
+    pushUndo();
+    PolyArea a;
+    a.id = ap->newId();
+    a.name = newName(t);
+    a.pts = std::move(pts);
+    a.height = 15;
+    if (t == EntType::VehiclePark) a.kind = vparkKind;
+    float area = fabsf(polyArea(a.pts));
+    ap->polys(t).push_back(a);
+    ap->resolve();
+    say("%s %s created: %d corners, %.0f m2.", typeName(t), a.name.c_str(), (int)a.pts.size(), area);
+    if (t == EntType::VehiclePark) say("Parking for: %s. Change KIND in the properties panel (G = GSE, F = fuel trucks, B = buses).", vparkName(a.kind));
+    if (t == EntType::Terminal) say("This is the outside boundary. Select it and click EDIT FLOORS / INTERIOR to design the inside.");
+    pend.clear();
+}
+
+void CadEditor::createStand(Vec2 centre, float rot) {
+    int apron = ap->apronAt(centre);
+    if (apron < 0) { say("A stand (parking area) must be placed inside an apron."); pend.clear(); return; }
+    pushUndo();
+    Stand s;
+    s.id = ap->newId();
+    s.pos = centre;
+    s.rot = rot;
+    s.code = standCode;
+    standSizeForCode(standCode, s.width, s.length);
+    const PolyArea* a = ap->findPoly(EntType::Apron, apron);
+    for (int i = 1;; i++) {
+        s.name = (a ? a->name : std::string("S")) + std::to_string(i);
+        if (!ap->nameUsed(s.name)) break;
+    }
+    ap->stands.push_back(s);
+    ap->resolve();
+    lastStandRot = rot;
+    say("STAND %s created: code %c, %.0f x %.0f m, heading %.0f. Entrance is at the tail edge.", s.name.c_str(), s.code,
+        s.width, s.length, s.heading());
+    pend.clear();
+}
+
+void CadEditor::finishPath(const Anchor& endAnchor) {
+    if (pend.size() < 2) { say("A taxi path needs at least 2 points."); pend.clear(); return; }
+    pushUndo();
+    TaxiPath p;
+    p.id = ap->newId();
+    p.name = newName(EntType::TaxiPath);
+    p.pts = pend;
+    p.width = pathWidth;
+    p.start = pendStart;
+    p.end = endAnchor;
+    size_t before = ap->paths.size();
+    ap->paths.push_back(p);
+    ap->normalizeJoins();  // joining the middle of an existing path splits that path at the junction
+    if (const TaxiPath* np = ap->findPath(p.id))
+        say("TAXIPATH %s created: %.0f m, width %.0f m.  START: %s   END: %s", np->name.c_str(), np->length(), np->width,
+            ap->endDesc(*np, true).c_str(), ap->endDesc(*np, false).c_str());
+    if (ap->paths.size() > before + 1) say("Existing path split at the junction (%d new section(s)).", (int)(ap->paths.size() - before - 1));
+    pend.clear();
+    pendStart = Anchor{};
+}
+
+void CadEditor::onCanvasClick(const Snap& s) {
+    switch (tool) {
+        case Tool::Runway: {
+            if (pend.empty()) { pend.push_back(s.p); break; }
+            if (dist(pend[0], s.p) < 20) { say("Runway is too short (min 20 m)."); break; }
+            pushUndo();
+            Runway r;
+            r.id = ap->newId();
+            r.a = pend[0];
+            r.b = s.p;
+            r.width = rwyWidth;
+            ap->runways.push_back(r);
+            ap->resolve();
+            const Runway* nr = ap->findRunway(r.id);
+            say("RUNWAY %s created: %.0f x %.0f m, heading %.1f.", nr->name.c_str(), nr->length(), nr->width, nr->heading());
+            pend.clear();
+            break;
+        }
+        case Tool::Road:
+            if (pend.empty() || dist(pend.back(), s.p) > 0.5f) pend.push_back(s.p);
+            break;
+        case Tool::Taxiway:
+        case Tool::Apron:
+        case Tool::Terminal:
+        case Tool::VehiclePark:
+        case Tool::FreeZone: {
+            if (rectMode) {
+                if (pend.size() < 2) {
+                    if (pend.size() == 1 && dist(pend[0], s.p) < 1) break;
+                    pend.push_back(s.p);
+                } else {
+                    Vec2 a = pend[0], b = pend[1];
+                    Vec2 n = perp(normalize(b - a));
+                    float d = dot(s.p - a, n);
+                    createArea({a, b, b + n * d, a + n * d});
+                }
+            } else {
+                if (pend.size() >= 3 && dist(pend[0], s.p) * zoom < kPickPx * U) createArea(pend);
+                else if (pend.empty() || dist(pend.back(), s.p) > 0.5f) pend.push_back(s.p);
+            }
+            break;
+        }
+        case Tool::Stand: {
+            if (pend.empty()) {
+                if (ap->apronAt(s.p) < 0) { say("A stand (parking area) must be placed inside an apron."); break; }
+                pend.push_back(s.p);
+            } else {
+                createStand(pend[0], standRotFromMouse(pend[0]));
+            }
+            break;
+        }
+        case Tool::TaxiPath: {
+            if (pend.empty()) {
+                pend.push_back(s.p);
+                pendStart = s.anchor;
+                say("Start: %s", ap->anchorDesc(s.anchor).c_str());
+            } else {
+                if (dist(pend.back(), s.p) < 0.5f) break;
+                pend.push_back(s.p);
+                if (s.anchor.type != AnchorType::Free) finishPath(s.anchor);  // reached a node: the path is complete
+            }
+            break;
+        }
+        default: break;
+    }
+}
+
+void CadEditor::onEnter() {
+    if (termId >= 0) { termEnter(); return; }
+    if (isAreaTool(tool) && !rectMode && pend.size() >= 3) { createArea(pend); return; }
+    if (tool == Tool::TaxiPath && pend.size() >= 2) { finishPath(Anchor{}); return; }
+    if (tool == Tool::Road && pend.size() >= 2) {
+        pushUndo();
+        TaxiPath r;
+        r.id = ap->newId();
+        r.name = newName(EntType::Road);
+        r.pts = pend;
+        r.width = roadWidth;
+        ap->roads.push_back(r);
+        say("SERVICE ROAD %s created: %.0f m, width %.0f m.", r.name.c_str(), r.length(), r.width);
+        pend.clear();
+        return;
+    }
+    if (!pend.empty()) { pend.clear(); say("*Cancel*"); return; }
+    if (tool == Tool::Select && lastTool != Tool::Select) { setTool(lastTool); say("%s", toolName(tool)); }
+}
+
+void CadEditor::onCancel() {
+    if (!cmdBuf.empty()) { cmdBuf.clear(); return; }
+    if (termId >= 0) { termCancel(); return; }
+    if (!pend.empty()) { pend.clear(); say("*Cancel*"); return; }
+    if (tool != Tool::Select) { setTool(Tool::Select); return; }
+    sel = {};
+}
+
+void CadEditor::onNumber(float v) {
+    if (tool == Tool::Runway) { rwyWidth = clampf(v, 10, 120); say("Runway width = %.0f m", rwyWidth); }
+    else if (tool == Tool::TaxiPath) { pathWidth = clampf(v, 5, 80); say("Taxi path width = %.0f m", pathWidth); }
+    else if (tool == Tool::Road) { roadWidth = clampf(v, 3, 30); say("Service road width = %.0f m", roadWidth); }
+    else if (tool == Tool::Stand && pend.size() == 1) createStand(pend[0], rad(90.0f - v));
+    else if (isAreaTool(tool) && rectMode && pend.size() == 2) {
+        Vec2 a = pend[0], b = pend[1];
+        Vec2 n = perp(normalize(b - a));
+        float sgn = dot(mouseWorld - a, n) >= 0 ? 1.0f : -1.0f;
+        createArea({a, b, b + n * (v * sgn), a + n * (v * sgn)});
+    } else say("A number is not expected here.");
+}
+
+void CadEditor::deleteSelection() {
+    if (termId >= 0) { termDelete(); return; }
+    if (!sel.valid()) { say("Nothing selected."); return; }
+    if (hotGrip >= 0 && hotGrip < (int)grips.size() && grips[hotGrip].kind == G_VERTEX) {
+        int i = grips[hotGrip].index;
+        if (sel.type == EntType::Road) {
+            TaxiPath* p = ap->findRoad(sel.id);
+            if (p && p->pts.size() > 2) {
+                pushUndo();
+                p->pts.erase(p->pts.begin() + i);
+                say("Vertex removed.");
+                return;
+            }
+        } else if (sel.type == EntType::TaxiPath) {
+            TaxiPath* p = ap->findPath(sel.id);
+            if (p && p->pts.size() > 2) {
+                pushUndo();
+                if (i == 0) p->start = Anchor{};
+                if (i == (int)p->pts.size() - 1) p->end = Anchor{};
+                p->pts.erase(p->pts.begin() + i);
+                ap->resolve();
+                say("Vertex removed.");
+                return;
+            }
+        } else if (sel.type != EntType::Runway && sel.type != EntType::Stand) {
+            PolyArea* a = ap->findPoly(sel.type, sel.id);
+            if (a && a->pts.size() > 3) {
+                pushUndo();
+                a->pts.erase(a->pts.begin() + i);
+                ap->resolve();
+                say("Corner removed.");
+                return;
+            }
+        }
+    }
+    pushUndo();
+    say("%s erased.", typeName(sel.type));
+    ap->erase(sel.type, sel.id);
+    sel = {};
+}
+
+void CadEditor::execCommand(std::string s) {
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+    if (s.empty()) return;
+    say("> %s", s.c_str());
+
+    // coordinate input:  x,y   or   @dx,dy (relative to the last point)
+    if (s.find(',') != std::string::npos) {
+        bool rel = s[0] == '@';
+        float x, y;
+        if (sscanf(s.c_str() + (rel ? 1 : 0), "%f,%f", &x, &y) != 2) { say("Bad coordinate. Use x,y or @dx,dy"); return; }
+        Snap sn;
+        sn.p = {x, y};
+        if (rel && !pend.empty()) sn.p = pend.back() + sn.p;
+        if (termId >= 0) {
+            if (ttool == TTool::Select) say("No point expected. Pick a terminal tool first.");
+            else termClick(sn);
+            return;
+        }
+        if (tool == Tool::Select) { say("No point expected. Start a draw command first."); return; }
+        if (tool == Tool::TaxiPath) {
+            Snap a = snapPoint(sn.p, true, nullptr, {});
+            if (a.anchor.type != AnchorType::Free) sn = a;
+        }
+        onCanvasClick(sn);
+        return;
+    }
+
+    std::string cmd = s, arg;
+    size_t sp = s.find(' ');
+    if (sp != std::string::npos) { cmd = s.substr(0, sp); arg = s.substr(sp + 1); }
+    if (termId >= 0 && termCommand(cmd, arg)) return;
+
+    char* end = nullptr;
+    float v = strtof(s.c_str(), &end);
+    if (end && *end == 0) { onNumber(v); return; }
+    auto is = [&](std::initializer_list<const char*> names) {
+        for (auto n : names) if (cmd == n) return true;
+        return false;
+    };
+
+    if (is({"SELECT", "S"})) setTool(Tool::Select);
+    else if (is({"RUNWAY", "RW"})) setTool(Tool::Runway);
+    else if (is({"TAXIWAY", "TW"})) setTool(Tool::Taxiway);
+    else if (is({"TAXIPATH", "TP"})) setTool(Tool::TaxiPath);
+    else if (is({"APRON", "AP"})) setTool(Tool::Apron);
+    else if (is({"STAND", "ST"})) setTool(Tool::Stand);
+    else if (is({"TERMINAL", "TE"})) setTool(Tool::Terminal);
+    else if (is({"FREEZONE", "FZ"})) setTool(Tool::FreeZone);
+    else if (is({"ROAD", "RD"})) setTool(Tool::Road);
+    else if (is({"VPARK", "VP", "PARKING"})) {
+        setTool(Tool::VehiclePark);
+        char c = arg.empty() ? 0 : arg[0];
+        if (c == 'F') vparkKind = VP_FUEL; else if (c == 'B') vparkKind = VP_BUS; else if (c == 'G') vparkKind = VP_GSE;
+        say("VEHICLE PARK for %s  (VPARK G / F / B picks GSE, fuel trucks or buses).", vparkName(vparkKind));
+    }
+    else if (is({"GUIDE"})) guideOn = !guideOn;
+    else if (is({"TUTORIAL", "TUT"})) {
+        if (tutStep >= 0) { tutStep = -1; say("Tutorial closed."); }
+        else startTutorial();
+    }
+    else if (is({"DIR", "DIRECTION", "ONEWAY"})) {
+        TaxiPath* p = sel.type == EntType::TaxiPath ? ap->findPath(sel.id) : nullptr;
+        if (!p) say("Select a taxi path first, then DIR [B = both ways, F = start->end, R = end->start].");
+        else {
+            char c = arg.empty() ? 0 : arg[0];
+            pushUndo();
+            p->dir = c == 'B' ? 0 : c == 'F' ? 1 : c == 'R' ? 2 : (p->dir + 1) % 3;
+            say("TAXIPATH %s: %s.", p->name.c_str(), p->dir == 0 ? "both ways allowed" : p->dir == 1 ? "one-way, start -> end" : "one-way, end -> start");
+        }
+    }
+    else if (is({"RECT", "R"})) { rectMode = true; pend.clear(); say("Shape mode: 3-point rectangle."); }
+    else if (is({"POLY", "POLYGON", "P"})) { rectMode = false; pend.clear(); say("Shape mode: polygon."); }
+    else if (is({"CLOSE", "C"})) onEnter();
+    else if (is({"UNDO", "U"})) undo();
+    else if (is({"REDO"})) redo();
+    else if (is({"ERASE", "E", "DELETE", "DEL"})) deleteSelection();
+    else if (is({"GRID"})) gridOn = !gridOn;
+    else if (is({"ORTHO"})) { angleStep = angleStep == 90 ? 0 : 90; say("Angle lock: %s", angleStep ? "90 deg" : "off"); }
+    else if (is({"ANGLE", "POLAR"})) {
+        int a = atoi(arg.c_str());
+        if (arg.empty()) angleStep = angleStep == 0 ? 90 : angleStep == 90 ? 45 : 0;
+        else if (a == 0 || a == 45 || a == 90) angleStep = a;
+        else { say("Usage: ANGLE <0|45|90>"); return; }
+        say("Angle lock: %s", angleStep == 0 ? "off" : angleStep == 45 ? "0 / 45 / 90 deg" : "0 / 90 deg");
+    }
+    else if (is({"TRACK", "EXTEND"})) { trackOn = !trackOn; say("Extension tracking %s", trackOn ? "on" : "off"); }
+    else if (is({"FLOORS", "TERMEDIT", "INTERIOR"})) {
+        if (sel.type == EntType::Terminal) enterTerminal(sel.id);
+        else if (ap->terminals.size() == 1) enterTerminal(ap->terminals[0].id);
+        else say("Select a terminal first.");
+    }
+    else if (is({"OSNAP"})) osnapOn = !osnapOn;
+    else if (is({"SNAP"})) {
+        if (!arg.empty() && atof(arg.c_str()) > 0) { snapStep = clampf((float)atof(arg.c_str()), 0.1f, 500); snapOn = true; say("Snap step = %.1f m", snapStep); }
+        else snapOn = !snapOn;
+    } else if (is({"WIDTH", "W"})) {
+        float w = (float)atof(arg.c_str());
+        if (w <= 0) say("Usage: WIDTH <metres>");
+        else if (tool == Tool::Runway || tool == Tool::TaxiPath) onNumber(w);
+        else if (sel.type == EntType::Runway) { pushUndo(); ap->findRunway(sel.id)->width = clampf(w, 10, 120); }
+        else if (sel.type == EntType::TaxiPath) { pushUndo(); ap->findPath(sel.id)->width = clampf(w, 5, 80); }
+        else say("Select a runway or taxi path first.");
+    } else if (is({"CODE"})) {
+        char c = arg.empty() ? 0 : arg[0];
+        if (c >= 'A' && c <= 'F') { standCode = c; say("Stand code = %c", c); }
+        else say("Usage: CODE <A..F>");
+    } else if (is({"ZOOM", "Z", "ZE"})) zoomExtents();
+    else if (is({"SAVE"})) doSave();
+    else if (is({"LOAD", "OPEN"})) doLoad();
+    else if (is({"NEW"})) { pushUndo(); std::string n = ap->name; *ap = Airport(); ap->name = n; sel = {}; pend.clear(); say("Drawing cleared (UNDO restores it)."); }
+    else if (is({"3D", "VIEW3D", "VIEW"})) result = Result::View3D;
+    else if (is({"MENU", "QUIT", "EXIT"})) result = Result::Menu;
+    else if (is({"HELP", "?"})) helpOn = true;
+    else say("Unknown command \"%s\".  F1 = help.", cmd.c_str());
+}
+
+std::string CadEditor::promptText() const {
+    if (termId >= 0) return termPrompt();
+    switch (tool) {
+        case Tool::Runway:
+            return pend.empty() ? TextFormat("RUNWAY  Specify first head point or type width <%.0f>:", rwyWidth)
+                                : "RUNWAY  Specify second head point:";
+        case Tool::Road:
+            return pend.empty() ? TextFormat("SERVICE ROAD  First point or type width <%.0f>:", roadWidth)
+                                : "SERVICE ROAD  Next point  [Enter / right-click = finish]:";
+        case Tool::Taxiway:
+        case Tool::Apron:
+        case Tool::Terminal:
+        case Tool::VehiclePark:
+        case Tool::FreeZone: {
+            const char* n = toolName(tool);
+            if (rectMode) {
+                if (pend.empty()) return TextFormat("%s (RECT)  First corner  [type POLY for polygon]:", n);
+                if (pend.size() == 1) return TextFormat("%s (RECT)  Second corner (sets edge direction):", n);
+                return TextFormat("%s (RECT)  Third point or type width:", n);
+            }
+            if (pend.size() < 3) return TextFormat("%s (POLY)  Specify corner %d  [type RECT for rectangle]:", n, (int)pend.size() + 1);
+            return TextFormat("%s (POLY)  Next corner  [Enter / right-click = close, Backspace = remove last]:", n);
+        }
+        case Tool::Stand:
+            return pend.empty() ? TextFormat("STAND  Specify centre inside an apron  [CODE <%c>]:", standCode)
+                                : "STAND  Specify nose direction or type heading (deg):";
+        case Tool::TaxiPath:
+            if (pend.empty()) return TextFormat("TAXIPATH  Start point - snap to runway centreline, stand entrance or a path  [width <%.0f>]:", pathWidth);
+            return "TAXIPATH  Next point  [snap to an anchor = finish, Enter = end open]:";
+        default: return "Command:";
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+void CadEditor::handleKeyboard() {
+    bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    bool editing = !editKey.empty();
+    bool spaceEnter = false;
+    int ch;
+    while ((ch = GetCharPressed()) > 0) {
+        if (ctrl || helpOn || ch < 32 || ch > 126) continue;
+        if (editing) { if (editBuf.size() < 24) editBuf += (char)ch; }
+        else if (ch == ' ' && cmdBuf.empty()) spaceEnter = true;
+        // R turns the terminal object being placed or selected (Shift = fine steps); otherwise it is a letter
+        else if ((ch == 'r' || ch == 'R') && cmdBuf.empty() && termId >= 0 &&
+                 termRotate(IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT) ? rad(15) : kPi * 0.5f)) {}
+        else if (cmdBuf.size() < 60) cmdBuf += (char)toupper(ch);
+    }
+    if (IsKeyPressed(KEY_F1)) helpOn = !helpOn;
+    if (helpOn) {
+        if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_ENTER)) helpOn = false;
+        return;
+    }
+    if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
+        if (editing) { if (!editBuf.empty()) editBuf.pop_back(); }
+        else if (!cmdBuf.empty()) cmdBuf.pop_back();
+        else if (!pend.empty()) { pend.pop_back(); say("Last point removed."); }
+    }
+    bool enter = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
+    if (editing) {
+        if (enter || IsKeyPressed(KEY_TAB)) editCommit = true;
+        if (IsKeyPressed(KEY_ESCAPE)) editKey.clear();
+        return;
+    }
+    if (enter || spaceEnter) {
+        if (!cmdBuf.empty()) { std::string c = cmdBuf; cmdBuf.clear(); execCommand(c); }
+        else onEnter();
+    }
+    if (IsKeyPressed(KEY_ESCAPE)) onCancel();
+    if (IsKeyPressed(KEY_DELETE)) deleteSelection();
+    if (IsKeyPressed(KEY_F3)) { osnapOn = !osnapOn; say("Osnap %s", osnapOn ? "on" : "off"); }
+    if (IsKeyPressed(KEY_F7)) { gridOn = !gridOn; say("Grid %s", gridOn ? "on" : "off"); }
+    if (IsKeyPressed(KEY_F8)) {
+        angleStep = angleStep == 0 ? 90 : angleStep == 90 ? 45 : 0;
+        say("Angle lock: %s", angleStep == 0 ? "off" : angleStep == 45 ? "0 / 45 / 90 deg" : "0 / 90 deg");
+    }
+    if (IsKeyPressed(KEY_F2)) guideOn = !guideOn;
+    if (tutStep >= 0 && IsKeyPressed(KEY_F5)) tutShown = -1;   // re-arm the tool / view of this step
+    if (tutStep >= 0 && IsKeyPressed(KEY_F6)) tutStep++;       // skip the step
+    if (IsKeyPressed(KEY_F4)) { trackOn = !trackOn; say("Extension tracking %s", trackOn ? "on" : "off"); }
+    if (IsKeyPressed(KEY_F9)) { snapOn = !snapOn; say("Snap %s", snapOn ? "on" : "off"); }
+    if (IsKeyPressed(KEY_TAB)) result = Result::View3D;
+    if (ctrl) {
+        if (IsKeyPressed(KEY_Z)) undo();
+        if (IsKeyPressed(KEY_Y)) redo();
+        if (IsKeyPressed(KEY_S)) doSave();
+    }
+    float sp = 500.0f * U * GetFrameTime() / zoom;
+    if (IsKeyDown(KEY_LEFT)) cam.x -= sp;
+    if (IsKeyDown(KEY_RIGHT)) cam.x += sp;
+    if (IsKeyDown(KEY_UP)) cam.y += sp;
+    if (IsKeyDown(KEY_DOWN)) cam.y -= sp;
+}
+
+void CadEditor::beginSelectPress() {
+    Vector2 m = GetMousePosition();
+    buildGrips();
+    int g = gripAt(m);
+    if (g < 0) {
+        sel = pick(mouseWorld);
+        buildGrips();
+        g = gripAt(m);
+        if (!sel.valid()) return;
+    }
+    dragBase = *ap;
+    dragStart = mouseWorld;
+    dragStartPx = m;
+    dragMoved = false;
+    dragging = true;
+    if (g >= 0) dragGrip = grips[g];
+    else dragGrip = {mouseWorld, G_MOVE, -1};
+}
+
+void CadEditor::handleCanvasMouse() {
+    Vector2 m = GetMousePosition();
+    if (helpOn) { lastMouse = m; return; }
+
+    float wheel = GetMouseWheelMove();
+    if (mouseInCanvas && wheel != 0) {
+        Vec2 before = s2w(m);
+        zoom = clampf(zoom * powf(1.18f, wheel), 0.01f, 60.0f);
+        Vec2 after = s2w(m);
+        cam += before - after;
+    }
+
+    // Pan: middle-drag or right-drag. A right-click without dragging acts as Enter.
+    if (mouseInCanvas && IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE)) panning = true;
+    if (!IsMouseButtonDown(MOUSE_BUTTON_MIDDLE)) panning = false;
+    if (mouseInCanvas && IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) { rDown = true; rMoved = false; rStart = m; }
+    if (rDown) {
+        if (fabsf(m.x - rStart.x) + fabsf(m.y - rStart.y) > 5.0f * U) rMoved = true;
+        if (!IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
+            rDown = false;
+            if (!rMoved) onEnter();
+        }
+    }
+    if (panning || (rDown && rMoved)) {
+        cam.x -= (m.x - lastMouse.x) / zoom;
+        cam.y += (m.y - lastMouse.y) / zoom;
+    }
+    lastMouse = m;
+    mouseWorld = s2w(m);
+
+    bool inTerm = termId >= 0;
+    bool zoneTool = inTerm && (ttool == TTool::Secured || ttool == TTool::Intl);
+    bool area3rd = ((!inTerm && isAreaTool(tool)) || zoneTool) && rectMode && pend.size() == 2;
+    bool noBase = pend.empty() || area3rd || (!inTerm && tool == Tool::Stand) || (inTerm && ttool == TTool::Jetway);
+    const Vec2* base = noBase ? nullptr : &pend.back();
+
+    // Directions the next segment can lock onto: the previous segment and its perpendicular,
+    // or - for the first segment of a taxi path - the axis of whatever it starts from.
+    trackDirs.clear();
+    if (pend.size() >= 2) {
+        Vec2 d = normalize(pend.back() - pend[pend.size() - 2]);
+        trackDirs = {d, perp(d)};
+    } else if (!inTerm && tool == Tool::TaxiPath && pend.size() == 1) {
+        if (pendStart.type == AnchorType::StandEntry) {
+            if (const Stand* st = ap->findStand(pendStart.ref)) trackDirs = {st->nose()};
+        } else if (pendStart.type == AnchorType::RunwayCL) {
+            if (const Runway* r = ap->findRunway(pendStart.ref)) trackDirs = {perp(r->dir()), r->dir()};
+        } else if (pendStart.type == AnchorType::PathJoin) {
+            const TaxiPath* p = ap->findPath(pendStart.ref);
+            if (p && p->pts.size() >= 2) {
+                int sg = std::max(0, std::min(pendStart.seg, (int)p->pts.size() - 2));
+                Vec2 d = normalize(p->pts[sg + 1] - p->pts[sg]);
+                trackDirs = {d, perp(d)};
+            }
+        }
+    }
+    curSnap = snapPoint(mouseWorld, !inTerm && tool == Tool::TaxiPath, base, {});
+
+    if (mouseInCanvas && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        editKey.clear();
+        if (inTerm) {
+            if (ttool == TTool::Select) termSelectPress();
+            else termClick(curSnap);
+        } else if (tool == Tool::Select) beginSelectPress();
+        else onCanvasClick(curSnap);
+    }
+    if (dragging) {
+        if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+            if (!dragMoved && fabsf(m.x - dragStartPx.x) + fabsf(m.y - dragStartPx.y) > 4.0f * U) dragMoved = true;
+            if (dragMoved) applyDrag(mouseWorld);
+        } else {
+            if (dragMoved) {
+                undoStack.push_back(dragBase);
+                if (undoStack.size() > 100) undoStack.erase(undoStack.begin());
+                redoStack.clear();
+                dirty = true;
+            }
+            dragging = false;
+        }
+    }
+    buildGrips();
+    bool selecting = termId >= 0 ? ttool == TTool::Select : tool == Tool::Select;
+    hotGrip = (selecting && mouseInCanvas) ? gripAt(m) : -1;
+}
+
+// ---------------------------------------------------------------- drawing: map
+
+void CadEditor::drawGrid() {
+    Vector2 o = w2s({0, 0});
+    if (gridOn) {
+        static const float steps[] = {1, 5, 10, 50, 100, 500, 1000, 5000};
+        float g = 5000;
+        for (float s : steps) if (s * zoom >= 14.0f * U) { g = s; break; }
+        Vec2 w0 = s2w({canvas.x, canvas.y + canvas.height}), w1 = s2w({canvas.x + canvas.width, canvas.y});
+        int ix0 = (int)floorf(w0.x / g), ix1 = (int)ceilf(w1.x / g);
+        int iy0 = (int)floorf(w0.y / g), iy1 = (int)ceilf(w1.y / g);
+        if ((long long)(ix1 - ix0) * (iy1 - iy0) < 60000) {
+            Color minor = {0, 95, 85, 255}, major = {0, 170, 150, 255};
+            for (int ix = ix0; ix <= ix1; ix++)
+                for (int iy = iy0; iy <= iy1; iy++) {
+                    Vector2 p = w2s({ix * g, iy * g});
+                    if (ix % 5 == 0 && iy % 5 == 0) {
+                        DrawRectangle((int)p.x - 2 * U, (int)p.y, 5 * U, U, major);
+                        DrawRectangle((int)p.x, (int)p.y - 2 * U, U, 5 * U, major);
+                    } else {
+                        DrawRectangle((int)p.x, (int)p.y, U, U, minor);
+                    }
+                }
+        }
+    }
+    // world axes
+    Color ax = {70, 70, 70, 255};
+    DrawLineEx({canvas.x, o.y}, {canvas.x + canvas.width, o.y}, (float)U, ax);
+    DrawLineEx({o.x, canvas.y}, {o.x, canvas.y + canvas.height}, (float)U, ax);
+}
+
+void CadEditor::drawRunwayShape(Vec2 a, Vec2 b, float width, Color c, bool selected, const char* name) {
+    Vec2 d = normalize(b - a), n = perp(d) * (width * 0.5f);
+    Vector2 c0 = w2s(a + n), c1 = w2s(b + n), c2 = w2s(b - n), c3 = w2s(a - n);
+    Color f = Fade(c, selected ? 0.20f : 0.07f);
+    DrawTriangle(c0, c1, c2, f);
+    DrawTriangle(c0, c2, c3, f);
+    float w = selected ? 1.8f : 1.0f;
+    neonLine(c0, c1, c, w); neonLine(c1, c2, c, w); neonLine(c2, c3, c, w); neonLine(c3, c0, c, w);
+    Vector2 pa = w2s(a), pb = w2s(b);
+    dashLine(pa, pb, 16.0f * U, 6.0f * U, Fade(c, 0.75f), (float)U);
+    // head points
+    for (Vector2 h : {pa, pb}) {
+        DrawCircleLines((int)h.x, (int)h.y, 4.0f * U, WHITE);
+        DrawLineEx({h.x - 6.0f * U, h.y}, {h.x + 6.0f * U, h.y}, (float)U, WHITE);
+        DrawLineEx({h.x, h.y - 6.0f * U}, {h.x, h.y + 6.0f * U}, (float)U, WHITE);
+    }
+    if (!name) return;
+    Vector2 sd = {d.x, -d.y};  // screen-space direction a->b
+    std::string nm = name, n1 = nm, n2;
+    size_t slash = nm.find('/');
+    if (slash != std::string::npos) { n1 = nm.substr(0, slash); n2 = nm.substr(slash + 1); }
+    centredText(n1.c_str(), pa.x - sd.x * 18.0f * U, pa.y - sd.y * 18.0f * U, c);
+    centredText(n2.c_str(), pb.x + sd.x * 18.0f * U, pb.y + sd.y * 18.0f * U, c);
+    float L = dist(a, b);
+    if (L * zoom > 220.0f * U) {
+        Vector2 mid = {(pa.x + pb.x) * 0.5f, (pa.y + pb.y) * 0.5f};
+        Vector2 sn = {-sd.y, sd.x};
+        if (sn.y > 0) { sn.x = -sn.x; sn.y = -sn.y; }  // put the label on the upper side
+        float off = width * 0.5f * zoom + 10.0f * U;
+        centredText(TextFormat("RWY %s   %.0f x %.0f m", name, L, width), mid.x + sn.x * off, mid.y + sn.y * off, c);
+    }
+}
+
+void CadEditor::drawPoly(const PolyArea& p, EntType t) {
+    int n = (int)p.pts.size();
+    if (n < 2) return;
+    bool selected = isSel(t, p.id);
+    Color c = typeColor(t);
+    std::vector<Vector2> sp(n);
+    for (int i = 0; i < n; i++) sp[i] = w2s(p.pts[i]);
+    Color f = Fade(c, selected ? 0.20f : 0.07f);
+    std::vector<int> tris = triangulate(p.pts);
+    for (size_t k = 0; k + 2 < tris.size(); k += 3) DrawTriangle(sp[tris[k]], sp[tris[k + 1]], sp[tris[k + 2]], f);
+    for (int i = 0; i < n; i++) neonLine(sp[i], sp[(i + 1) % n], c, selected ? 1.8f : 1.0f);
+    // corners are always highlighted so they are easy to grab
+    float h = 2.5f * U;
+    for (int i = 0; i < n; i++) DrawRectangleLinesEx({sp[i].x - h, sp[i].y - h, 2 * h, 2 * h}, (float)U, c);
+
+    float minx = sp[0].x, maxx = sp[0].x;
+    for (auto& q : sp) { minx = fminf(minx, q.x); maxx = fmaxf(maxx, q.x); }
+    if (maxx - minx > 40.0f * U) {
+        Vector2 cc = w2s(polyCentroid(p.pts));
+        const char* label = t == EntType::Apron ? TextFormat("APRON %s", p.name.c_str())
+                          : t == EntType::VehiclePark ? TextFormat("P  %s", vparkName(p.kind)) : p.name.c_str();
+        if (t == EntType::Apron) centredText(label, cc.x, cc.y - 26.0f * U * fminf(1.0f, zoom), Fade(c, 0.9f));
+        else centredText(label, cc.x, cc.y, c);
+    }
+}
+
+void CadEditor::drawStandShape(const Stand& s, Color c, bool selected, bool label) {
+    Vec2 k[4];
+    s.corners(k);
+    Vector2 p[4];
+    for (int i = 0; i < 4; i++) p[i] = w2s(k[i]);
+    Color f = Fade(c, selected ? 0.22f : 0.06f);
+    DrawTriangle(p[0], p[1], p[2], f);
+    DrawTriangle(p[0], p[2], p[3], f);
+    for (int i = 0; i < 4; i++) neonLine(p[i], p[(i + 1) % 4], c, selected ? 1.8f : 1.0f);
+
+    float px = s.width * zoom;
+    if (px > 14.0f * U) {
+        // aircraft ghost (one plane per stand)
+        static const float o[][2] = {{0.46f, 0}, {0.40f, 0.045f}, {0.12f, 0.05f}, {-0.06f, 0.48f}, {-0.14f, 0.48f},
+                                     {-0.04f, 0.05f}, {-0.34f, 0.04f}, {-0.44f, 0.19f}, {-0.49f, 0.19f}, {-0.45f, 0}};
+        const int N = 10;
+        Vector2 q[2 * N];
+        for (int i = 0; i < N; i++) {
+            Vec2 a = s.pos + s.nose() * (o[i][0] * s.length * 0.92f) + s.side() * (o[i][1] * s.width * 0.9f);
+            Vec2 b = s.pos + s.nose() * (o[i][0] * s.length * 0.92f) - s.side() * (o[i][1] * s.width * 0.9f);
+            q[i] = w2s(a);
+            q[2 * N - 1 - i] = w2s(b);
+        }
+        Color gc = Fade(c, 0.38f);
+        for (int i = 0; i < 2 * N; i++) DrawLineEx(q[i], q[(i + 1) % (2 * N)], (float)U, gc);
+        // lead-in line and stop bar
+        Vector2 e = w2s(s.entrance()), st = w2s(s.stopPoint());
+        DrawLineEx(e, st, (float)U, Fade(cPath, 0.8f));
+        Vec2 bar = s.side() * (s.width * 0.12f);
+        DrawLineEx(w2s(s.stopPoint() + bar), w2s(s.stopPoint() - bar), (float)U, Fade(cPath, 0.8f));
+    }
+    // entrance marker: a triangle on the tail edge pointing into the stand
+    {
+        float m = fmaxf(3.0f * U / zoom, fminf(s.width * 0.10f, 12.0f * U / zoom));
+        Vec2 e = s.entrance();
+        Vector2 t0 = w2s(e + s.nose() * (m * 1.4f)), t1 = w2s(e + s.side() * m), t2 = w2s(e - s.side() * m);
+        DrawTriangle(t0, t1, t2, c);
+        DrawTriangle(t0, t2, t1, c);
+    }
+    if (label && px > 22.0f * U) {
+        Vector2 cc = w2s(s.pos);
+        centredText(s.name.c_str(), cc.x, cc.y, WHITE);
+    }
+}
+
+void CadEditor::drawPathShape(const std::vector<Vec2>& pts, float width, Color c, bool selected, int dir) {
+    int n = (int)pts.size();
+    if (n < 2) return;
+    std::vector<Vector2> sp(n);
+    for (int i = 0; i < n; i++) sp[i] = w2s(pts[i]);
+    float band = width * zoom;
+    if (band >= 3) {
+        // allowable width, drawn as the two edge lines of each segment
+        Color ec = Fade(c, selected ? 0.55f : 0.28f);
+        for (int i = 0; i + 1 < n; i++) {
+            Vec2 nn = perp(normalize(pts[i + 1] - pts[i])) * (width * 0.5f);
+            dashLine(w2s(pts[i] + nn), w2s(pts[i + 1] + nn), 6.0f * U, 4.0f * U, ec, (float)U);
+            dashLine(w2s(pts[i] - nn), w2s(pts[i + 1] - nn), 6.0f * U, 4.0f * U, ec, (float)U);
+        }
+    }
+    // arrow head with its tip at q, pointing along (dx, dy)
+    auto chevron = [&](Vector2 q, float dx, float dy, float a, float th) {
+        DrawLineEx(q, {q.x - 2 * dx * a - dy * a, q.y - 2 * dy * a + dx * a}, th, c);
+        DrawLineEx(q, {q.x - 2 * dx * a + dy * a, q.y - 2 * dy * a - dx * a}, th, c);
+    };
+    for (int i = 0; i + 1 < n; i++) {
+        neonLine(sp[i], sp[i + 1], c, selected ? 1.8f : 1.0f);
+        float dx = sp[i + 1].x - sp[i].x, dy = sp[i + 1].y - sp[i].y;
+        float L = sqrtf(dx * dx + dy * dy);
+        if (dir == 3 || L < 40.0f * U) continue;
+        dx /= L; dy /= L;
+        if (dir == 0) {  // both ways: one small pair  <  >  in the middle
+            Vector2 m = {(sp[i].x + sp[i + 1].x) * 0.5f, (sp[i].y + sp[i + 1].y) * 0.5f};
+            float a = 3.5f * U;
+            chevron({m.x + dx * 3 * a, m.y + dy * 3 * a}, dx, dy, a, (float)U);
+            chevron({m.x - dx * 3 * a, m.y - dy * 3 * a}, -dx, -dy, a, (float)U);
+        } else {         // one way: bold arrows all along the segment
+            float sg = dir == 1 ? 1.0f : -1.0f;
+            int cnt = std::max(1, (int)(L / (70.0f * U)));
+            for (int k = 0; k < cnt; k++) {
+                float u = (k + 0.5f) / cnt * L;
+                chevron({sp[i].x + dx * u, sp[i].y + dy * u}, dx * sg, dy * sg, 5.0f * U, 2.0f * U);
+            }
+        }
+    }
+    for (int i = 1; i + 1 < n; i++) DrawRectangleLinesEx({sp[i].x - 2.0f * U, sp[i].y - 2.0f * U, 4.0f * U, 4.0f * U}, (float)U, c);
+}
+
+void CadEditor::drawEntities() {
+    for (auto t : {EntType::FreeZone, EntType::Apron, EntType::Taxiway, EntType::VehiclePark, EntType::Terminal}) {
+        if (!visible(t)) continue;
+        for (auto& p : ap->polys(t)) drawPoly(p, t);
+    }
+    if (visible(EntType::Road))
+        for (auto& r : ap->roads) {
+            bool selected = isSel(EntType::Road, r.id);
+            drawPathShape(r.pts, r.width, typeColor(EntType::Road), selected);
+            if (r.pts.size() >= 2 && (selected || zoom > 1.2f)) {
+                size_t k = (r.pts.size() - 1) / 2;
+                Vector2 m = w2s((r.pts[k] + r.pts[k + 1]) * 0.5f);
+                txt(TextFormat("ROAD %s  w%.0f", r.name.c_str(), r.width), m.x + 8.0f * U, m.y + 6.0f * U, typeColor(EntType::Road));
+            }
+        }
+    if (visible(EntType::Runway))
+        for (auto& r : ap->runways) drawRunwayShape(r.a, r.b, r.width, cRunway, isSel(EntType::Runway, r.id), r.name.c_str());
+
+    if (visible(EntType::TaxiPath))
+        for (auto& p : ap->paths) {
+            bool selected = isSel(EntType::TaxiPath, p.id);
+            drawPathShape(p.pts, p.width, cPath, selected, p.dir);
+            if (p.pts.size() < 2) continue;
+            // Clearly marked beginning (square, S) and end (circle, E). Green = attached, red = open.
+            auto endMark = [&](Vec2 wp, const Anchor&, bool isStart) {
+                Vector2 q = w2s(wp);
+                Color mc = ap->endAttached(p, isStart) ? cOk : cWarn;
+                float h = 4.0f * U;
+                if (isStart) DrawRectangleLinesEx({q.x - h, q.y - h, 2 * h, 2 * h}, 1.5f * U, mc);
+                else { DrawCircleLines((int)q.x, (int)q.y, h + U, mc); DrawCircleV(q, 2.0f * U, mc); }
+                if (selected) {
+                    std::string d = std::string(isStart ? "START: " : "END: ") + ap->endDesc(p, isStart);
+                    txt(d.c_str(), q.x + 8.0f * U, q.y + (isStart ? 5.0f : -15.0f) * U, mc);
+                } else if (zoom > 1.6f) {
+                    txt(isStart ? "S" : "E", q.x + 6.0f * U, q.y - 12.0f * U, mc);
+                }
+            };
+            endMark(p.pts.front(), p.start, true);
+            endMark(p.pts.back(), p.end, false);
+            if (selected || zoom > 2.2f) {
+                size_t k = (p.pts.size() - 1) / 2;
+                Vector2 m = w2s((p.pts[k] + p.pts[k + 1]) * 0.5f);
+                txt(TextFormat("%s  w%.0f%s", p.name.c_str(), p.width, p.dir ? "  ONE-WAY" : ""), m.x + 8.0f * U, m.y + 6.0f * U, cPath);
+            }
+        }
+
+    if (visible(EntType::Stand))
+        for (auto& s : ap->stands) {
+            bool bad = s.apronId < 0;
+            drawStandShape(s, bad ? cWarn : cStand, isSel(EntType::Stand, s.id), true);
+            if (bad) {
+                Vector2 q = w2s(s.pos);
+                centredText("NO APRON", q.x, q.y + 12.0f * U, cWarn);
+            }
+        }
+    drawJetways();
+}
+
+// Jetways: a fixed corridor from the gate out to the rotunda, then the telescopic corridor to the
+// front-left door of the aircraft on the stand.
+void CadEditor::drawJetways() {
+    if (!visible(EntType::Terminal) && termId < 0) return;
+    for (auto& s : ap->stands) {
+        if (s.boarding != Boarding::Jetway) continue;
+        const PolyArea* t = nullptr;
+        int gfi = 0;
+        const TermItem* g = ap->findGate(s.gateId, &t, &gfi);
+        if (!g || !t) continue;
+        if (termId >= 0) {   // inside a terminal: only the bridges of the floor being edited
+            int f2 = -1;
+            const PolyArea* t2 = nullptr;
+            ap->findGate(s.gate2Id, &t2, &f2);
+            int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+            if (t->id != termId || (gfi != fi && f2 != fi)) continue;
+        }
+        bool tooFar = standTerminalGap(s, *t) > kJetwayMaxGap + 0.01f;
+        Color c = tooFar ? cWarn : WHITE;
+        Vec2 gp = g->pos, out = normalize(s.pos - g->pos);
+        nearestWall(*t, g->pos, gp, out);
+        Vec2 door = s.door() + s.side() * 1.8f, rotunda, cab;
+        jetwayLayout(gp, out, door, s.side(), rotunda, cab);
+        auto corridor = [&](Vec2 a, Vec2 b, float hw) {
+            if (dist(a, b) < 0.1f) return;
+            Vec2 n = perp(normalize(b - a)) * hw;
+            neonLine(w2s(a + n), w2s(b + n), c);
+            neonLine(w2s(a - n), w2s(b - n), c);
+        };
+        corridor(gp, rotunda, 1.5f);       // fixed corridor into the stand area
+        corridor(rotunda, cab, 1.3f);      // telescopic corridor to the aircraft
+        Vector2 rs = w2s(rotunda), cs2 = w2s(cab);
+        DrawCircleV(rs, 2.4f * zoom, BLACK);
+        DrawCircleLines((int)rs.x, (int)rs.y, fmaxf(2.4f * zoom, 2.0f * U), c);
+        Vec2 cn = perp(s.side()) * 1.8f;
+        DrawLineEx(w2s(cab + cn), w2s(cab - cn), 2.0f * U, c);   // the cab against the fuselage
+        DrawCircleLines((int)cs2.x, (int)cs2.y, 3.0f * U, c);
+        if (zoom > 1.0f) {
+            Vector2 m = w2s((rotunda + cab) * 0.5f);
+            txt(tooFar ? "JETWAY: STAND TOO FAR" : s.gate2Id >= 0 ? "JETWAY, 2 FLOORS" : "JETWAY", m.x + 6.0f * U, m.y - 12.0f * U, c);
+        }
+    }
+}
+
+void CadEditor::drawPending() {
+    if (tool == Tool::Select) return;
+    Vec2 cur = curSnap.p;
+    Vector2 cs = w2s(cur);
+    Color c = typeColor(toolEnt(tool));
+    std::string readout;
+
+    if (tool == Tool::Runway && pend.size() == 1) {
+        if (dist(pend[0], cur) > 1) {
+            drawRunwayShape(pend[0], cur, rwyWidth, c, false, nullptr);
+            readout = TextFormat("L %.0f m   HDG %.1f   W %.0f m", dist(pend[0], cur), headingOf(cur - pend[0]), rwyWidth);
+        }
+    } else if (isAreaTool(tool)) {
+        if (rectMode) {
+            if (pend.size() == 1) {
+                neonLine(w2s(pend[0]), cs, c);
+                readout = TextFormat("L %.1f m   HDG %.1f", dist(pend[0], cur), headingOf(cur - pend[0]));
+            } else if (pend.size() == 2) {
+                Vec2 a = pend[0], b = pend[1];
+                Vec2 n = perp(normalize(b - a));
+                float d = dot(cur - a, n);
+                Vector2 q[4] = {w2s(a), w2s(b), w2s(b + n * d), w2s(a + n * d)};
+                for (int i = 0; i < 4; i++) neonLine(q[i], q[(i + 1) % 4], c);
+                readout = TextFormat("%.1f x %.1f m", dist(a, b), fabsf(d));
+            }
+        } else if (!pend.empty()) {
+            for (size_t i = 0; i + 1 < pend.size(); i++) neonLine(w2s(pend[i]), w2s(pend[i + 1]), c);
+            neonLine(w2s(pend.back()), cs, c);
+            if (pend.size() >= 2) dashLine(cs, w2s(pend[0]), 5.0f * U, 5.0f * U, Fade(c, 0.6f), (float)U);
+            readout = TextFormat("L %.1f m   HDG %.1f", dist(pend.back(), cur), headingOf(cur - pend.back()));
+        }
+        for (auto& p : pend) {
+            Vector2 q = w2s(p);
+            DrawRectangleLinesEx({q.x - 3.0f * U, q.y - 3.0f * U, 6.0f * U, 6.0f * U}, (float)U, WHITE);
+        }
+    } else if (tool == Tool::Stand) {
+        Stand s;
+        s.code = standCode;
+        standSizeForCode(standCode, s.width, s.length);
+        if (pend.empty()) {
+            s.pos = cur;
+            s.rot = lastStandRot;
+            bool ok = ap->apronAt(cur) >= 0;
+            drawStandShape(s, ok ? c : cWarn, false, false);
+            if (!ok) readout = "outside apron";
+        } else {
+            s.pos = pend[0];
+            s.rot = standRotFromMouse(pend[0]);
+            drawStandShape(s, c, false, false);
+            dashLine(w2s(s.pos), w2s(mouseWorld), 4.0f * U, 4.0f * U, Fade(c, 0.6f), (float)U);
+            readout = TextFormat("HDG %.0f", s.heading());
+        }
+    } else if (tool == Tool::Road && !pend.empty()) {
+        std::vector<Vec2> pts = pend;
+        pts.push_back(cur);
+        drawPathShape(pts, roadWidth, c, false);
+        readout = TextFormat("L %.1f m   HDG %.1f   W %.0f m", dist(pend.back(), cur), headingOf(cur - pend.back()), roadWidth);
+    } else if (tool == Tool::TaxiPath && !pend.empty()) {
+        std::vector<Vec2> pts = pend;
+        pts.push_back(cur);
+        drawPathShape(pts, pathWidth, c, false);
+        Vector2 q = w2s(pend[0]);
+        Color mc = pendStart.type == AnchorType::Free ? cWarn : cOk;
+        DrawRectangleLinesEx({q.x - 4.0f * U, q.y - 4.0f * U, 8.0f * U, 8.0f * U}, 1.5f * U, mc);
+        readout = TextFormat("L %.1f m   HDG %.1f", dist(pend.back(), cur), headingOf(cur - pend.back()));
+    }
+
+    drawSnapMarker(readout);
+}
+
+// Osnap glyph at the snapped point, the tracking line and the live dimension readout.
+void CadEditor::drawSnapMarker(const std::string& readout) {
+    Vector2 cs = w2s(curSnap.p);
+    if (mouseInCanvas) {
+        float h = 6.0f * U;
+        const char* label = nullptr;
+        Color sc = cDosYel;
+        switch (curSnap.kind) {
+            case 2: DrawRectangleLinesEx({cs.x - h, cs.y - h, 2 * h, 2 * h}, 1.5f * U, sc); label = "ENDPOINT"; break;
+            case 3:
+                DrawLineEx({cs.x - h, cs.y - h}, {cs.x + h, cs.y + h}, 1.5f * U, sc);
+                DrawLineEx({cs.x - h, cs.y + h}, {cs.x + h, cs.y - h}, 1.5f * U, sc);
+                DrawRectangleLinesEx({cs.x - h, cs.y - h, 2 * h, 2 * h}, (float)U, sc);
+                label = "RUNWAY CL"; break;
+            case 4:
+                DrawTriangleLines({cs.x, cs.y - h * 1.2f}, {cs.x - h, cs.y + h * 0.8f}, {cs.x + h, cs.y + h * 0.8f}, sc);
+                DrawCircleLines((int)cs.x, (int)cs.y, h * 1.5f, sc);
+                label = "STAND ENTRY"; break;
+            case 5: DrawCircleLines((int)cs.x, (int)cs.y, h, sc); DrawCircleLines((int)cs.x, (int)cs.y, h * 0.5f, sc); label = "PATH NODE"; break;
+            case 6: DrawCircleLines((int)cs.x, (int)cs.y, h, sc); label = "ON PATH"; break;
+            case 8:
+                if (!pend.empty()) {  // tracking line through the previous point
+                    Vector2 b = w2s(pend.back());
+                    float dx = cs.x - b.x, dy = cs.y - b.y;
+                    float L = sqrtf(dx * dx + dy * dy);
+                    if (L > 1) {
+                        dx /= L; dy /= L;
+                        float ext = canvas.width + canvas.height;
+                        dashLine({b.x - dx * ext, b.y - dy * ext}, {b.x + dx * ext, b.y + dy * ext}, 2.0f * U, 5.0f * U, Fade(cOk, 0.7f), (float)U);
+                    }
+                }
+                DrawLineEx({cs.x - h, cs.y}, {cs.x + h, cs.y}, 1.5f * U, cOk);
+                DrawLineEx({cs.x, cs.y - h}, {cs.x, cs.y + h}, 1.5f * U, cOk);
+                label = "EXTENSION / PERPENDICULAR";
+                sc = cOk;
+                break;
+            default: break;
+        }
+        if (label) {
+            std::string l = label;
+            if (curSnap.anchor.type != AnchorType::Free) l = ap->anchorDesc(curSnap.anchor);
+            txt(l.c_str(), cs.x + 12.0f * U, cs.y + 10.0f * U, sc);
+        }
+        if (!readout.empty()) txt(readout.c_str(), cs.x + 12.0f * U, cs.y - 20.0f * U, WHITE);
+    }
+}
+
+void CadEditor::drawGrips() {
+    if (termId >= 0) { if (ttool != TTool::Select || !tsel.kind) return; }
+    else if (tool != Tool::Select || !sel.valid()) return;
+    for (int i = 0; i < (int)grips.size(); i++) {
+        const Grip& g = grips[i];
+        Vector2 p = w2s(g.pos);
+        bool hot = i == hotGrip || (dragging && dragMoved && dragGrip.kind == g.kind && dragGrip.index == g.index);
+        Color fill = hot ? Color{255, 40, 40, 255} : Color{0, 90, 255, 255};
+        float h = 4.0f * U;
+        switch (g.kind) {
+            case G_VERTEX:
+                DrawRectangleRec({p.x - h, p.y - h, 2 * h, 2 * h}, fill);
+                DrawRectangleLinesEx({p.x - h, p.y - h, 2 * h, 2 * h}, (float)U, WHITE);
+                break;
+            case G_MID: {
+                float m = 3.0f * U;
+                DrawRectangleLinesEx({p.x - m, p.y - m, 2 * m, 2 * m}, (float)U, hot ? fill : cOk);
+                DrawLineEx({p.x - m + U, p.y}, {p.x + m - U, p.y}, (float)U, hot ? fill : cOk);
+                DrawLineEx({p.x, p.y - m + U}, {p.x, p.y + m - U}, (float)U, hot ? fill : cOk);
+                break;
+            }
+            case G_ROTATE:
+                DrawCircleV(p, h, fill);
+                DrawCircleLines((int)p.x, (int)p.y, h + U, WHITE);
+                break;
+            default:  // width / length: diamond
+                DrawPoly(p, 4, h * 1.35f, 0, fill);
+                DrawPolyLines(p, 4, h * 1.35f, 0, WHITE);
+                break;
+        }
+    }
+    if (hotGrip >= 0 && hotGrip < (int)grips.size() && !dragging) {
+        static const char* tip[] = {"drag: move corner   Del: remove", "drag: add corner", "move", "drag: width", "drag: length", "drag: rotate"};
+        Vector2 p = w2s(grips[hotGrip].pos);
+        txt(tip[grips[hotGrip].kind], p.x + 10.0f * U, p.y + 8.0f * U, cDosYel);
+    }
+}
+
+void CadEditor::drawOverlays() {
+    float x0 = canvas.x, y0 = canvas.y, x1 = canvas.x + canvas.width, y1 = canvas.y + canvas.height;
+
+    // UCS icon (bottom-left)
+    {
+        float ox = x0 + 18.0f * U, oy = y1 - 18.0f * U, L = 34.0f * U;
+        Color c = WHITE;
+        DrawLineEx({ox, oy}, {ox + L, oy}, (float)U, c);
+        DrawLineEx({ox, oy}, {ox, oy - L}, (float)U, c);
+        DrawTriangle({ox + L + 6.0f * U, oy}, {ox + L, oy - 3.0f * U}, {ox + L, oy + 3.0f * U}, c);
+        DrawTriangle({ox, oy - L - 6.0f * U}, {ox - 3.0f * U, oy - L}, {ox + 3.0f * U, oy - L}, c);
+        DrawRectangleLinesEx({ox - 3.0f * U, oy - 3.0f * U, 6.0f * U, 6.0f * U}, (float)U, c);
+        txt("X", ox + L + 9.0f * U, oy - 5.0f * U, c);
+        txt("Y", ox - 3.0f * U, oy - L - 18.0f * U, c);
+    }
+    // scale bar (bottom-right)
+    {
+        float target = 170.0f * U / zoom;
+        float p10 = powf(10.0f, floorf(log10f(target)));
+        float m = target / p10 >= 5 ? 5 * p10 : target / p10 >= 2 ? 2 * p10 : p10;
+        float len = m * zoom;
+        float bx = x1 - 24.0f * U - len, by = y1 - 16.0f * U;
+        Color c = cDosYel;
+        DrawLineEx({bx, by}, {bx + len, by}, (float)U, c);
+        for (int i = 0; i <= 4; i++) {
+            float tx = bx + len * i / 4.0f;
+            float th = (i % 2 == 0 ? 6.0f : 3.0f) * U;
+            DrawLineEx({tx, by}, {tx, by - th}, (float)U, c);
+        }
+        txt("0", bx - 2.0f * U, by - 18.0f * U, c);
+        const char* mid = TextFormat("%g", m / 2);
+        txt(mid, bx + len / 2 - txtW(mid) / 2.0f, by - 18.0f * U, c);
+        const char* full = TextFormat("%g M", m);
+        txt(full, bx + len - txtW(full) / 2.0f, by - 18.0f * U, c);
+    }
+    // north arrow (top-right)
+    {
+        float cx = x1 - 26.0f * U, cy = y0 + 40.0f * U;
+        Color c = cOk;
+        DrawLineEx({cx, cy + 16.0f * U}, {cx, cy - 16.0f * U}, (float)U, c);
+        DrawLineEx({cx, cy - 16.0f * U}, {cx - 5.0f * U, cy - 6.0f * U}, (float)U, c);
+        DrawLineEx({cx, cy - 16.0f * U}, {cx + 5.0f * U, cy - 6.0f * U}, (float)U, c);
+        DrawCircleLines((int)cx, (int)cy, 5.0f * U, c);
+        txt("N", cx - 3.0f * U, cy - 30.0f * U, c);
+    }
+    if (ap->empty() && pend.empty()) {
+        const char* a = "EMPTY DRAWING";
+        const char* b = "Start with RUNWAY (two head points), then APRON, STAND and TAXIPATH.   F1 = help";
+        txt(a, (x0 + x1) / 2 - txtW(a, 2) / 2.0f, (y0 + y1) / 2 - 30.0f * U, Fade(cRunway, 0.8f), 2);
+        txt(b, (x0 + x1) / 2 - txtW(b) / 2.0f, (y0 + y1) / 2 + 2.0f * U, cDosGray);
+    }
+}
+
+void CadEditor::drawCrosshair() {
+    if (!mouseInCanvas) return;
+    Vector2 m = GetMousePosition();
+    bool selecting = termId >= 0 ? ttool == TTool::Select : tool == Tool::Select;
+    Vector2 c = selecting ? m : w2s(curSnap.p);
+    Color col = Fade(WHITE, 0.75f);
+    float gap = 5.0f * U;
+    DrawLineEx({canvas.x, c.y}, {c.x - gap, c.y}, (float)U, col);
+    DrawLineEx({c.x + gap, c.y}, {canvas.x + canvas.width, c.y}, (float)U, col);
+    DrawLineEx({c.x, canvas.y}, {c.x, c.y - gap}, (float)U, col);
+    DrawLineEx({c.x, c.y + gap}, {c.x, canvas.y + canvas.height}, (float)U, col);
+    DrawRectangleLinesEx({c.x - gap, c.y - gap, 2 * gap, 2 * gap}, (float)U, WHITE);
+}
+
+// ---------------------------------------------------------------- drawing: chrome
+
+void CadEditor::drawTopBar() {
+    DrawRectangleRec(topbar, cDosBlue);
+    float y = topbar.y + 3.0f * U;
+    EntType te = tool == Tool::Select ? sel.type : toolEnt(tool);
+    const char* layer = te == EntType::None ? "0" : zoneName(zoneOf(te));
+    if (termId >= 0) layer = "TERMINAL INTERIOR";
+    float x = 6.0f * U;
+    const char* l = TextFormat("Layer %s", layer);
+    txt(l, x, y, WHITE);
+    x += fmaxf((float)txtW(l) + 14.0f * U, 150.0f * U);
+    auto flag = [&](const char* name, bool on) {
+        txt(name, x, y, on ? WHITE : Color{90, 90, 200, 255});
+        x += txtW(name) + 10.0f * U;
+    };
+    flag(angleStep == 45 ? "Angle45" : "Angle90", angleStep != 0);
+    flag("Track", trackOn);
+    flag("Snap", snapOn);
+    flag("Osnap", osnapOn);
+    flag("Grid", gridOn);
+
+    bool selecting = termId >= 0 ? ttool == TTool::Select : tool == Tool::Select;
+    Vec2 p = selecting ? mouseWorld : curSnap.p;
+    const char* co = TextFormat("%.2f, %.2f", p.x, p.y);
+    txt(co, topbar.width * 0.5f - txtW(co) * 0.5f, y, WHITE);
+
+    const char* nm = TextFormat("%s%s   1px = %.2f m", ap->name.c_str(), dirty ? " *" : "", 1.0f / zoom);
+    txt(nm, side.x - txtW(nm) - 10.0f * U, y, cDosCyan);
+    txt("AIRPORT CAD", side.x + 8.0f * U, y, cDosYel);
+}
+
+bool CadEditor::field(const char* label, std::string& val, const char* key) {
+    float x = side.x + 6.0f * U, h = 11.0f * U;
+    float vx = side.x + side.width * 0.46f;
+    Rectangle vr = {vx, propY, side.x + side.width - 5.0f * U - vx, h - 1.0f * U};
+    txt(label, x, propY + 0.5f * U, cDosCyan);
+    bool committed = false;
+    if (key) {
+        if (editKey == key) {
+            DrawRectangleRec(vr, BLACK);
+            DrawRectangleLinesEx(vr, (float)U, cDosYel);
+            bool blink = fmod(GetTime(), 1.0) < 0.5;
+            txt((editBuf + (blink ? "_" : "")).c_str(), vx + 3.0f * U, propY + 0.5f * U, cDosYel);
+            if (editCommit) { val = editBuf; committed = true; editKey.clear(); editCommit = false; }
+        } else {
+            DrawRectangleRec(vr, Color{0, 0, 90, 255});
+            txt(val.c_str(), vx + 3.0f * U, propY + 0.5f * U, WHITE);
+            if (!helpOn && CheckCollisionPointRec(GetMousePosition(), vr) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                editKey = key;
+                editBuf = val;
+            }
+        }
+    } else {
+        txt(val.c_str(), vx + 3.0f * U, propY + 0.5f * U, cDosGray);
+    }
+    propY += h;
+    return committed;
+}
+
+void CadEditor::infoLine(const char* text, Color c) {
+    txt(text, side.x + 6.0f * U, propY + 0.5f * U, c);
+    propY += 11.0f * U;
+}
+
+bool CadEditor::propButton(const char* label) {
+    Rectangle r = {side.x + 6.0f * U, propY + 2.0f * U, side.width - 12.0f * U, 13.0f * U};
+    bool hov = !helpOn && CheckCollisionPointRec(GetMousePosition(), r);
+    DrawRectangleRec(r, hov ? cDosCyan : Color{0, 0, 90, 255});
+    DrawRectangleLinesEx(r, (float)U, cDosCyan);
+    txt(label, r.x + (r.width - txtW(label)) * 0.5f, r.y + 1.5f * U, hov ? BLACK : cDosYel);
+    propY += 18.0f * U;
+    return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+// One row of the side screen-menu. Returns true when clicked.
+bool CadEditor::sideItem(float& y, const char* label, bool active, Color tc) {
+    float rowH = 11.0f * U;
+    Rectangle r = {side.x + 2.0f * U, y, side.width - 4.0f * U, rowH};
+    bool hov = !helpOn && CheckCollisionPointRec(GetMousePosition(), r);
+    if (active) { DrawRectangleRec(r, cDosCyan); tc = BLACK; }
+    else if (hov) DrawRectangleRec(r, Color{40, 40, 230, 255});
+    txt(label, r.x + 5.0f * U, y + 0.5f * U, tc);
+    y += rowH;
+    return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+}
+
+// Drawing aids and file commands shared by the airport menu and the terminal menu.
+void CadEditor::drawSettingsItems(float& y) {
+    y += 4.0f * U;
+    if (sideItem(y, TextFormat("SHAPE: %s", rectMode ? "RECTANGLE" : "POLYGON"), false, cDosYel)) { rectMode = !rectMode; pend.clear(); }
+    if (sideItem(y, TextFormat("ANGLE: %s", angleStep == 0 ? "FREE" : angleStep == 45 ? "0/45/90" : "0/90"), false, WHITE))
+        angleStep = angleStep == 0 ? 90 : angleStep == 90 ? 45 : 0;
+    if (sideItem(y, TextFormat("TRACK: %s", trackOn ? "ON" : "OFF"), false, WHITE)) trackOn = !trackOn;
+    if (sideItem(y, TextFormat("SNAP:  %s  %gm", snapOn ? "ON" : "OFF", snapStep), false, WHITE)) snapOn = !snapOn;
+    if (sideItem(y, TextFormat("OSNAP: %s", osnapOn ? "ON" : "OFF"), false, WHITE)) osnapOn = !osnapOn;
+    if (sideItem(y, TextFormat("GRID:  %s", gridOn ? "ON" : "OFF"), false, WHITE)) gridOn = !gridOn;
+    y += 4.0f * U;
+    if (sideItem(y, "ZOOM EXTENTS", false, WHITE)) zoomExtents();
+    if (sideItem(y, "UNDO", false, WHITE)) undo();
+    if (sideItem(y, "REDO", false, WHITE)) redo();
+    if (sideItem(y, "ERASE", false, WHITE)) deleteSelection();
+    y += 4.0f * U;
+    if (sideItem(y, "SAVE:", false, WHITE)) doSave();
+    if (sideItem(y, "3D VIEW", false, cDosYel)) result = Result::View3D;
+    if (sideItem(y, TextFormat("GUIDE: %s", guideOn ? "ON" : "OFF"), false, cOk)) guideOn = !guideOn;
+    if (sideItem(y, "HELP", false, WHITE)) helpOn = true;
+}
+
+void CadEditor::drawProps() {
+    std::string v;
+    auto changed = [&]() { ap->resolve(); dirty = true; };
+    auto fval = [&](const std::string& s) { return (float)atof(s.c_str()); };
+
+    DrawLineEx({side.x, propY}, {side.x + side.width, propY}, (float)U, cDosCyan);
+    propY += 4.0f * U;
+
+    if (sel.type == EntType::Runway && ap->findRunway(sel.id)) {
+        Runway* r = ap->findRunway(sel.id);
+        infoLine(TextFormat("RUNWAY %s", r->name.c_str()), cDosYel);
+        v = num(r->length());
+        if (field("LENGTH m", v, "r.len") && fval(v) >= 20) { pushUndo(); r->b = r->a + r->dir() * fval(v); changed(); }
+        v = num(r->width);
+        if (field("WIDTH m", v, "r.wid") && fval(v) > 0) { pushUndo(); r->width = clampf(fval(v), 10, 120); changed(); }
+        v = num(r->heading());
+        if (field("HEADING", v, "r.hdg")) { pushUndo(); r->b = r->a + dirOfHeading(fval(v)) * r->length(); changed(); }
+        v = num(r->a.x);
+        if (field("HEAD A  X", v, "r.ax")) { pushUndo(); r->a.x = fval(v); changed(); }
+        v = num(r->a.y);
+        if (field("HEAD A  Y", v, "r.ay")) { pushUndo(); r->a.y = fval(v); changed(); }
+        v = num(r->b.x);
+        if (field("HEAD B  X", v, "r.bx")) { pushUndo(); r->b.x = fval(v); changed(); }
+        v = num(r->b.y);
+        if (field("HEAD B  Y", v, "r.by")) { pushUndo(); r->b.y = fval(v); changed(); }
+    } else if (sel.type == EntType::Stand && ap->findStand(sel.id)) {
+        Stand* s = ap->findStand(sel.id);
+        infoLine(TextFormat("STAND %s", s->name.c_str()), cDosYel);
+        v = s->name;
+        if (field("NAME", v, "s.name") && !v.empty()) { pushUndo(); s->name = v; changed(); }
+        v = std::string(1, s->code);
+        if (field("CODE A-F", v, "s.code") && !v.empty()) {
+            char c = (char)toupper(v[0]);
+            if (c >= 'A' && c <= 'F') { pushUndo(); s->code = c; standSizeForCode(c, s->width, s->length); changed(); }
+        }
+        v = num(s->width);
+        if (field("WIDTH m", v, "s.wid") && fval(v) > 0) { pushUndo(); s->width = clampf(fval(v), 10, 120); changed(); }
+        v = num(s->length);
+        if (field("LENGTH m", v, "s.len") && fval(v) > 0) { pushUndo(); s->length = clampf(fval(v), 10, 120); changed(); }
+        v = num(s->heading());
+        if (field("HEADING", v, "s.hdg")) { pushUndo(); s->rot = rad(90.0f - fval(v)); changed(); }
+        v = num(s->pos.x);
+        if (field("CENTRE X", v, "s.x")) { pushUndo(); s->pos.x = fval(v); changed(); }
+        v = num(s->pos.y);
+        if (field("CENTRE Y", v, "s.y")) { pushUndo(); s->pos.y = fval(v); changed(); }
+        const PolyArea* a = ap->findPoly(EntType::Apron, s->apronId);
+        v = a ? a->name : "NONE !";
+        field("APRON", v, nullptr);
+        v = "1 AIRCRAFT";
+        field("CAPACITY", v, nullptr);
+        // how passengers board: a bridge to a jetway gate, or a ground gate - on foot when the stand
+        // lies at the terminal, by apron bus when it is a remote stand
+        float gap = ap->standGap(*s);
+        bool nearT = gap <= kJetwayMaxGap + 0.01f;
+        v = gap > 1e8f ? "-" : num(gap);
+        field("TO TERMINAL m", v, nullptr);
+        v = boardingName(s->boarding);
+        if (field("BOARDING", v, "s.board") && !v.empty()) {
+            char c = (char)toupper(v[0]);
+            if (c == 'J') say("Jetways are built in the terminal editor: select the terminal, EDIT FLOORS, GATE > STANDS, click a jetway gate (floor 1 or 2), then this stand.");
+            else if ((c == 'W' || c == 'S') && !nearT && s->use == 0)
+                say("Stand %s is %.0f m from the terminal: passengers walk only from a stand within %.0f m of it. This is a remote stand - they go by apron bus.",
+                    s->name.c_str(), gap, kJetwayMaxGap);
+            else if (c == 'W' || c == 'S' || c == 'B') {
+                pushUndo();
+                s->boarding = c == 'W' ? Boarding::Walk : c == 'B' ? Boarding::Bus : Boarding::StairCar;
+                const TermItem* g0 = ap->findGate(s->gateId);
+                if (g0 && g0->type == ItemType::Gate) s->gateId = -1;   // no bridge any more
+                s->gate2Id = -1;
+                changed();
+                if (ap->busGateCount() == 0) say("Add a GROUND GATE on the ground floor of a terminal: that is where these passengers go in and out.");
+            }
+            else say("Boarding: type W (walk, own stairs), S (walk, stair truck), B (apron bus). A jetway is built by linking a jetway gate.");
+        }
+        v = s->use == 1 ? "-" : standClassName(s->cls());
+        field("CLASS", v, nullptr);
+        if (s->use == 0 && s->boarding != Boarding::Jetway && ap->busGateCount() == 0) infoLine("NO GROUND GATE IN ANY TERMINAL", cWarn);
+        {
+            const TermItem* g = ap->gateOfStand(*s);
+            v = g ? g->name : s->use == 1 ? "-" : "NONE !";
+            if (g && s->gate2Id >= 0) { const TermItem* g2 = ap->gateOfStand(*s, nullptr, nullptr, true); if (g2 && g2 != g) v += " + " + g2->name; }
+            field("GATE", v, nullptr);
+        }
+        infoLine(s->boarding == Boarding::Jetway ? "JETWAY: DEAREST STAND FOR AN AIRLINE" : s->boarding == Boarding::Bus
+                 ? "REMOTE: CHEAPEST STAND, APRON BUS" : "CONTACT: AT THE TERMINAL, ON FOOT", cDosGray);
+        infoLine("W=WALK S=STAIRS B=BUS", cDosGray);
+        // who parks here: airline flights from contracts, or general aviation (private / business aircraft)
+        v = s->use == 1 ? "GENERAL AVIATION" : "AIRLINE";
+        if (field("USE", v, "s.use") && !v.empty()) {
+            char c = (char)toupper(v[0]);
+            if (c == 'G' || c == 'A') { pushUndo(); s->use = c == 'G' ? 1 : 0; changed(); }
+            else say("Stand use: type A (airline flights) or G (general aviation parking).");
+        }
+        infoLine("USE: A=AIRLINE G=GENERAL AVIATION", cDosGray);
+    } else if (sel.type == EntType::Road && ap->findRoad(sel.id)) {
+        TaxiPath* p = ap->findRoad(sel.id);
+        infoLine(TextFormat("SERVICE ROAD %s", p->name.c_str()), cDosYel);
+        v = p->name;
+        if (field("NAME", v, "rd.name") && !v.empty()) { pushUndo(); p->name = v; changed(); }
+        v = num(p->width);
+        if (field("WIDTH m", v, "rd.wid") && fval(v) > 0) { pushUndo(); p->width = clampf(fval(v), 3, 30); changed(); }
+        v = num(p->length());
+        field("LENGTH m", v, nullptr);
+        infoLine("FOR BUSES, FUEL TRUCKS, GSE", cDosGray);
+    } else if (sel.type == EntType::TaxiPath && ap->findPath(sel.id)) {
+        TaxiPath* p = ap->findPath(sel.id);
+        infoLine(TextFormat("TAXIPATH %s", p->name.c_str()), cDosYel);
+        v = p->name;
+        if (field("NAME", v, "p.name") && !v.empty()) { pushUndo(); p->name = v; changed(); }
+        v = num(p->width);
+        if (field("WIDTH m", v, "p.wid") && fval(v) > 0) { pushUndo(); p->width = clampf(fval(v), 5, 80); changed(); }
+        v = num(p->length());
+        field("LENGTH m", v, nullptr);
+        v = std::to_string(p->pts.size());
+        field("POINTS", v, nullptr);
+        v = p->dir == 0 ? "BOTH WAYS" : p->dir == 1 ? "START -> END" : "END -> START";
+        field("DIRECTION", v, nullptr);
+        if (propButton("CHANGE DIRECTION")) {
+            pushUndo();
+            p->dir = (p->dir + 1) % 3;
+            changed();
+            say("TAXIPATH %s: %s.", p->name.c_str(), p->dir == 0 ? "both ways allowed" : p->dir == 1 ? "one-way, start -> end" : "one-way, end -> start");
+        }
+        bool okS = ap->endAttached(*p, true), okE = ap->endAttached(*p, false);
+        infoLine("START:", cDosCyan);
+        infoLine(TextFormat("  %s", ap->endDesc(*p, true).c_str()), okS ? cOk : cWarn);
+        infoLine("END:", cDosCyan);
+        infoLine(TextFormat("  %s", ap->endDesc(*p, false).c_str()), okE ? cOk : cWarn);
+        bool ok = okS && okE;
+        infoLine(ok ? "STATUS: CONNECTED" : "STATUS: OPEN END", ok ? cOk : cWarn);
+    } else if (sel.valid() && ap->findPoly(sel.type, sel.id)) {
+        PolyArea* a = ap->findPoly(sel.type, sel.id);
+        infoLine(TextFormat("%s %s", typeName(sel.type), a->name.c_str()), cDosYel);
+        v = a->name;
+        if (field("NAME", v, "a.name") && !v.empty()) { pushUndo(); a->name = v; changed(); }
+        v = std::to_string(a->pts.size());
+        field("CORNERS", v, nullptr);
+        v = num(fabsf(polyArea(a->pts)), 0);
+        field("AREA m2", v, nullptr);
+        if (sel.type == EntType::Terminal) {
+            if (a->floors.empty()) {
+                v = num(a->height);
+                if (field("HEIGHT m", v, "a.h") && fval(v) > 0) { pushUndo(); a->height = clampf(fval(v), 3, 120); changed(); }
+            } else {
+                v = num(a->height);
+                field("HEIGHT m", v, nullptr);
+            }
+            v = std::to_string(a->floors.size());
+            field("FLOORS", v, nullptr);
+            infoLine("OUTSIDE BOUNDARY = THIS SHAPE", cDosGray);
+            int tid = a->id;
+            if (propButton("EDIT FLOORS / INTERIOR >")) { enterTerminal(tid); return; }
+        }
+        if (sel.type == EntType::VehiclePark) {
+            v = vparkName(a->kind);
+            if (field("KIND G/F/B", v, "a.kind") && !v.empty()) {
+                char c = (char)toupper(v[0]);
+                if (c == 'G' || c == 'F' || c == 'B') { pushUndo(); a->kind = c == 'F' ? VP_FUEL : c == 'B' ? VP_BUS : VP_GSE; vparkKind = a->kind; changed(); }
+            }
+            v = std::to_string((int)(fabsf(polyArea(a->pts)) / (a->kind == VP_GSE ? 40.0f : 90.0f)));
+            field("VEHICLES ~", v, nullptr);
+        }
+        if (sel.type == EntType::Apron) {
+            int n = 0;
+            for (auto& s : ap->stands) if (s.apronId == a->id) n++;
+            v = std::to_string(n);
+            field("STANDS", v, nullptr);
+        }
+    } else {
+        infoLine("DRAWING", cDosYel);
+        v = ap->name;
+        if (field("AIRPORT", v, "d.name") && !v.empty()) { ap->name = v; dirty = true; }
+        v = num(snapStep);
+        if (field("SNAP STEP m", v, "d.snap") && fval(v) > 0) snapStep = clampf(fval(v), 0.1f, 500);
+        v = num(rwyWidth);
+        if (field("RWY WIDTH m", v, "d.rw") && fval(v) > 0) rwyWidth = clampf(fval(v), 10, 120);
+        v = num(pathWidth);
+        if (field("PATH WIDTH m", v, "d.pw") && fval(v) > 0) pathWidth = clampf(fval(v), 5, 80);
+        v = std::string(1, standCode);
+        if (field("STAND CODE", v, "d.code") && !v.empty()) {
+            char c = (char)toupper(v[0]);
+            if (c >= 'A' && c <= 'F') standCode = c;
+        }
+        int open = 0;
+        for (auto& p : ap->paths) if (!ap->endAttached(p, true) || !ap->endAttached(p, false)) open++;
+        v = std::to_string(ap->runways.size());
+        field("RUNWAYS", v, nullptr);
+        v = std::to_string(ap->stands.size());
+        field("STANDS", v, nullptr);
+        v = std::to_string(ap->paths.size());
+        field("TAXI PATHS", v, nullptr);
+        if (open) infoLine(TextFormat("%d PATH(S) WITH OPEN END", open), cWarn);
+    }
+    if (editCommit) { editCommit = false; editKey.clear(); }  // field vanished before it could commit
+}
+
+void CadEditor::drawSide() {
+    DrawRectangleRec(side, cDosBlue);
+    DrawLineEx({side.x, side.y}, {side.x, side.y + side.height}, (float)U, cDosCyan);
+    if (termId >= 0) { drawTermSide(); return; }
+    Vector2 m = GetMousePosition();
+    float y = side.y + 4.0f * U;
+    float rowH = 11.0f * U;
+
+    auto item = [&](const char* label, bool active, Color tc = WHITE) -> bool {
+        Rectangle r = {side.x + 2.0f * U, y, side.width - 4.0f * U, rowH};
+        bool hov = !helpOn && CheckCollisionPointRec(m, r);
+        if (active) { DrawRectangleRec(r, cDosCyan); tc = BLACK; }
+        else if (hov) DrawRectangleRec(r, Color{40, 40, 230, 255});
+        txt(label, r.x + 5.0f * U, y + 0.5f * U, tc);
+        y += rowH;
+        return hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    };
+    auto gapRow = [&]() { y += 4.0f * U; };
+    auto zoneHeader = [&](Zone z) {
+        gapRow();
+        bool& vis = layerVis[(int)z];
+        if (item(TextFormat("[%c] %s", vis ? 'X' : ' ', zoneName(z)), false, zoneColor(z))) vis = !vis;
+    };
+    auto toolItem = [&](const char* label, Tool t) {
+        if (item(label, tool == t)) { setTool(t); say("%s", toolName(t)); }
+    };
+
+    toolItem("SELECT / EDIT", Tool::Select);
+    zoneHeader(Zone::Runway);
+    toolItem("  RUNWAY:", Tool::Runway);
+    toolItem("  TAXIWAY:", Tool::Taxiway);
+    toolItem("  TAXIPATH:", Tool::TaxiPath);
+    zoneHeader(Zone::Apron);
+    toolItem("  APRON:", Tool::Apron);
+    toolItem("  STAND:", Tool::Stand);
+    toolItem("  SERVICE ROAD:", Tool::Road);
+    toolItem("  VEHICLE PARK:", Tool::VehiclePark);
+    zoneHeader(Zone::Terminal);
+    toolItem("  TERMINAL:", Tool::Terminal);
+    zoneHeader(Zone::Free);
+    toolItem("  FREEZONE:", Tool::FreeZone);
+    drawSettingsItems(y);
+    if (item("LOAD:", false)) doLoad();
+    if (item("MAIN MENU", false)) result = Result::Menu;
+
+    propY = y + 6.0f * U;
+    drawProps();
+}
+
+void CadEditor::drawCmd() {
+    DrawRectangleRec(cmdbar, BLACK);
+    DrawLineEx({cmdbar.x, cmdbar.y}, {cmdbar.x + cmdbar.width, cmdbar.y}, (float)U, cDosCyan);
+    float lh = 12.0f * U;
+    float y = cmdbar.y + 4.0f * U;
+    int n = (int)log.size();
+    BeginScissorMode((int)cmdbar.x, (int)cmdbar.y, (int)cmdbar.width, (int)cmdbar.height);
+    for (int i = 0; i < 3; i++) {
+        int k = n - 3 + i;
+        if (k >= 0) txt(log[k].c_str(), 6.0f * U, y, cDosGray);
+        y += lh;
+    }
+    bool blink = fmod(GetTime(), 1.0) < 0.5;
+    std::string line = promptText() + " " + cmdBuf + (blink && editKey.empty() ? "_" : "");
+    txt(line.c_str(), 6.0f * U, y, WHITE);
+    EndScissorMode();
+}
+
+void CadEditor::drawHelp() {
+    static const char* lines[] = {
+        "AIRPORT CAD - HELP",
+        "",
+        "MOUSE",
+        "  Left click          pick point / select / drag grips",
+        "  Right click         Enter (finish polygon or path)",
+        "  Right or middle drag   pan            Wheel   zoom",
+        "",
+        "DRAWING",
+        "  RUNWAY (RW)     two head points. Type a number to set the width.",
+        "  TAXIWAY (TW) / APRON (AP) / TERMINAL (TE) / FREEZONE (FZ)",
+        "                  RECT = 3-point rectangle (any angle), POLY = free polygon.",
+        "  STAND (ST)      parking area for 1 aircraft: click centre inside an apron,",
+        "                  then nose direction. CODE A..F sets the size.",
+        "  TAXIPATH (TP)   polyline. Ends snap to a runway centreline, a stand entrance",
+        "                  or another path. Square = START, circle = END, green = attached.",
+        "                  Joining the middle of a path splits it into two sections.",
+        "  Coordinates can be typed:  120,45   or relative  @50,0",
+        "  ANGLE (F8) locks segments to 0/90 or 0/45/90 deg. TRACK (F4) snaps to the",
+        "  extension or perpendicular of the previous segment (green dotted line).",
+        "",
+        "TERMINAL",
+        "  Draw the outside boundary with TERMINAL, select it, EDIT FLOORS / INTERIOR.",
+        "  SECURED and INTL zones name the areas; WALLS are what keeps people out.",
+        "  Security, passport desks and doors go INTO a wall and make the opening.",
+        "  ROOM: click inside a space closed by walls (with a door) = office, WC, shop...",
+        "  QUEUE LINE: draw from where the first person waits back to where people join.",
+        "  JETWAY GATE (floor 1-2) + JETWAY tool = bridge to a stand within 10 m.",
+        "  GROUND GATE (floor 0) + GATE > STANDS = its stands: near on foot, far by bus.",
+        "  R = turn the object being placed or selected by 90 deg, Shift+R by 15 deg.",
+        "",
+        "EDITING (SELECT tool)",
+        "  Click an object, then drag its blue grips. Green + grips add a corner.",
+        "  Drag the body to move. Del on a corner removes it, Del otherwise erases.",
+        "  Exact values: click a field in the PROPERTIES panel, type, Enter.",
+        "",
+        "GROUND SERVICE",
+        "  SERVICE ROAD (RD) polyline for buses, fuel trucks and GSE; VEHICLE PARK (VP)",
+        "  polygon, KIND = GSE / fuel trucks / buses. Stand BOARDING: W S B J.",
+        "  F2 shows the DESIGN GUIDE checklist. TUTORIAL starts the click-by-click lesson.",
+        "  Taxi path direction: select a path, CHANGE DIRECTION (both / one-way).",
+        "  Terminal objects: pick from the OBJECTS palette, click to place,",
+        "  R, right-click or Space turns 90 deg. 3D view: C = cutaway, click an aircraft",
+        "  or a passenger to see what it waits for; O B H = the offices COO, CFO, HR.",
+        "",
+        "KEYS",
+        "  F3 osnap  F4 track  F7 grid  F8 angle  F9 snap  Tab 3D view  Esc cancel/back",
+        "  Ctrl+Z undo   Ctrl+Y redo   Ctrl+S save   Backspace remove last point",
+        "",
+        "COMMANDS   SNAP <m>  WIDTH <m>  CODE <A-F>  ZOOM  UNDO  ERASE  SAVE  LOAD  NEW  3D  MENU",
+        "",
+        "Press F1 or Esc to close",
+    };
+    int n = (int)(sizeof lines / sizeof lines[0]);
+    float lh = 12.0f * U;
+    float w = 520.0f * U, h = n * lh + 20.0f * U;
+    float x = canvas.x + (canvas.width - w) * 0.5f, y = canvas.y + (canvas.height - h) * 0.5f;
+    if (y < topbar.height) y = topbar.height;
+    DrawRectangleRec({x, y, w, h}, cDosBlue);
+    DrawRectangleLinesEx({x, y, w, h}, (float)U, cDosCyan);
+    DrawRectangleLinesEx({x + 3.0f * U, y + 3.0f * U, w - 6.0f * U, h - 6.0f * U}, (float)U, cDosCyan);
+    for (int i = 0; i < n; i++) {
+        bool head = lines[i][0] != ' ' && lines[i][0] != 0;
+        txt(lines[i], x + 14.0f * U, y + 10.0f * U + i * lh, i == 0 ? cDosYel : head ? cDosCyan : WHITE);
+    }
+}
+
+// ---------------------------------------------------------------- frame
+
+CadEditor::Result CadEditor::frame() {
+    result = Result::Stay;
+    layout();
+    if (needFit) { zoomExtents(); needFit = false; }
+    if (termId >= 0 && !term()) leaveTerminal();  // e.g. the terminal was undone away
+    Vector2 m = GetMousePosition();
+    // floating panels: the OBJECTS palette (terminal interior) and the tutorial
+    palRect = {canvas.x + 4.0f * U, canvas.y + 46.0f * U, 176.0f * U, (IC_COUNT + 12) * 11.0f * U + 12.0f * U};
+    tutRect = {canvas.x + 4.0f * U, canvas.y + canvas.height - 180.0f * U, 290.0f * U, 176.0f * U};
+    mouseInCanvas = CheckCollisionPointRec(m, canvas) && !helpOn;
+    if (termId >= 0 && CheckCollisionPointRec(m, palRect)) mouseInCanvas = false;
+    if (tutStep >= 0 && CheckCollisionPointRec(m, tutRect)) mouseInCanvas = false;
+    mouseWorld = s2w(m);
+
+    handleKeyboard();
+    handleCanvasMouse();
+    tutUpdate();
+
+    if (mouseInCanvas) HideCursor(); else ShowCursor();
+
+    ClearBackground(BLACK);
+    BeginScissorMode((int)canvas.x, (int)canvas.y, (int)canvas.width, (int)canvas.height);
+    drawGrid();
+    drawEntities();
+    if (termId >= 0) drawTerminalMode();
+    else drawPending();
+    drawGrips();
+    drawOverlays();
+    if (tutStep >= 0) drawTutorialMarks();
+    else if (guideOn) drawGuide();
+    drawCrosshair();
+    EndScissorMode();
+    if (!helpOn) {
+        if (termId >= 0) drawPalette();
+        if (tutStep >= 0) drawTutorial();
+    }
+
+    drawCmd();
+    drawSide();
+    drawTopBar();
+    if (helpOn) drawHelp();
+
+    if (result != Result::Stay) ShowCursor();
+    return result;
+}

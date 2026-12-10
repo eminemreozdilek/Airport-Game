@@ -1,0 +1,234 @@
+// cad.h - the 2D design map: an old-school CAD style editor for the airport layout.
+#pragma once
+#include "airport.h"
+#include "raylib.h"
+#include <string>
+#include <vector>
+
+enum class Tool { Select, Runway, Taxiway, TaxiPath, Apron, Stand, Terminal, FreeZone, Road, VehiclePark };
+
+struct Sel {
+    EntType type = EntType::None;
+    int id = -1;
+    bool valid() const { return type != EntType::None; }
+};
+
+// Result of snapping a cursor position.
+// Tools of the terminal-interior mode.
+// Room = give a wall-enclosed space a use, Link = say which stands a gate serves.
+enum class TTool { Select, Secured, Intl, Wall, Item, Jetway, Room, Link };
+
+struct TSel {
+    int kind = 0;  // 0 none, 1 zone, 2 wall, 3 item
+    int id = -1;
+};
+
+struct Snap {
+    Vec2 p;
+    int kind = 0;  // 0 none, 1 grid, 2 vertex, 3 runway centreline, 4 stand entry, 5 path node, 6 on path, 7 angle, 8 extension
+    Anchor anchor; // filled when the point attaches to something a taxi path can anchor to
+};
+
+enum GripKind { G_VERTEX, G_MID, G_MOVE, G_WIDTH, G_LENGTH, G_ROTATE };
+
+struct Grip {
+    Vec2 pos;
+    int kind = G_VERTEX;
+    int index = 0;
+};
+
+class CadEditor {
+public:
+    enum class Result { Stay, Menu, View3D };
+
+    void open(Airport* airport, const std::string& savePath);
+    Result frame();  // update + draw, call between BeginDrawing/EndDrawing
+
+    bool dirty = false;
+
+    // Starts the click-by-click tutorial that builds a small airport (cad_tutorial.cpp).
+    void startTutorial();
+
+    // Used by the screenshot/self-test mode.
+    void debugSelect(EntType t, int index);
+    void debugView(Vec2 centre, float pxPerMetre);
+
+private:
+    Airport* ap = nullptr;
+    std::string savePath;
+
+    // view
+    Vec2 cam{0, 0};
+    float zoom = 0.4f;  // pixels per metre
+    bool needFit = true;
+    Rectangle canvas{}, side{}, topbar{}, cmdbar{};
+
+    // settings
+    Tool tool = Tool::Select;
+    Tool lastTool = Tool::Select;
+    bool rectMode = true;
+    bool gridOn = true, snapOn = true, osnapOn = true, helpOn = false;
+    int angleStep = 0;     // 0 = free, 90 or 45 = lock new segments to global angles
+    bool trackOn = true;   // snap to the extension / perpendicular of the previous segment
+    std::vector<Vec2> trackDirs;
+
+    // terminal-interior mode (termId >= 0 while a terminal's floors are being edited)
+    int termId = -1;
+    int floorIdx = 0;
+    TTool ttool = TTool::Select;
+    ItemType itemType = ItemType::Gate;
+    float itemRot = 0;
+    TSel tsel;
+    int jetGate = -1;
+    float snapStep = 5;
+    float rwyWidth = 45, pathWidth = 23, roadWidth = 8;
+    int vparkKind = VP_GSE;  // kind given to the next vehicle park
+    int wallKind = 0;        // terminal mode: 0 = wall, 1 = conveyor belt, 2 = queue line
+    TZoneType roomType = TZoneType::Office;  // use given by the ROOM tool
+    bool guideOn = true;     // step-by-step design guide panel (F2)
+    void drawGuide();
+    float snapOuter = 5;     // airport-map snap step, restored when leaving the terminal interior
+    int palCat = IC_CHECKIN; // open group of the terminal OBJECTS palette
+    Rectangle palRect{}, tutRect{};  // floating panels over the canvas (they swallow mouse clicks)
+    void drawPalette();
+
+    // tutorial (cad_tutorial.cpp)
+    struct TutStep;
+    int tutStep = -1, tutShown = -1;  // -1 = tutorial off
+    std::vector<TutStep> tutSteps();
+    void tutUpdate();
+    void tutView(Vec2 mn, Vec2 mx);
+    void drawTutorialMarks();
+    void drawTutorial();
+    char standCode = 'C';
+    float lastStandRot = kPi / 2;
+    bool layerVis[4] = {true, true, true, true};
+
+    // drawing-in-progress
+    std::vector<Vec2> pend;
+    Anchor pendStart;
+
+    // selection + grips
+    Sel sel;
+    std::vector<Grip> grips;
+    int hotGrip = -1;
+    bool dragging = false, dragMoved = false;
+    Grip dragGrip;
+    Vec2 dragStart;
+    Vector2 dragStartPx{};
+    Airport dragBase;
+
+    // navigation
+    bool panning = false, rDown = false, rMoved = false;
+    Vector2 rStart{}, lastMouse{};
+
+    // command line + property editing
+    std::string cmdBuf;
+    std::vector<std::string> log;
+    std::string editKey, editBuf;
+    bool editCommit = false;
+    float propY = 0;
+
+    std::vector<Airport> undoStack, redoStack;
+
+    // per-frame
+    Vec2 mouseWorld;
+    bool mouseInCanvas = false;
+    Snap curSnap;
+    Result result = Result::Stay;
+
+    // helpers
+    void layout();
+    Vector2 w2s(Vec2 w) const;
+    Vec2 s2w(Vector2 s) const;
+    void say(const char* fmt, ...);
+    void pushUndo();
+    void undo();
+    void redo();
+    void setTool(Tool t);
+    void zoomExtents();
+    bool visible(EntType t) const { return layerVis[(int)zoneOf(t)]; }
+    bool isSel(EntType t, int id) const { return sel.type == t && sel.id == id; }
+    std::string newName(EntType t) const;
+
+    Snap snapPoint(Vec2 raw, bool pathMode, const Vec2* orthoBase, Sel exclude) const;
+    Sel pick(Vec2 w) const;
+    void buildGrips();
+    int gripAt(Vector2 px) const;
+    void applyDrag(Vec2 w);
+    float standRotFromMouse(Vec2 centre) const;
+
+    // input
+    void handleKeyboard();
+    void handleCanvasMouse();
+    void beginSelectPress();
+    void onCanvasClick(const Snap& s);
+    void onEnter();
+    void onCancel();
+    void onNumber(float v);
+    void execCommand(std::string s);
+    void deleteSelection();
+    void createArea(std::vector<Vec2> pts);
+    void createStand(Vec2 centre, float rot);
+    void finishPath(const Anchor& endAnchor);
+    void doSave();
+    void doLoad();
+    std::string promptText() const;
+
+    // drawing
+    void drawGrid();
+    void drawEntities();
+    void drawPoly(const PolyArea& p, EntType t);
+    void drawRunwayShape(Vec2 a, Vec2 b, float width, Color c, bool selected, const char* name);
+    void drawStandShape(const Stand& s, Color c, bool selected, bool label);
+    // dir: 0 = both-way arrows, 1 = start->end, 2 = end->start, 3 = no arrows
+    void drawPathShape(const std::vector<Vec2>& pts, float width, Color c, bool selected, int dir = 3);
+    void drawPending();
+    void drawGrips();
+    void drawOverlays();
+    void drawCrosshair();
+    void drawTopBar();
+    void drawSide();
+    void drawProps();
+    void drawCmd();
+    void drawHelp();
+    bool field(const char* label, std::string& val, const char* key);
+    void infoLine(const char* text, Color c);
+    bool propButton(const char* label);
+    void drawSnapMarker(const std::string& readout);
+    void drawJetways();
+    void drawSettingsItems(float& y);
+    bool sideItem(float& y, const char* label, bool active, Color tc);
+
+    // terminal-interior mode (cad_terminal.cpp)
+    PolyArea* term();
+    const PolyArea* term() const;
+    Floor* curFloor();
+    const Floor* curFloor() const;
+    void enterTerminal(int id);
+    void leaveTerminal();
+    void setTTool(TTool t, ItemType it = ItemType::Gate);
+    TSel termPick(Vec2 w) const;
+    void termBuildGrips();
+    void termSelectPress();
+    void termClick(const Snap& s);
+    void termEnter();
+    void termCancel();
+    void termDelete();
+    void termApplyDrag(Vec2 w);
+    void termCreateZone(std::vector<Vec2> pts);
+    void termFinishWall();
+    void termLinkStand(int gateId, int standId);  // gate of this floor <-> stand: bridge, walk or bus
+    bool termRotate(float step);                 // turns the armed / selected object; false = nothing to turn
+    // Puts a door / checkpoint into the nearest interior wall. autoFace: security faces the secured side.
+    bool termSnapOpening(TermItem& it, bool autoFace) const;
+    void drawTermNav(int pass);                  // 0 = rooms (under the walls), 1 = lines, gate links, problems
+public:
+    void debugTerminal(int floor, Vec2 centre, float pxPerMetre, int selItem = -1);
+private:
+    bool termCommand(const std::string& cmd, const std::string& arg);
+    std::string termPrompt() const;
+    void drawTerminalMode();
+    void drawTermSide();
+    void drawTermProps();
+};

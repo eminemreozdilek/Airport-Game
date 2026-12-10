@@ -1,0 +1,31 @@
+# Build output, saved airports (bin/saves), shader error log
+bin/
+
+# Downloaded by setup.bat, pinned in requirements.txt
+tools/
+external/raylib/
+.setup-tmp/
+
+# Compiler leftovers anywhere else
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# VS Code: share the project files, nothing personal
+.vscode/*
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/c_cpp_properties.json
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Claude Code: personal settings stay local
+.claude/settings.local.json
+
+# Windows and editor leftovers
+Thumbs.db
+desktop.ini
+*.swp
+*~

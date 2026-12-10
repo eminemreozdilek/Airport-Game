@@ -1,0 +1,65 @@
+// view3d.h - builds the 3D world from the 2D design data.
+#pragma once
+#include "airport.h"
+#include "raylib.h"
+#include <string>
+
+class Sim;
+
+// An aircraft in the air (main menu fly-past). pos is the design-map position.
+struct FlyingAircraft {
+    bool on = false;
+    Vec2 pos;
+    float alt = 0, rot = 0, pitch = 0;   // metres, radians CCW from +X, degrees nose-up
+};
+
+// Renders the whole airport, lit and shadowed, into the current frame (call between BeginDrawing
+// and EndDrawing, outside any BeginMode3D). focus / focusDist say where the camera is looking and
+// from how far: the shadow map is centred there.
+// cutFloor >= 0 draws every terminal as a cutaway section through that floor (roof and upper
+// floors removed, walls cut low) so the interior layout is visible.
+// sim != nullptr draws the running operations (aircraft, vehicles, people) instead of the still life.
+void renderAirport3D(const Airport& ap, Camera3D cam, Vec2 focus, float focusDist, int cutFloor = -1,
+                     const FlyingAircraft* fly = nullptr, const Sim* sim = nullptr);
+
+Camera3D orbitCamera(Vec2 target, float yaw, float pitch, float distance);
+
+class View3D {
+public:
+    void open(const Airport* airport, Sim* operations = nullptr, const std::string& savePath = "");
+    bool frame();  // returns true when the user wants to go back to the design map
+    // Self-test screenshots: put the camera somewhere specific (cutFloorIdx >= 0 opens the cutaway).
+    void debugView(Vec2 tgt, float yawRad, float pitchRad, float dist, int cutFloorIdx = -1);
+    // Self-test: runs the operations forward until the named situation happens and looks at it.
+    void debugSim(const std::string& what);
+
+private:
+    const Airport* ap = nullptr;
+    Vec2 target;
+    float yaw = 0.6f, pitch = 0.5f, distance = 1500;
+    bool cut = false;     // cutaway section view of the terminals
+    int cutFloor = 0;     // floor the section is cut through
+    bool labels = true;   // name tags over the objects of the cut floor
+    // operations
+    Sim* sim = nullptr;
+    bool board = true;    // flight board panel
+    int page = 0;         // the office that is open: 0 = none, 1 = COO, 2 = CFO, 3 = HR
+    int tab[4] = {0, 0, 0, 0};   // the tab shown in each office
+    int sel = -1;         // selected flight id
+    int selPax = -1;      // selected passenger (handle for Sim::paxInfo) ...
+    unsigned selPaxSeed = 0;     // ... and the seed that tells whether it is still the same person
+    bool follow = false;  // camera follows the selected flight or passenger
+    float scroll[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int ofSel = -1;       // COO schedule: the flight being changed
+    std::string ofMsg;    // ... and what the last change did
+    Vector2 pressAt = {0, 0};
+    bool pressed = false; // the left button went down over the 3D world (a click without a drag picks)
+    Rectangle detailRect(float H) const;
+    void pick(Camera3D cam, Vector2 mp);
+    void officePage(float W, float H, Vector2 mp, bool click);
+    void cooPage(Rectangle body, Vector2 mp, bool click);
+    void cfoPage(Rectangle body, Vector2 mp, bool click);
+    void hrPage(Rectangle body, Vector2 mp, bool click);
+    void flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam);
+    void paxPanel(float W, float H, Vector2 mp, Camera3D cam);
+};

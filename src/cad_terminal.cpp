@@ -1,0 +1,1638 @@
+// cad_terminal.cpp - terminal-interior mode of the design map.
+// The terminal polygon drawn on the airport map is the outside boundary. In this mode each
+// floor gets its passenger zones (Free = everything not zoned, Secured, International inside
+// Secured), walls, gates and service points, and gates are linked to stands with jetways.
+// Walls are what really stops people; rooms (office, WC, shop, cafe ...) are spaces closed by
+// walls that are given a use; queue lines say where a line forms. The walking grid (termnav)
+// checks the design: closed rooms, leaks into the secured zone, gates that cannot be reached.
+#include "cad.h"
+#include "sim.h"
+#include "termnav.h"
+#include "ui.h"
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+
+static const float kPickPx = 8.0f;
+constexpr Color cZoneFree = {60, 255, 90, 255};
+constexpr Color cZoneSecured = {255, 200, 40, 255};
+constexpr Color cZoneIntl = {205, 90, 255, 255};
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static std::string num(float v, int dec = 1) {
+    char b[32];
+    snprintf(b, sizeof b, "%.*f", dec, v);
+    return b;
+}
+
+static void centredText(const char* s, float cx, float cy, Color c) {
+    txt(s, cx - txtW(s) * 0.5f, cy - 5.0f * U, c);
+}
+
+static void dashLine(Vector2 a, Vector2 b, float dash, float gap, Color c, float th) {
+    float dx = b.x - a.x, dy = b.y - a.y;
+    float L = sqrtf(dx * dx + dy * dy);
+    if (L < 1) return;
+    if (L / (dash + gap) > 1500) { DrawLineEx(a, b, th, c); return; }
+    dx /= L; dy /= L;
+    for (float s = 0; s < L; s += dash + gap) {
+        float e = fminf(L, s + dash);
+        DrawLineEx({a.x + dx * s, a.y + dy * s}, {a.x + dx * e, a.y + dy * e}, th, c);
+    }
+}
+
+// Neon colour of an object on the floor plan, by palette group.
+static Color itemColor(ItemType t) {
+    switch (itemCat(t)) {
+        case IC_ACCESS: return cZoneFree;
+        case IC_CHECKIN: return cDosYel;
+        case IC_SECURITY: return cStand;
+        case IC_GATES: return cRunway;
+        case IC_BAGGAGE: return cFree;
+        case IC_SEATING: return Color{120, 200, 255, 255};
+        case IC_SHOPS: return Color{255, 120, 200, 255};
+        case IC_SERVICES: return Color{200, 200, 220, 255};
+        default: return Color{150, 170, 255, 255};
+    }
+}
+
+static Color zoneColor(TZoneType t) { return t == TZoneType::Intl ? cZoneIntl : cZoneSecured; }
+
+constexpr Color cQueue = {190, 255, 90, 255};
+
+// The room colour of the 3D view, pushed to full brightness for the black plan.
+static Color roomColor(TZoneType t) {
+    unsigned char r, g, b;
+    roomRGB(t, r, g, b);
+    float m = 255.0f / (float)std::max(std::max((int)r, (int)g), std::max((int)b, 1));
+    return Color{(unsigned char)(r * m), (unsigned char)(g * m), (unsigned char)(b * m), 255};
+}
+
+static const char* wallKindName(int k) { return k == WK_CONVEYOR ? "CONVEYOR BELT" : k == WK_QUEUE ? "QUEUE LINE" : "WALL"; }
+
+template <class V> static auto byId(V& v, int id) -> decltype(&v[0]) {
+    for (auto& e : v) if (e.id == id) return &e;
+    return nullptr;
+}
+
+// ---------------------------------------------------------------- state
+
+PolyArea* CadEditor::term() { return termId >= 0 ? ap->findPoly(EntType::Terminal, termId) : nullptr; }
+const PolyArea* CadEditor::term() const { return termId >= 0 ? ap->findPoly(EntType::Terminal, termId) : nullptr; }
+
+Floor* CadEditor::curFloor() {
+    PolyArea* t = term();
+    if (!t || t->floors.empty()) return nullptr;
+    int i = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+    return &t->floors[i];
+}
+
+const Floor* CadEditor::curFloor() const {
+    const PolyArea* t = term();
+    if (!t || t->floors.empty()) return nullptr;
+    int i = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+    return &t->floors[i];
+}
+
+void CadEditor::enterTerminal(int id) {
+    PolyArea* t = ap->findPoly(EntType::Terminal, id);
+    if (!t || t->pts.empty()) return;
+    if (t->floors.empty()) {
+        Floor f;
+        f.label = "GROUND";
+        f.height = 6;
+        t->floors.push_back(f);
+        ap->resolve();
+        dirty = true;
+    }
+    tool = Tool::Select;
+    sel = {};
+    pend.clear();
+    termId = id;
+    floorIdx = 0;
+    ttool = TTool::Select;
+    tsel = {};
+    jetGate = -1;
+    dragging = false;
+    snapOuter = snapStep;
+    snapStep = 1;  // furniture needs a finer grid than the airfield
+
+    Vec2 mn = t->pts[0], mx = mn;
+    for (auto& p : t->pts) {
+        mn.x = fminf(mn.x, p.x); mn.y = fminf(mn.y, p.y);
+        mx.x = fmaxf(mx.x, p.x); mx.y = fmaxf(mx.y, p.y);
+    }
+    cam = (mn + mx) * 0.5f;
+    zoom = fminf(canvas.width / (fmaxf(mx.x - mn.x, 20.0f) * 1.45f), canvas.height / (fmaxf(mx.y - mn.y, 20.0f) * 1.7f));
+    say("TERMINAL %s interior. The red outline is the outside boundary; everything not zoned is the FREE zone.", t->name.c_str());
+    say("Zones name the areas, WALLS keep people out. Objects: pick from the palette, click to place. R (or right-click) turns an object, Shift+R by 15 deg. Esc = back.");
+}
+
+void CadEditor::debugTerminal(int floor, Vec2 centre, float pxPerMetre, int selItem) {
+    if (ap->terminals.empty()) return;
+    enterTerminal(ap->terminals[0].id);
+    floorIdx = floor;
+    cam = centre;
+    zoom = pxPerMetre;
+    needFit = false;
+    guideOn = false;
+    if (Floor* f = curFloor()) {
+        if (selItem >= 0 && selItem < (int)f->items.size()) tsel = {3, f->items[selItem].id};
+        else if (selItem <= -2 && -selItem - 2 < (int)f->zones.size()) tsel = {1, f->zones[-selItem - 2].id};
+    }
+}
+
+void CadEditor::leaveTerminal() {
+    if (termId >= 0) snapStep = snapOuter;
+    termId = -1;
+    tsel = {};
+    jetGate = -1;
+    ttool = TTool::Select;
+    pend.clear();
+    dragging = false;
+    sel = {};
+    say("Back on the airport map.");
+}
+
+void CadEditor::setTTool(TTool t, ItemType it) {
+    ttool = t;
+    itemType = it;
+    pend.clear();
+    tsel = {};
+    jetGate = -1;
+    dragging = false;
+}
+
+// ---------------------------------------------------------------- picking / editing
+
+TSel CadEditor::termPick(Vec2 w) const {
+    const Floor* f = curFloor();
+    if (!f) return {};
+    float tol = kPickPx * U / zoom;
+    for (auto& it : f->items) {
+        Vec2 c[4];
+        it.corners(c);
+        std::vector<Vec2> q(c, c + 4);
+        if (insideOrOn(w, q, tol)) return {3, it.id};
+    }
+    for (auto& wl : f->walls)
+        for (size_t i = 0; i + 1 < wl.pts.size(); i++)
+            if (distPointSeg(w, wl.pts[i], wl.pts[i + 1]) <= tol) return {2, wl.id};
+    for (auto& z : f->zones) {
+        size_t n = z.pts.size();
+        if (isRoom(z.type)) {   // a room is picked at its marker or anywhere inside it (below)
+            if (n && dist(w, z.pts[0]) <= tol * 1.6f) return {1, z.id};
+            continue;
+        }
+        for (size_t i = 0; i < n; i++)
+            if (distPointSeg(w, z.pts[i], z.pts[(i + 1) % n]) <= tol) return {1, z.id};
+    }
+    if (const PolyArea* t = term()) {
+        int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+        if (const NavRoom* r = navFor(*t, true).roomAt(fi, w))
+            if (byId(f->zones, r->zone)) return {1, r->zone};
+    }
+    for (auto ty : {TZoneType::Intl, TZoneType::Secured})
+        for (auto& z : f->zones)
+            if (z.type == ty && pointInPoly(w, z.pts)) return {1, z.id};
+    return {};
+}
+
+void CadEditor::termBuildGrips() {
+    Floor* f = curFloor();
+    if (!f || !tsel.kind) return;
+    if (tsel.kind == 1) {
+        TermZone* z = byId(f->zones, tsel.id);
+        if (!z) { tsel = {}; return; }
+        int n = (int)z->pts.size();
+        if (isRoom(z->type)) {   // a room is its marker only: the walls are its shape
+            if (n) grips.push_back({z->pts[0], G_VERTEX, 0});
+            return;
+        }
+        for (int i = 0; i < n; i++) grips.push_back({z->pts[i], G_VERTEX, i});
+        for (int i = 0; i < n; i++) grips.push_back({(z->pts[i] + z->pts[(i + 1) % n]) * 0.5f, G_MID, i});
+    } else if (tsel.kind == 2) {
+        TermWall* w = byId(f->walls, tsel.id);
+        if (!w) { tsel = {}; return; }
+        int n = (int)w->pts.size();
+        for (int i = 0; i < n; i++) grips.push_back({w->pts[i], G_VERTEX, i});
+        for (int i = 0; i + 1 < n; i++) grips.push_back({(w->pts[i] + w->pts[i + 1]) * 0.5f, G_MID, i});
+    } else {
+        TermItem* it = byId(f->items, tsel.id);
+        if (!it) { tsel = {}; return; }
+        float w, d;
+        itemSize(it->type, w, d);
+        Vec2 dir = {cosf(it->rot), sinf(it->rot)};
+        grips.push_back({it->pos + dir * (d * 0.5f + 14.0f * U / zoom), G_ROTATE, 0});
+    }
+}
+
+void CadEditor::termSelectPress() {
+    Vector2 m = GetMousePosition();
+    buildGrips();
+    int g = gripAt(m);
+    if (g < 0) {
+        tsel = termPick(mouseWorld);
+        buildGrips();
+        g = gripAt(m);
+        if (!tsel.kind) return;
+    }
+    dragBase = *ap;
+    dragStart = mouseWorld;
+    dragStartPx = m;
+    dragMoved = false;
+    dragging = true;
+    if (g >= 0) dragGrip = grips[g];
+    else dragGrip = {mouseWorld, G_MOVE, -1};
+}
+
+void CadEditor::termApplyDrag(Vec2 w) {
+    *ap = dragBase;
+    Floor* f = curFloor();
+    if (!f) return;
+    Vec2 d = w - dragStart;
+    if (snapOn) { d.x = roundf(d.x / snapStep) * snapStep; d.y = roundf(d.y / snapStep) * snapStep; }
+    Sel ex{EntType::None, tsel.id};
+    int gi = dragGrip.index;
+    auto editPts = [&](std::vector<Vec2>& pts) {
+        int n = (int)pts.size();
+        if (dragGrip.kind == G_VERTEX && gi >= 0 && gi < n) pts[gi] = snapPoint(w, false, nullptr, ex).p;
+        else if (dragGrip.kind == G_MID && gi >= 0 && gi < n) pts.insert(pts.begin() + gi + 1, snapPoint(w, false, nullptr, ex).p);
+        else if (dragGrip.kind == G_MOVE) for (auto& q : pts) q += d;
+    };
+    if (tsel.kind == 1) {
+        if (TermZone* z = byId(f->zones, tsel.id)) {
+            if (!isRoom(z->type)) editPts(z->pts);
+            else if (!z->pts.empty()) z->pts[0] = dragGrip.kind == G_VERTEX ? w : z->pts[0] + (w - dragStart);   // not snapped: grid points lie on walls
+        }
+    } else if (tsel.kind == 2) {
+        if (TermWall* wl = byId(f->walls, tsel.id)) editPts(wl->pts);
+    } else if (tsel.kind == 3) {
+        if (TermItem* it = byId(f->items, tsel.id)) {
+            if (itemOnWall(it->type)) {   // slides along the outer wall, always facing out
+                it->pos += w - dragStart;
+                Vec2 q, o;
+                if (PolyArea* tm = term())
+                    if (nearestWall(*tm, it->pos, q, o)) { it->pos = q; it->rot = atan2f(o.y, o.x); }
+            } else if (dragGrip.kind == G_ROTATE) {
+                Vec2 v = w - it->pos;
+                if (len(v) > 0.2f) {
+                    float a = atan2f(v.y, v.x);
+                    if (snapOn) a = roundf(a / rad(15)) * rad(15);
+                    it->rot = a;
+                    itemRot = a;
+                }
+            } else {
+                it->pos += d;
+                termSnapOpening(*it, false);   // doors and checkpoints stay in their wall
+            }
+        }
+    }
+    ap->resolve();
+}
+
+bool CadEditor::termSnapOpening(TermItem& it, bool autoFace) const {
+    const Floor* f = curFloor();
+    Vec2 q, al;
+    if (!f || !itemOpening(it.type) || !nearestInnerWall(*f, it.pos, q, al) || dist(q, it.pos) > 4.0f) return false;
+    Vec2 n = perp(al);
+    float sg = dot(Vec2{cosf(it.rot), sinf(it.rot)}, n) >= 0 ? 1.0f : -1.0f;
+    if (autoFace && (it.type == ItemType::Security || it.type == ItemType::ExitDoor)) {
+        // security is walked into the secured side, a one-way exit out of it
+        int za = (int)zoneAt(*f, q + n * 3.0f), zb = (int)zoneAt(*f, q - n * 3.0f);
+        if (za != zb) sg = ((za > zb) == (it.type == ItemType::Security)) ? 1.0f : -1.0f;
+    }
+    it.pos = q;
+    it.rot = atan2f(n.y * sg, n.x * sg);
+    return true;
+}
+
+bool CadEditor::termRotate(float step) {
+    Floor* f = curFloor();
+    if (!f) return false;
+    auto turned = [&](float rot, bool inWall) { return fmodf(rot + (inWall ? kPi : step) + 4 * kPi, 2 * kPi); };
+    if (ttool == TTool::Item) {
+        if (itemOnWall(itemType)) { say("%s always faces out of the wall it is in.", itemName(itemType)); return true; }
+        TermItem probe;
+        probe.type = itemType;
+        probe.pos = curSnap.p;
+        probe.rot = itemRot;
+        itemRot = turned(itemRot, termSnapOpening(probe, false));
+        return true;
+    }
+    if (ttool == TTool::Select && tsel.kind == 3) {
+        TermItem* it = byId(f->items, tsel.id);
+        if (!it) return false;
+        if (itemOnWall(it->type)) { say("%s always faces out of the wall it is in.", itemName(it->type)); return true; }
+        TermItem probe = *it;
+        bool inWall = termSnapOpening(probe, false) && dist(probe.pos, it->pos) < 0.8f;
+        pushUndo();
+        it->rot = turned(it->rot, inWall);
+        itemRot = it->rot;
+        say("%s %s: %.0f deg%s", itemName(it->type), it->name.c_str(), deg(it->rot), inWall ? " (turned round in its wall)" : "");
+        return true;
+    }
+    return false;
+}
+
+void CadEditor::termFinishWall() {
+    PolyArea* t = term();
+    Floor* f = curFloor();
+    if (!t || !f || pend.size() < 2) return;
+    std::vector<Vec2> pts = pend;
+    if (wallKind == WK_WALL && dist(pts.front(), pts.back()) > 0.05f)
+        for (Vec2* e : {&pts.front(), &pts.back()}) {   // an end that stops just short of a wall is pulled onto it, so rooms close
+            Vec2 q, o;
+            if (nearestWall(*t, *e, q, o) && dist(q, *e) < 1.5f) *e = q;
+            else if (nearestInnerWall(*f, *e, q, o) && dist(q, *e) < 1.5f) *e = q;
+        }
+    pushUndo();
+    TermWall w;
+    w.id = ap->newId();
+    w.kind = wallKind;
+    w.pts = pts;
+    f->walls.push_back(w);
+    float L = 0;
+    for (size_t i = 0; i + 1 < pts.size(); i++) L += dist(pts[i], pts[i + 1]);
+    pend.clear();
+    if (wallKind == WK_QUEUE) {
+        const NavQueue* q = nullptr;
+        for (auto& e : navFor(*t).queues) if (e.wall == w.id) q = &e;
+        if (q && !q->services.empty())
+            say("QUEUE LINE created: %.0f m = room for %d people, in front of %d %s position(s).", L, (int)(L / kQueuePitch),
+                (int)q->services.size(), svcName(q->kind));
+        else say("QUEUE LINE created, but it REACHES NO DESK: its first point must be where the first person waits, in front of a desk or checkpoint.");
+    } else say("%s created: %.1f m.", wallKindName(wallKind), L);
+}
+
+void CadEditor::termCreateZone(std::vector<Vec2> pts) {
+    PolyArea* t = term();
+    Floor* f = curFloor();
+    if (!t || !f) return;
+    if (pts.size() < 3 || fabsf(polyArea(pts)) < 1.0f) { say("Zone is too small - ignored."); pend.clear(); return; }
+    pushUndo();
+    TermZone z;
+    z.id = ap->newId();
+    z.type = ttool == TTool::Intl ? TZoneType::Intl : TZoneType::Secured;
+    z.pts = std::move(pts);
+    f->zones.push_back(z);
+    std::string problem = zoneProblem(*t, *f, f->zones.back());
+    say("%s ZONE created: %.0f m2.%s%s", z.type == TZoneType::Intl ? "INTERNATIONAL" : "SECURED", fabsf(polyArea(z.pts)),
+        problem.empty() ? "" : "  WARNING: ", problem.c_str());
+    pend.clear();
+}
+
+void CadEditor::termClick(const Snap& s) {
+    PolyArea* t = term();
+    Floor* f = curFloor();
+    if (!t || !f) return;
+    switch (ttool) {
+        case TTool::Secured:
+        case TTool::Intl: {
+            if (rectMode) {
+                if (pend.size() < 2) {
+                    if (pend.size() == 1 && dist(pend[0], s.p) < 0.2f) break;
+                    pend.push_back(s.p);
+                } else {
+                    Vec2 a = pend[0], b = pend[1];
+                    Vec2 n = perp(normalize(b - a));
+                    float d = dot(s.p - a, n);
+                    termCreateZone({a, b, b + n * d, a + n * d});
+                }
+            } else {
+                if (pend.size() >= 3 && dist(pend[0], s.p) * zoom < kPickPx * U) termCreateZone(pend);
+                else if (pend.empty() || dist(pend.back(), s.p) > 0.2f) pend.push_back(s.p);
+            }
+            break;
+        }
+        case TTool::Wall:
+            if (wallKind == WK_WALL && pend.size() >= 3 && dist(pend[0], s.p) * zoom < kPickPx * U) {   // back on the first point: a closed room
+                pend.push_back(pend[0]);
+                termFinishWall();
+            } else if (pend.empty() || dist(pend.back(), s.p) > 0.2f) pend.push_back(s.p);
+            break;
+        case TTool::Room: {
+            Vec2 w = s.kind ? mouseWorld : s.p;   // any point of the room will do: not snapped (grid points lie on walls)
+            if (!pointInPoly(w, t->pts)) { say("Click inside a room of the terminal."); break; }
+            int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+            if (const NavRoom* r = navFor(*t).roomAt(fi, w)) {
+                TermZone* z = byId(f->zones, r->zone);
+                if (z && z->type != roomType) {
+                    pushUndo();
+                    z->type = roomType;
+                    say("This room is now a %s.", roomName(roomType));
+                } else say("This room already is a %s.", roomName(roomType));
+                break;
+            }
+            pushUndo();
+            TermZone z;
+            z.id = ap->newId();
+            z.type = roomType;
+            z.pts = {w};
+            f->zones.push_back(z);
+            const NavRoom* nr = nullptr;
+            for (auto& e : navFor(*t).rooms) if (e.zone == z.id) nr = &e;
+            if (nr && nr->problem.empty()) {
+                float rent = roomRent(roomType) * nr->area;
+                if (rent > 0) say("%s: %.0f m2, %d door(s). A tenant fits it out and pays %.0f a day in rent.", roomName(roomType), nr->area, nr->doors, rent);
+                else say("%s: %.0f m2, %d door(s). It is furnished by its use.", roomName(roomType), nr->area, nr->doors);
+            } else say("%s marked, but: %s.", roomName(roomType), nr ? nr->problem.c_str() : "?");
+            break;
+        }
+        case TTool::Link: {
+            Vec2 w = s.kind ? mouseWorld : s.p;
+            float tol = kPickPx * U / zoom;
+            bool picked = false;
+            for (auto& it : f->items) {
+                if (it.type != ItemType::Gate && it.type != ItemType::BusGate) continue;
+                Vec2 c[4];
+                it.corners(c);
+                std::vector<Vec2> q(c, c + 4);
+                if (!insideOrOn(w, q, tol)) continue;
+                jetGate = it.id;
+                picked = true;
+                say("%s %s: click the stands it serves (a linked stand again = unlink). Esc = done.", itemName(it.type), it.name.c_str());
+                break;
+            }
+            if (picked) break;
+            const TermItem* g = jetGate >= 0 ? byId(f->items, jetGate) : nullptr;
+            if (!g) { say("Click a gate on this floor first (jetway gate upstairs, ground gate downstairs)."); break; }
+            Stand* st = nullptr;
+            for (auto& sd : ap->stands) {
+                Vec2 dv = w - sd.pos;
+                if (fabsf(dot(dv, sd.nose())) <= sd.length * 0.5f && fabsf(dot(dv, sd.side())) <= sd.width * 0.5f) { st = &sd; break; }
+            }
+            if (!st) { say("Click a stand (parking area), or another gate."); break; }
+            termLinkStand(g->id, st->id);
+            break;
+        }
+        case TTool::Item: {
+            {   // two kinds of gate: jetway gates upstairs, ground gates on the ground floor
+                int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+                if (itemType == ItemType::Gate && (fi < 1 || fi > kJetwayMaxFloor)) {
+                    say(fi < 1 ? "A JETWAY GATE goes on floor 1 or 2, above the ground. Down here place a GROUND GATE (bus or walk) - or add a floor first."
+                               : "A JETWAY GATE goes on floor 1 or 2: a bridge does not reach higher.");
+                    break;
+                }
+                if (itemType == ItemType::BusGate && fi != 0) { say("A GROUND GATE goes on the ground floor (F0). Up here place a JETWAY GATE."); break; }
+            }
+            Vec2 ipos = s.p, wallOut{0, 0};
+            float irot = itemRot;
+            bool onWall = itemOnWall(itemType);
+            if (onWall) {  // doors and gates jump into the nearest outer wall and face outwards
+                Vec2 q;
+                if (!nearestWall(*t, s.p, q, wallOut) || dist(q, s.p) > 30.0f) {
+                    say("%s goes into the outer wall: click near the red terminal outline.", itemName(itemType));
+                    break;
+                }
+                ipos = q;
+                irot = atan2f(wallOut.y, wallOut.x);
+            } else if (!insideOrOn(s.p, t->pts)) { say("%s must be placed inside the terminal boundary.", itemName(itemType)); break; }
+
+            else if (itemOpening(itemType)) {   // doors and checkpoints go into an interior wall and make the opening in it
+                TermItem probe;
+                probe.type = itemType;
+                probe.pos = s.p;
+                probe.rot = itemRot;
+                if (termSnapOpening(probe, true)) { ipos = probe.pos; irot = probe.rot; }
+                else if (itemType == ItemType::Door || itemType == ItemType::ExitDoor) {
+                    say("%s goes into an interior wall: draw the WALL first, then click on it.", itemName(itemType));
+                    break;
+                }
+            }
+            pushUndo();
+            TermItem it;
+            it.id = ap->newId();
+            it.type = itemType;
+            it.pos = ipos;
+            it.rot = irot;
+            for (int i = 1;; i++) {
+                it.name = std::string(itemCode(itemType)) + std::to_string(i);
+                bool used = false;
+                for (auto& o : f->items) if (o.name == it.name) used = true;
+                if (!used) break;
+            }
+            f->items.push_back(it);
+            if (isGate(itemType)) {
+                // every gate gets a desk for the boarding-pass check, just inside and beside the door
+                Vec2 along = perp(wallOut);
+                for (float sg : {1.0f, -1.0f}) {
+                    Vec2 dp = ipos - wallOut * 4.5f + along * (5.0f * sg);
+                    if (!pointInPoly(dp, t->pts)) continue;
+                    TermItem dk;
+                    dk.id = ap->newId();
+                    dk.type = ItemType::GateDesk;
+                    dk.pos = dp;
+                    dk.rot = atan2f(-wallOut.y, -wallOut.x);
+                    for (int i = 1;; i++) {
+                        dk.name = std::string(itemCode(ItemType::GateDesk)) + std::to_string(i);
+                        bool used = false;
+                        for (auto& o : f->items) if (o.name == dk.name) used = true;
+                        if (!used) break;
+                    }
+                    f->items.push_back(dk);
+                    say("Gate desk %s added beside the gate (move or delete it like any object).", dk.name.c_str());
+                    break;
+                }
+            }
+            ap->resolve();
+            std::string problem = itemProblem(*t, *f, it);
+            say("%s %s placed in the %s zone.%s%s", itemName(it.type), it.name.c_str(), paxZoneName(zoneAt(*f, it.pos)),
+                problem.empty() ? "" : "  WARNING: ", problem.c_str());
+            break;
+        }
+        case TTool::Jetway: {
+            Vec2 w = mouseInCanvas ? mouseWorld : s.p;
+            if (jetGate < 0) {
+                float tol = kPickPx * U / zoom;
+                for (auto& it : f->items) {
+                    if (it.type != ItemType::Gate) continue;
+                    Vec2 c[4];
+                    it.corners(c);
+                    std::vector<Vec2> q(c, c + 4);
+                    if (insideOrOn(w, q, tol)) { jetGate = it.id; say("Gate %s selected. Now click the stand to connect.", it.name.c_str()); break; }
+                }
+                if (jetGate < 0) say("Click a JETWAY GATE on this floor first (floor 1 or 2).");
+            } else {
+                Stand* st = nullptr;
+                for (auto& sd : ap->stands) {
+                    Vec2 dv = w - sd.pos;
+                    if (fabsf(dot(dv, sd.nose())) <= sd.length * 0.5f && fabsf(dot(dv, sd.side())) <= sd.width * 0.5f) { st = &sd; break; }
+                }
+                if (!st) { say("Click a stand (parking area)."); break; }
+                termLinkStand(jetGate, st->id);
+                jetGate = -1;
+            }
+            break;
+        }
+        default: break;
+    }
+}
+
+// Links a stand to a gate of the floor being edited. A jetway gate gets a bridge to the stand; a
+// stand that already has a bridge to another floor keeps it, and the bridge then serves both
+// floors. A ground gate takes the passengers on foot (stand at the terminal) or by apron bus.
+void CadEditor::termLinkStand(int gid, int sid) {
+    PolyArea* t = ap->findPoly(EntType::Terminal, termId);
+    Floor* f = curFloor();
+    const TermItem* g = f ? byId(f->items, gid) : nullptr;
+    Stand* st = ap->findStand(sid);
+    if (!t || !g || !st) return;
+    int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+    std::string gname = g->name, sname = st->name;
+    bool jet = g->type == ItemType::Gate;
+    if (st->gateId == gid || st->gate2Id == gid) {   // linked already: unlink
+        pushUndo();
+        st = ap->findStand(sid);
+        if (st->gate2Id == gid) st->gate2Id = -1;
+        else if (st->gate2Id >= 0) { st->gateId = st->gate2Id; st->gate2Id = -1; }
+        else {
+            st->gateId = -1;
+            if (st->boarding == Boarding::Jetway) st->boarding = Boarding::StairCar;
+        }
+        ap->resolve();
+        say("Stand %s no longer belongs to gate %s.", sname.c_str(), gname.c_str());
+        return;
+    }
+    float gap = standTerminalGap(*st, *t);
+    if (jet) {
+        if (fi < 1 || fi > kJetwayMaxFloor) { say("Gate %s is on floor %d: a jetway works from floor 1 or 2 only.", gname.c_str(), fi); return; }
+        if (gap > kJetwayMaxGap) {
+            say("Stand %s is %.1f m from the terminal - a jetway reaches at most %.0f m. Link it to a GROUND GATE (apron bus) or move the stand.",
+                sname.c_str(), gap, kJetwayMaxGap);
+            return;
+        }
+        pushUndo();
+        st = ap->findStand(sid);
+        for (auto& sd : ap->stands) {   // one bridge per gate
+            if (sd.id == sid) continue;
+            if (sd.gate2Id == gid) sd.gate2Id = -1;
+            if (sd.gateId == gid && sd.boarding == Boarding::Jetway) {
+                if (sd.gate2Id >= 0) { sd.gateId = sd.gate2Id; sd.gate2Id = -1; }
+                else { sd.boarding = Boarding::StairCar; sd.gateId = -1; }
+            }
+        }
+        const PolyArea* t1 = nullptr;
+        int f1 = 0;
+        const TermItem* g1 = st->boarding == Boarding::Jetway ? ap->findGate(st->gateId, &t1, &f1) : nullptr;
+        if (g1 && t1 == t && f1 != fi) {
+            st->gate2Id = gid;
+            say("The bridge of stand %s now serves two floors: passengers board from F%d and arrive on F%d.", sname.c_str(), std::max(fi, f1), std::min(fi, f1));
+        } else {
+            st->boarding = Boarding::Jetway;
+            st->gateId = gid;
+            st->gate2Id = -1;
+            say("Jetway built: gate %s -> stand %s (%.1f m away). A jetway gate on the other upper floor can be linked to the same stand.", gname.c_str(), sname.c_str(), gap);
+        }
+    } else {
+        pushUndo();
+        st = ap->findStand(sid);
+        bool walk = gap <= kJetwayMaxGap;
+        st->gate2Id = -1;
+        if (!walk) st->boarding = Boarding::Bus;
+        else if (st->boarding == Boarding::Bus || st->boarding == Boarding::Jetway) st->boarding = Boarding::StairCar;
+        st->gateId = gid;
+        if (walk) say("Stand %s -> ground gate %s: the stand lies at the terminal, passengers walk out to the aircraft.", sname.c_str(), gname.c_str());
+        else say("Stand %s -> ground gate %s: remote stand, %.0f m from the terminal - passengers go by apron bus.", sname.c_str(), gname.c_str(), gap);
+    }
+    ap->resolve();
+}
+
+void CadEditor::termEnter() {
+    Floor* f = curFloor();
+    if (!f) return;
+    // Right-click / Enter / Space turns the object being placed (or the selected one) by 90 degrees, like R.
+    if (termRotate(kPi * 0.5f)) return;
+    if ((ttool == TTool::Secured || ttool == TTool::Intl) && !rectMode && pend.size() >= 3) { termCreateZone(pend); return; }
+    if (ttool == TTool::Wall && pend.size() >= 2) { termFinishWall(); return; }
+    if (ttool == TTool::Link && jetGate >= 0) { jetGate = -1; say("Gate done. Click another gate, or Esc."); return; }
+    if (!pend.empty()) { pend.clear(); say("*Cancel*"); }
+}
+
+void CadEditor::termCancel() {
+    if (!pend.empty()) { pend.clear(); say("*Cancel*"); return; }
+    if (jetGate >= 0) { jetGate = -1; return; }
+    if (ttool != TTool::Select) { setTTool(TTool::Select); return; }
+    if (tsel.kind) { tsel = {}; return; }
+    leaveTerminal();
+}
+
+void CadEditor::termDelete() {
+    Floor* f = curFloor();
+    if (!f || !tsel.kind) { say("Nothing selected."); return; }
+    bool onVertex = hotGrip >= 0 && hotGrip < (int)grips.size() && grips[hotGrip].kind == G_VERTEX;
+    int vi = onVertex ? grips[hotGrip].index : -1;
+    int id = tsel.id;
+    if (tsel.kind == 1) {
+        TermZone* z = byId(f->zones, id);
+        if (!z) return;
+        pushUndo();
+        bool room = isRoom(z->type);
+        if (!room && onVertex && z->pts.size() > 3) { z->pts.erase(z->pts.begin() + vi); say("Corner removed."); return; }
+        f->zones.erase(std::remove_if(f->zones.begin(), f->zones.end(), [id](const TermZone& e) { return e.id == id; }), f->zones.end());
+        say(room ? "Room use removed (its walls stay)." : "Zone erased.");
+    } else if (tsel.kind == 2) {
+        TermWall* w = byId(f->walls, id);
+        if (!w) return;
+        pushUndo();
+        if (onVertex && w->pts.size() > 2) { w->pts.erase(w->pts.begin() + vi); say("Point removed."); return; }
+        int kind = w->kind;
+        f->walls.erase(std::remove_if(f->walls.begin(), f->walls.end(), [id](const TermWall& e) { return e.id == id; }), f->walls.end());
+        say("%s erased.", wallKindName(kind));
+    } else {
+        pushUndo();
+        f->items.erase(std::remove_if(f->items.begin(), f->items.end(), [id](const TermItem& e) { return e.id == id; }), f->items.end());
+        ap->resolve();  // drops a jetway whose gate is gone
+        say("Item erased.");
+    }
+    tsel = {};
+}
+
+bool CadEditor::termCommand(const std::string& cmd, const std::string& arg) {
+    auto is = [&](std::initializer_list<const char*> names) {
+        for (auto n : names) if (cmd == n) return true;
+        return false;
+    };
+    if (is({"BACK", "AIRPORT"})) { leaveTerminal(); return true; }
+    if (is({"SELECT", "S"})) { setTTool(TTool::Select); return true; }
+    if (is({"SECURED", "SZ"})) { setTTool(TTool::Secured); return true; }
+    if (is({"INTL", "INTERNATIONAL", "IZ"})) { setTTool(TTool::Intl); return true; }
+    if (is({"WALL", "WA"})) { setTTool(TTool::Wall); wallKind = WK_WALL; return true; }
+    if (is({"CONVEYOR", "BELT", "CV"})) { setTTool(TTool::Wall); wallKind = WK_CONVEYOR; return true; }
+    if (is({"QUEUE", "QL", "LINE"})) { setTTool(TTool::Wall); wallKind = WK_QUEUE; return true; }
+    // rooms: ROOM <use>, or the use itself (OFFICE, WC, SHOP, CAFE ...)
+    {
+        std::string want = cmd == "ROOM" ? arg : cmd;
+        if (want == "RAMP" || want == "RAMPOFFICE") want = "RAMP OFFICE";
+        if (want == "DUTYFREE") want = "DUTY FREE";
+        if (want == "VIP" || want == "LOUNGE") want = "VIP LOUNGE";
+        if (want == "STAFFROOM" || want == "BREAK") want = "STAFF ROOM";
+        for (int i = (int)TZoneType::Office; i < (int)TZoneType::Count; i++)
+            if (!want.empty() && want == roomName((TZoneType)i)) {
+                setTTool(TTool::Room);
+                roomType = (TZoneType)i;
+                return true;
+            }
+        if (cmd == "ROOM") {
+            if (!arg.empty()) say("Room uses: OFFICE WC SHOP CAFE RESTAURANT DUTYFREE LOUNGE STAFFROOM STORAGE POLICE RAMP");
+            setTTool(TTool::Room);
+            return true;
+        }
+    }
+    if (is({"LINK", "GS", "STANDS"})) { setTTool(TTool::Link); return true; }
+    if (is({"DOOR", "DR"})) { setTTool(TTool::Item, ItemType::Door); return true; }
+    if (is({"EXIT", "EXITDOOR", "ONEWAY"})) { setTTool(TTool::Item, ItemType::ExitDoor); return true; }
+    if (is({"CUSTOMS"})) { setTTool(TTool::Item, ItemType::Customs); return true; }
+    if (is({"SEATS", "SEAT"})) { setTTool(TTool::Item, ItemType::Seats); return true; }
+    if (is({"GATEDESK", "GD"})) { setTTool(TTool::Item, ItemType::GateDesk); return true; }
+    if (is({"KIOSK"})) { setTTool(TTool::Item, ItemType::Kiosk); return true; }
+    if (is({"EGATE"})) { setTTool(TTool::Item, ItemType::EGate); return true; }
+    if (is({"BUSGATE", "BG", "GROUNDGATE", "GG"})) { setTTool(TTool::Item, ItemType::BusGate); return true; }
+    if (is({"JETWAY", "JW"})) { setTTool(TTool::Jetway); return true; }
+    if (is({"GATE", "G", "JETGATE", "JG"})) { setTTool(TTool::Item, floorIdx == 0 ? ItemType::BusGate : ItemType::Gate); return true; }
+    if (is({"ENTRANCE"})) { setTTool(TTool::Item, ItemType::Entrance); return true; }
+    if (is({"CHECKIN", "CHECK-IN"})) { setTTool(TTool::Item, ItemType::CheckIn); return true; }
+    if (is({"SECURITY"})) { setTTool(TTool::Item, ItemType::Security); return true; }
+    if (is({"PASSPORT"})) { setTTool(TTool::Item, ItemType::Passport); return true; }
+    if (is({"BAGGAGE"})) { setTTool(TTool::Item, ItemType::Baggage); return true; }
+    if (is({"STAIRS"})) { setTTool(TTool::Item, ItemType::Stairs); return true; }
+    if (is({"LIFT", "ELEVATOR"})) { setTTool(TTool::Item, ItemType::Elevator); return true; }
+    if (is({"FLOOR", "F"})) {
+        PolyArea* t = term();
+        int n = atoi(arg.c_str());
+        if (t && !arg.empty() && n >= 0 && n < (int)t->floors.size()) { floorIdx = n; tsel = {}; pend.clear(); jetGate = -1; }
+        else say("Usage: FLOOR <0..%d>", t ? (int)t->floors.size() - 1 : 0);
+        return true;
+    }
+    if (is({"ROT", "ROTATE", "TURN", "ANGLE"})) {
+        if (arg.empty()) { say("Usage: TURN <degrees>  (R turns by 90, Shift+R by 15)"); return true; }
+        itemRot = rad((float)atof(arg.c_str()));
+        Floor* f = curFloor();
+        if (f && tsel.kind == 3)
+            if (TermItem* it = byId(f->items, tsel.id)) { pushUndo(); it->rot = itemRot; }
+        say("Item rotation = %.0f deg", deg(itemRot));
+        return true;
+    }
+    return false;
+}
+
+std::string CadEditor::termPrompt() const {
+    const PolyArea* t = term();
+    const Floor* f = curFloor();
+    if (!t || !f) return "Command:";
+    switch (ttool) {
+        case TTool::Secured:
+        case TTool::Intl: {
+            const char* n = ttool == TTool::Intl ? "INTL ZONE" : "SECURED ZONE";
+            if (rectMode) {
+                if (pend.empty()) return TextFormat("%s (RECT)  First corner  [SHAPE switches to polygon]:", n);
+                if (pend.size() == 1) return TextFormat("%s (RECT)  Second corner (sets edge direction):", n);
+                return TextFormat("%s (RECT)  Third point:", n);
+            }
+            if (pend.size() < 3) return TextFormat("%s (POLY)  Specify corner %d:", n, (int)pend.size() + 1);
+            return TextFormat("%s (POLY)  Next corner  [Enter / right-click = close]:", n);
+        }
+        case TTool::Wall:
+            if (wallKind == WK_CONVEYOR)
+                return pend.empty() ? "CONVEYOR BELT  First point (e.g. behind the check-in desks):"
+                                    : "CONVEYOR BELT  Next point  [Enter / right-click = finish]:";
+            if (wallKind == WK_QUEUE)
+                return pend.empty() ? "QUEUE LINE  First point = the HEAD: where the first person waits, in front of the desk or checkpoint:"
+                                    : "QUEUE LINE  Next point, back towards where people join  [Enter / right-click = finish]:";
+            return pend.empty() ? "WALL  First point (ends near another wall join it):"
+                                : "WALL  Next point  [click the first point = closed room, Enter / right-click = finish]:";
+        case TTool::Item:
+            if (itemOnWall(itemType)) return TextFormat("%s  Click near the outer wall - it snaps into the wall and faces out  [Esc = stop]:", itemName(itemType));
+            if (itemOpening(itemType)) return TextFormat("%s  Click on an interior wall - it makes the opening  [R = turn it round, Esc = stop]:", itemName(itemType));
+            return TextFormat("%s  Click to place (keeps placing)  [R / right-click = turn 90, Shift+R = 15, TURN <deg> = %.0f, Esc = stop]:", itemName(itemType), deg(itemRot));
+        case TTool::Jetway:
+            return jetGate < 0 ? "JETWAY  Click a gate on this floor:" : "JETWAY  Click the stand (must be within 10 m of the terminal):";
+        case TTool::Room:
+            return TextFormat("ROOM: %s  Click inside a space closed by walls (it needs a door)  [other uses: palette, ROOMS]:", roomName(roomType));
+        case TTool::Link:
+            return jetGate < 0 ? "GATE > STANDS  Click a gate or bus gate on this floor:"
+                               : "GATE > STANDS  Click the stands this gate serves (again = unlink)  [Enter = next gate, Esc = done]:";
+        case TTool::Select:
+            if (tsel.kind == 3) return TextFormat("TERMINAL %s / %s   R = turn the selected object, drag = move, Del = erase   Command:", t->name.c_str(), f->label.c_str());
+            return TextFormat("TERMINAL %s / %s   Command:", t->name.c_str(), f->label.c_str());
+        default:
+            return TextFormat("TERMINAL %s / %s   Command:", t->name.c_str(), f->label.c_str());
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+void CadEditor::drawTerminalMode() {
+    PolyArea* t = term();
+    Floor* f = curFloor();
+    if (!t || !f) return;
+
+    // push the airport into the background, keep stands readable (jetways need them)
+    DrawRectangleRec(canvas, Fade(BLACK, 0.66f));
+    for (auto& s : ap->stands) drawStandShape(s, s.apronId < 0 ? cWarn : cStand, false, true);
+
+    // outside boundary; its interior is the free zone until zoned otherwise
+    {
+        int n = (int)t->pts.size();
+        std::vector<Vector2> sp(n);
+        for (int i = 0; i < n; i++) sp[i] = w2s(t->pts[i]);
+        std::vector<int> tris = triangulate(t->pts);
+        for (size_t k = 0; k + 2 < tris.size(); k += 3) DrawTriangle(sp[tris[k]], sp[tris[k + 1]], sp[tris[k + 2]], Fade(cZoneFree, 0.07f));
+        for (int i = 0; i < n; i++) neonLine(sp[i], sp[(i + 1) % n], cTerminal, 2.0f);
+    }
+
+    // zones: secured first, international on top
+    for (auto ty : {TZoneType::Secured, TZoneType::Intl})
+        for (auto& z : f->zones) {
+            if (z.type != ty) continue;
+            int n = (int)z.pts.size();
+            if (n < 3) continue;
+            std::string problem = zoneProblem(*t, *f, z);
+            bool selected = tsel.kind == 1 && tsel.id == z.id;
+            Color c = problem.empty() ? zoneColor(z.type) : cWarn;
+            std::vector<Vector2> sp(n);
+            for (int i = 0; i < n; i++) sp[i] = w2s(z.pts[i]);
+            std::vector<int> tris = triangulate(z.pts);
+            Color fill = Fade(c, selected ? 0.24f : 0.12f);
+            for (size_t k = 0; k + 2 < tris.size(); k += 3) DrawTriangle(sp[tris[k]], sp[tris[k + 1]], sp[tris[k + 2]], fill);
+            for (int i = 0; i < n; i++) {
+                if (problem.empty()) neonLine(sp[i], sp[(i + 1) % n], c, selected ? 1.8f : 1.0f);
+                else dashLine(sp[i], sp[(i + 1) % n], 6.0f * U, 4.0f * U, c, 1.5f * U);
+                DrawRectangleLinesEx({sp[i].x - 2.5f * U, sp[i].y - 2.5f * U, 5.0f * U, 5.0f * U}, (float)U, c);
+            }
+            // label near the first corner so nested zones do not overlap their labels
+            Vector2 lp = w2s(polyCentroid(z.pts));
+            float off = z.type == TZoneType::Intl ? 7.0f * U : -7.0f * U;
+            centredText(z.type == TZoneType::Intl ? "INTERNATIONAL ZONE" : "SECURED ZONE", lp.x, lp.y + off, c);
+            if (!problem.empty()) centredText(problem.c_str(), lp.x, lp.y + off + 12.0f * U, cWarn);
+        }
+
+    drawTermNav(0);   // rooms, under the walls
+
+    // walls
+    for (auto& w : f->walls) {
+        bool selected = tsel.kind == 2 && tsel.id == w.id;
+        if (w.kind == WK_QUEUE && !w.pts.empty()) {   // the head of a queue line: where the first person waits
+            Vector2 h = w2s(w.pts[0]);
+            DrawCircleV(h, 3.5f * U, selected ? cDosYel : cQueue);
+            if (zoom > 3.0f) txt("HEAD", h.x + 6.0f * U, h.y - 12.0f * U, cQueue);
+        }
+        for (size_t i = 0; i + 1 < w.pts.size(); i++) {
+            if (w.kind == WK_QUEUE) {   // queue line: dashes with arrows towards the head
+                Color c = selected ? cDosYel : cQueue;
+                Vec2 a = w.pts[i], b = w.pts[i + 1];
+                float L = dist(a, b);
+                dashLine(w2s(a), w2s(b), 5.0f * U, 3.0f * U, c, (selected ? 2.5f : 1.5f) * U);
+                if (L > 0.5f && zoom > 1.5f) {
+                    Vec2 d = (a - b) / L, n = perp(d) * 0.4f;
+                    for (float s = fminf(1.5f, L * 0.5f); s < L; s += 3.0f) {
+                        Vec2 p = a - d * s;
+                        DrawLineEx(w2s(p + d * 0.4f), w2s(p - d * 0.3f + n), (float)U, c);
+                        DrawLineEx(w2s(p + d * 0.4f), w2s(p - d * 0.3f - n), (float)U, c);
+                    }
+                }
+            } else if (w.kind == 1) {  // conveyor belt: two rails 1.2 m apart with flow ticks
+                Color c = selected ? cDosYel : cStand;
+                Vec2 a = w.pts[i], b = w.pts[i + 1];
+                Vec2 n = perp(normalize(b - a)) * 0.6f;
+                neonLine(w2s(a + n), w2s(b + n), c);
+                neonLine(w2s(a - n), w2s(b - n), c);
+                dashLine(w2s(a), w2s(b), 2.0f * U, 6.0f * U, c, 2.0f * U);
+            } else {
+                DrawLineEx(w2s(w.pts[i]), w2s(w.pts[i + 1]), (selected ? 3.0f : 2.0f) * U, selected ? cDosYel : WHITE);
+            }
+        }
+    }
+
+    // items
+    for (auto& it : f->items) {
+        std::string problem = itemProblem(*t, *f, it);
+        bool selected = tsel.kind == 3 && tsel.id == it.id;
+        bool armed = ttool == TTool::Jetway && jetGate == it.id;
+        Color c = problem.empty() ? itemColor(it.type) : cWarn;
+        Vec2 k[4];
+        it.corners(k);
+        Vector2 p[4];
+        for (int i = 0; i < 4; i++) p[i] = w2s(k[i]);
+        Color fill = Fade(c, selected || armed ? 0.45f : 0.18f);
+        DrawTriangle(p[0], p[1], p[2], fill);
+        DrawTriangle(p[0], p[2], p[3], fill);
+        for (int i = 0; i < 4; i++) neonLine(p[i], p[(i + 1) % 4], c, selected || armed ? 1.8f : 1.0f);
+        neonLine(p[1], p[2], c, 2.2f);  // thick edge = the front (facing side)
+        Vector2 cc = w2s(it.pos);
+        float wpx = dist(k[0], k[3]) * zoom;
+        // a plan symbol inside the outline, so an object reads as what it is
+        {
+            float iw, id;
+            itemSize(it.type, iw, id);
+            Vec2 fd = {cosf(it.rot), sinf(it.rot)}, sd = {-sinf(it.rot), cosf(it.rot)};
+            Color gc = Fade(c, 0.85f);
+            auto at = [&](float u, float v) { return w2s(it.pos + fd * u + sd * v); };   // u = to the front, v = sideways
+            auto ln = [&](float u0, float v0, float u1, float v1) { DrawLineEx(at(u0, v0), at(u1, v1), (float)U, gc); };
+            auto rc = [&](float u, float v, float lu, float wv, bool fill) {
+                Vector2 q0 = at(u - lu / 2, v - wv / 2), q1 = at(u + lu / 2, v - wv / 2), q2 = at(u + lu / 2, v + wv / 2), q3 = at(u - lu / 2, v + wv / 2);
+                if (fill) { DrawTriangle(q0, q1, q2, Fade(c, 0.5f)); DrawTriangle(q0, q2, q3, Fade(c, 0.5f)); DrawTriangle(q0, q2, q1, Fade(c, 0.5f)); DrawTriangle(q0, q3, q2, Fade(c, 0.5f)); }
+                DrawLineEx(q0, q1, (float)U, gc); DrawLineEx(q1, q2, (float)U, gc); DrawLineEx(q2, q3, (float)U, gc); DrawLineEx(q3, q0, (float)U, gc);
+            };
+            auto dot2 = [&](float u, float v, float r) { DrawCircleV(at(u, v), fmaxf(1.5f * U, r * zoom), gc); };
+            float pxm = zoom;  // pixels per metre
+            if (id * pxm > 5.0f * U || iw * pxm > 10.0f * U) switch (itemShape(it.type)) {
+                case 's': {  // seats: rows of little squares, a spine between back-to-back rows
+                    int rows = std::max(1, (int)(id / 2.0f));
+                    float pitch = id / rows;
+                    for (int r = 0; r < rows; r++) {
+                        float u0 = -id / 2 + (r + 0.5f) * pitch;
+                        ln(u0, -iw / 2, u0, iw / 2);
+                        if (pxm * 0.6f > 3.0f * U) {
+                            int ns = std::max(1, (int)(iw / 0.6f));
+                            for (int q = 0; q < ns; q++) {
+                                float v = -iw / 2 + (q + 0.5f) * iw / ns;
+                                rc(u0 + 0.38f, v, 0.5f, 0.5f, false);
+                                if (pitch >= 1.5f) rc(u0 - 0.38f, v, 0.5f, 0.5f, false);
+                            }
+                        }
+                    }
+                    break;
+                }
+                case 'k':  // one check-in desk: counter with its agent, scale belt beside it, collector belt at the back
+                    rc(0.75f, -0.25f, 0.9f, 1.5f, true);
+                    dot2(-0.15f, -0.2f, 0.28f);
+                    rc(0.25f, 0.9f, id * 0.72f, 0.6f, false);
+                    rc(-id / 2 + 0.45f, 0, 0.9f, iw, false);
+                    break;
+                case 'd':  // desk with its agent(s)
+                    rc(id * 0.15f, 0, id * 0.4f, iw, true);
+                    if (it.type == ItemType::GateDesk && it.staff == 2) { dot2(-id * 0.25f, -1.0f, 0.28f); dot2(-id * 0.25f, 1.0f, 0.28f); }
+                    else dot2(-id * 0.25f, 0, 0.28f);
+                    break;
+                case 'o':  // passport booth / customs: the officer in the booth, the lane beside it
+                    rc(0, -0.95f, 1.7f, 1.5f, false);
+                    dot2(0, -0.75f, 0.28f);
+                    ln(-id / 2, 1.0f, id / 2, 1.0f);
+                    ln(id / 2, 1.0f, id / 2 - 0.5f, 1.35f);
+                    ln(id / 2, 1.0f, id / 2 - 0.5f, 0.65f);
+                    break;
+                case 'D':  // door in an interior wall: jambs and open leaves; the one-way exit shows its direction
+                    for (float sg : {-1.0f, 1.0f}) {
+                        ln(-0.3f, sg * iw / 2, 0.3f, sg * iw / 2);
+                        ln(0, sg * iw / 2, 0.9f, sg * (iw / 2 - 0.1f));
+                    }
+                    if (it.type == ItemType::ExitDoor) {
+                        ln(-1.4f, 0, 1.4f, 0);
+                        ln(1.4f, 0, 0.9f, 0.4f);
+                        ln(1.4f, 0, 0.9f, -0.4f);
+                    }
+                    break;
+                case 'b':  // reclaim carousel: belt ring
+                    rc(0, 0, id, iw, false);
+                    rc(0, 0, id - 2.2f, iw - 2.2f, true);
+                    break;
+                case 'g':
+                case 'n':  // door in the wall: opening with two leaves swung outwards
+                    ln(0, -iw / 2, id * 0.5f, -iw / 2 + iw * 0.25f);
+                    ln(0, iw / 2, id * 0.5f, iw / 2 - iw * 0.25f);
+                    ln(-id * 0.5f, -iw / 2, id * 0.5f, -iw / 2);
+                    ln(-id * 0.5f, iw / 2, id * 0.5f, iw / 2);
+                    break;
+                case 'a':  // one security lane: x-ray belt, the walk-through arch beside it, the two officers
+                    rc(0, -0.7f, id - 0.6f, 0.9f, false);
+                    rc(0.3f, -0.7f, 1.7f, 1.15f, true);
+                    rc(0, 0.9f, 0.45f, 1.1f, true);
+                    ln(-id / 2, 0.9f, id / 2, 0.9f);
+                    ln(id / 2, 0.9f, id / 2 - 0.5f, 1.25f);
+                    ln(id / 2, 0.9f, id / 2 - 0.5f, 0.55f);
+                    rc(id / 2 - 0.9f, 2.25f, 1.4f, 0.5f, false);
+                    dot2(0.3f, 1.9f, 0.25f);
+                    dot2(0.2f, -2.05f, 0.25f);
+                    break;
+                case 'x': {  // stairs: treads and an arrow up
+                    for (int q = 1; q < 8; q++) ln(-id / 2 + q * id / 8, -iw * 0.4f, -id / 2 + q * id / 8, iw * 0.4f);
+                    ln(-id * 0.35f, 0, id * 0.35f, 0);
+                    ln(id * 0.35f, 0, id * 0.2f, iw * 0.15f);
+                    ln(id * 0.35f, 0, id * 0.2f, -iw * 0.15f);
+                    break;
+                }
+                case 'e':
+                case 'w':  // escalator / moving walkway: rails and direction arrows
+                    ln(-id / 2, iw * 0.3f, id / 2, iw * 0.3f);
+                    ln(-id / 2, -iw * 0.3f, id / 2, -iw * 0.3f);
+                    for (float u = -id * 0.3f; u <= id * 0.31f; u += id * 0.3f) { ln(u + 0.6f, 0, u - 0.3f, iw * 0.2f); ln(u + 0.6f, 0, u - 0.3f, -iw * 0.2f); }
+                    break;
+                case 'l':  // elevator: crossed box
+                    ln(-id / 2, -iw / 2, id / 2, iw / 2);
+                    ln(-id / 2, iw / 2, id / 2, -iw / 2);
+                    break;
+                case 'm':  // machine: solid block with its screen side marked
+                    rc(0, 0, id * 0.7f, iw * 0.8f, true);
+                    break;
+                case 'p':
+                    DrawCircleLines((int)cc.x, (int)cc.y, fminf(iw, id) * 0.4f * zoom, gc);
+                    break;
+                case 't':
+                    DrawCircleLines((int)cc.x, (int)cc.y, 0.5f * zoom, gc);
+                    dot2(0.85f, 0, 0.2f); dot2(-0.85f, 0, 0.2f); dot2(0, 0.85f, 0.2f); dot2(0, -0.85f, 0.2f);
+                    break;
+                case 'q': {
+                    int np = std::max(2, (int)(iw / 1.5f) + 1);
+                    for (int q = 0; q < np; q++) dot2(0, -iw / 2 + q * iw / (np - 1), 0.12f);
+                    break;
+                }
+                case 'r':  // room: inner wall line with a door gap in the front, furniture hint
+                    ln(-id / 2 + 0.4f, -iw / 2 + 0.4f, -id / 2 + 0.4f, iw / 2 - 0.4f);
+                    ln(-id / 2 + 0.4f, -iw / 2 + 0.4f, id / 2 - 0.4f, -iw / 2 + 0.4f);
+                    ln(-id / 2 + 0.4f, iw / 2 - 0.4f, id / 2 - 0.4f, iw / 2 - 0.4f);
+                    ln(id / 2 - 0.4f, -iw / 2 + 0.4f, id / 2 - 0.4f, -iw * 0.18f);
+                    ln(id / 2 - 0.4f, iw / 2 - 0.4f, id / 2 - 0.4f, iw * 0.18f);
+                    break;
+                case 'f':
+                    ln(-id / 2, -iw / 2, id / 2, iw / 2);
+                    break;
+                case 'c':
+                    rc(0, 0, 0.3f, iw * 0.9f, true);
+                    break;
+                default: break;
+            }
+        }
+        if (it.type == ItemType::CheckIn && it.airline >= 0 && wpx > 12.0f * U)   // an airline's own desk shows whose it is
+            centredText(Sim::airline(it.airline).code, cc.x, cc.y, WHITE);
+        else if (wpx > 26.0f * U) centredText(it.name.c_str(), cc.x, cc.y, WHITE);
+        else if (wpx > 9.0f * U && itemShape(it.type) != 'D') centredText(itemCode(it.type), cc.x, cc.y, WHITE);
+        if (!problem.empty() && (selected || zoom > 2.5f)) centredText(problem.c_str(), cc.x, cc.y + 14.0f * U, cWarn);
+        else if (!problem.empty()) centredText("!", cc.x, cc.y - 12.0f * U, cWarn);
+    }
+
+    drawJetways();
+    drawTermNav(1);   // queue lines, gate links, design problems
+
+    // drawing in progress
+    Vec2 cur = curSnap.p;
+    Vector2 cs = w2s(cur);
+    std::string readout;
+    if (ttool == TTool::Secured || ttool == TTool::Intl) {
+        Color c = zoneColor(ttool == TTool::Intl ? TZoneType::Intl : TZoneType::Secured);
+        if (rectMode) {
+            if (pend.size() == 1) {
+                neonLine(w2s(pend[0]), cs, c);
+                readout = TextFormat("L %.1f m   HDG %.1f", dist(pend[0], cur), headingOf(cur - pend[0]));
+            } else if (pend.size() == 2) {
+                Vec2 a = pend[0], b = pend[1];
+                Vec2 n = perp(normalize(b - a));
+                float d = dot(cur - a, n);
+                Vector2 q[4] = {w2s(a), w2s(b), w2s(b + n * d), w2s(a + n * d)};
+                for (int i = 0; i < 4; i++) neonLine(q[i], q[(i + 1) % 4], c);
+                readout = TextFormat("%.1f x %.1f m", dist(a, b), fabsf(d));
+            }
+        } else if (!pend.empty()) {
+            for (size_t i = 0; i + 1 < pend.size(); i++) neonLine(w2s(pend[i]), w2s(pend[i + 1]), c);
+            neonLine(w2s(pend.back()), cs, c);
+            if (pend.size() >= 2) dashLine(cs, w2s(pend[0]), 5.0f * U, 5.0f * U, Fade(c, 0.6f), (float)U);
+            readout = TextFormat("L %.1f m   HDG %.1f", dist(pend.back(), cur), headingOf(cur - pend.back()));
+        }
+    } else if (ttool == TTool::Wall && !pend.empty()) {
+        Color wc = wallKind == WK_QUEUE ? cQueue : wallKind == WK_CONVEYOR ? cStand : WHITE;
+        float L = dist(pend.back(), cur);
+        for (size_t i = 0; i + 1 < pend.size(); i++) {
+            DrawLineEx(w2s(pend[i]), w2s(pend[i + 1]), 2.0f * U, wc);
+            L += dist(pend[i], pend[i + 1]);
+        }
+        DrawLineEx(w2s(pend.back()), cs, 2.0f * U, wc);
+        if (wallKind == WK_QUEUE) readout = TextFormat("LINE %.1f m = %d PEOPLE", L, (int)(L / kQueuePitch));
+        else if (wallKind == WK_WALL && pend.size() >= 3 && dist(pend[0], cur) * zoom < kPickPx * U) readout = "CLOSE THE ROOM";
+        else readout = TextFormat("L %.1f m   HDG %.1f", dist(pend.back(), cur), headingOf(cur - pend.back()));
+    } else if (ttool == TTool::Room && mouseInCanvas) {
+        int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+        const NavRoom* r = navFor(*t, true).roomAt(fi, mouseWorld);
+        if (r) readout = r->type == roomType ? TextFormat("ALREADY A %s", roomName(r->type)) : TextFormat("%s: CLICK = MAKE IT A %s", roomName(r->type), roomName(roomType));
+        else readout = TextFormat("%s: CLICK INSIDE A ROOM", roomName(roomType));
+    } else if (ttool == TTool::Link && mouseInCanvas) {
+        if (const TermItem* g = jetGate >= 0 ? byId(f->items, jetGate) : nullptr) {
+            dashLine(w2s(g->pos), w2s(mouseWorld), 6.0f * U, 4.0f * U, cDosYel, (float)U);
+            readout = TextFormat("GATE %s: CLICK A STAND", g->name.c_str());
+            for (auto& s : ap->stands) {
+                Vec2 dv = mouseWorld - s.pos;
+                if (fabsf(dot(dv, s.nose())) > s.length * 0.5f || fabsf(dot(dv, s.side())) > s.width * 0.5f) continue;
+                readout = TextFormat("STAND %s: %s GATE %s", s.name.c_str(), s.gateId == g->id || s.gate2Id == g->id ? "UNLINK FROM" : "LINK TO", g->name.c_str());
+                break;
+            }
+        } else readout = "CLICK A GATE";
+    } else if (ttool == TTool::Item && mouseInCanvas) {
+        TermItem ghost;
+        ghost.type = itemType;
+        ghost.pos = cur;
+        ghost.rot = itemRot;
+        bool ok = insideOrOn(cur, t->pts);
+        if (itemOnWall(itemType)) {
+            Vec2 q, o;
+            ok = nearestWall(*t, cur, q, o) && dist(q, cur) <= 30.0f;
+            if (ok) { ghost.pos = q; ghost.rot = atan2f(o.y, o.x); dashLine(cs, w2s(q), 3.0f * U, 3.0f * U, WHITE, (float)U); }
+        } else if (ok && itemOpening(itemType)) {
+            if (termSnapOpening(ghost, true)) dashLine(cs, w2s(ghost.pos), 3.0f * U, 3.0f * U, WHITE, (float)U);
+        }
+        std::string gp = ok ? itemProblem(*t, *f, ghost) : std::string();
+        Color c = ok && gp.empty() ? itemColor(itemType) : cWarn;
+        Vec2 k[4];
+        ghost.corners(k);
+        for (int i = 0; i < 4; i++) neonLine(w2s(k[i]), w2s(k[(i + 1) % 4]), c);
+        neonLine(w2s(k[1]), w2s(k[2]), c, 2.2f);
+        if (!ok) readout = "outside terminal";
+        else if (!gp.empty()) readout = std::string(itemName(itemType)) + ": " + gp;
+        else readout = TextFormat("%s  -  %s ZONE  OK", itemName(itemType), paxZoneName(zoneAt(*f, cur)));
+    } else if (ttool == TTool::Jetway && jetGate >= 0 && mouseInCanvas) {
+        if (const TermItem* g = byId(f->items, jetGate)) {
+            dashLine(w2s(g->pos), w2s(mouseWorld), 6.0f * U, 4.0f * U, WHITE, (float)U);
+            for (auto& s : ap->stands) {
+                Vec2 dv = mouseWorld - s.pos;
+                if (fabsf(dot(dv, s.nose())) > s.length * 0.5f || fabsf(dot(dv, s.side())) > s.width * 0.5f) continue;
+                float gap = standTerminalGap(s, *t);
+                readout = TextFormat("STAND %s   %.1f m from terminal  %s", s.name.c_str(), gap, gap <= kJetwayMaxGap ? "OK" : "TOO FAR");
+                break;
+            }
+        }
+    }
+    for (auto& p : pend) {
+        Vector2 q = w2s(p);
+        DrawRectangleLinesEx({q.x - 3.0f * U, q.y - 3.0f * U, 6.0f * U, 6.0f * U}, (float)U, WHITE);
+    }
+    if (ttool != TTool::Select) drawSnapMarker(readout);
+
+    // floor title + zone legend
+    float x = canvas.x + 10.0f * U, y = canvas.y + 8.0f * U;
+    DrawRectangleRec({canvas.x, canvas.y, canvas.width, 48.0f * U}, Fade(BLACK, 0.7f));   // keeps the title readable over the plan
+    txt(TextFormat("TERMINAL %s    FLOOR %d/%d   %s", t->name.c_str(), std::min(floorIdx, (int)t->floors.size() - 1) + 1,
+                   (int)t->floors.size(), f->label.c_str()), x, y, cDosYel, 2);
+    y += 26.0f * U;
+    auto legend = [&](const char* label, Color c) {
+        DrawRectangleRec({x, y + 1.0f * U, 8.0f * U, 8.0f * U}, Fade(c, 0.5f));
+        DrawRectangleLinesEx({x, y + 1.0f * U, 8.0f * U, 8.0f * U}, (float)U, c);
+        txt(label, x + 12.0f * U, y, c);
+        x += txtW(label) + 26.0f * U;
+    };
+    legend("FREE ZONE (LANDSIDE)", cZoneFree);
+    legend("SECURED ZONE", cZoneSecured);
+    legend("INTERNATIONAL ZONE", cZoneIntl);
+    legend("OUTSIDE BOUNDARY", cTerminal);
+    legend("WALL", WHITE);
+    legend("QUEUE LINE", cQueue);
+}
+
+// What the walking grid knows about this floor. Pass 0: the rooms (drawn under the walls).
+// Pass 1: what queue lines serve, which stands each gate serves, and the design problems.
+void CadEditor::drawTermNav(int pass) {
+    PolyArea* t = term();
+    Floor* f = curFloor();
+    if (!t || !f) return;
+    int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+    TermNav& nav = navFor(*t, dragging);   // while something is dragged the last good grid is shown
+    if (fi >= (int)nav.floors.size()) return;
+
+    if (pass == 0) {
+        struct Run { int room; int x0, x1, y; };
+        static std::vector<Run> runs;
+        static int key[3] = {-1, -1, -1};
+        const NavFloor& nf = nav.floors[fi];
+        if (key[0] != t->id || key[1] != fi || key[2] != nav.version) {
+            key[0] = t->id; key[1] = fi; key[2] = nav.version;
+            runs.clear();
+            for (size_t ri = 0; ri < nav.rooms.size(); ri++) {
+                const NavRoom& r = nav.rooms[ri];
+                if (r.floor != fi || !r.closed) continue;
+                std::vector<int> cells = r.cells;
+                std::sort(cells.begin(), cells.end());
+                for (size_t i = 0; i < cells.size();) {
+                    size_t j = i;
+                    while (j + 1 < cells.size() && cells[j + 1] == cells[j] + 1 && cells[j + 1] / nf.w == cells[i] / nf.w) j++;
+                    runs.push_back({(int)ri, cells[i] % nf.w, cells[j] % nf.w, cells[i] / nf.w});
+                    i = j + 1;
+                }
+            }
+        }
+        for (auto& rn : runs) {
+            if (rn.room >= (int)nav.rooms.size()) continue;
+            const NavRoom& r = nav.rooms[rn.room];
+            bool selected = tsel.kind == 1 && tsel.id == r.zone;
+            Color c = r.problem.empty() ? roomColor(r.type) : cWarn;
+            Vector2 a = w2s({nf.org.x + rn.x0 * kNavCell, nf.org.y + (rn.y + 1) * kNavCell});
+            Vector2 b = w2s({nf.org.x + (rn.x1 + 1) * kNavCell, nf.org.y + rn.y * kNavCell});
+            DrawRectangleRec({a.x, a.y, b.x - a.x + 0.5f, b.y - a.y + 0.5f}, Fade(c, selected ? 0.42f : 0.24f));
+        }
+        for (auto& r : nav.rooms) {
+            if (r.floor != fi) continue;
+            const TermZone* z = byId(f->zones, r.zone);
+            if (!z || z->pts.empty()) continue;
+            bool selected = tsel.kind == 1 && tsel.id == r.zone;
+            bool bad = !r.problem.empty();
+            Color c = bad ? cWarn : roomColor(z->type);
+            Vector2 sp = w2s(z->pts[0]);
+            float dm = (selected ? 5.0f : 3.5f) * U;   // the room's marker: a small diamond
+            Vector2 d4[4] = {{sp.x, sp.y - dm}, {sp.x + dm, sp.y}, {sp.x, sp.y + dm}, {sp.x - dm, sp.y}};
+            for (int i = 0; i < 4; i++) DrawLineEx(d4[i], d4[(i + 1) % 4], (float)U, c);
+            if (r.closed && !bad) {
+                Vector2 lp = w2s(r.centre);
+                float span = sqrtf(fmaxf(r.area, 1.0f)) * zoom;
+                float rent = roomRent(z->type) * r.area;
+                if (span > 34.0f * U) centredText(roomName(z->type), lp.x, lp.y - 9.0f * U, c);
+                if (span > 80.0f * U)
+                    centredText(rent > 0 ? TextFormat("%.0f m2  RENT %.0f/DAY", r.area, rent) : TextFormat("%.0f m2", r.area), lp.x, lp.y + 9.0f * U, Fade(c, 0.8f));
+            } else centredText(roomName(z->type), sp.x, sp.y - 16.0f * U, c);   // what is wrong is said by its problem marker
+        }
+        return;
+    }
+
+    // ---- queue lines: what each one serves; where people line up when none is drawn
+    for (auto& q : nav.queues) {
+        if (q.floor != fi || q.pts.size() < 2) continue;
+        if (q.wall < 0) {
+            if (zoom < 2.2f) continue;
+            for (size_t i = 0; i + 1 < q.pts.size(); i++) dashLine(w2s(q.pts[i]), w2s(q.pts[i + 1]), 2.0f * U, 5.0f * U, Fade(cQueue, 0.4f), (float)U);
+            continue;
+        }
+        const TermWall* w = byId(f->walls, q.wall);
+        if (!w || w->pts.size() < 2 || zoom < 1.4f) continue;
+        Vec2 mid = w->pts[0];   // the label sits over the middle of the longest stretch
+        float longest = 0;
+        for (size_t i = 0; i + 1 < w->pts.size(); i++)
+            if (dist(w->pts[i], w->pts[i + 1]) > longest) { longest = dist(w->pts[i], w->pts[i + 1]); mid = (w->pts[i] + w->pts[i + 1]) * 0.5f; }
+        Vector2 tp = w2s(mid);
+        if (q.services.empty()) centredText("LINE REACHES NO DESK", tp.x, tp.y - 9.0f * U, cWarn);
+        else if (zoom > 2.2f || (tsel.kind == 2 && tsel.id == w->id))
+            centredText(TextFormat("%s x%d  %d PEOPLE", svcName(q.kind), (int)q.services.size(), (int)(q.length() / kQueuePitch)), tp.x, tp.y - 9.0f * U, cQueue);
+    }
+
+    // ---- which stands each gate serves
+    for (auto& s : ap->stands) {
+        const PolyArea* gt = nullptr;
+        int gfi = 0;
+        const TermItem* g = ap->gateOfStand(s, &gt, &gfi);
+        if (!g || gt != t || gfi != fi) continue;
+        bool fixed = s.gateId == g->id || s.gate2Id == g->id, hot = ttool == TTool::Link && jetGate == g->id;
+        if (s.boarding == Boarding::Jetway && !hot) continue;   // the bridge itself shows that link
+        Color c = hot ? cDosYel : fixed ? cDosCyan : cDosGray;
+        Vector2 a = w2s(g->pos), b = w2s(s.pos);
+        dashLine(a, b, 5.0f * U, 4.0f * U, Fade(c, hot ? 0.95f : 0.6f), (float)U);
+        DrawRing(b, 3.0f * U, 4.5f * U, 0, 360, 16, c);
+    }
+    for (auto& it : f->items) {
+        if (it.type != ItemType::Gate && it.type != ItemType::BusGate) continue;
+        std::string names;
+        int n = ap->standsOfGate(it.id, &names);
+        Vector2 q = w2s(it.pos + Vec2{cosf(it.rot), sinf(it.rot)} * 5.0f);
+        if (n == 0) centredText("SERVES NO STAND", q.x, q.y, cWarn);
+        else if (zoom > 1.2f) centredText(("> " + names).c_str(), q.x, q.y, Fade(cRunway, 0.9f));
+    }
+
+    // ---- design problems found on the walking grid
+    Vector2 m = GetMousePosition();
+    for (auto& is : nav.issues) {
+        if (is.floor != fi) continue;
+        Vector2 q = w2s(is.at);
+        float pulse = 0.5f + 0.5f * sinf((float)GetTime() * 5.0f);
+        DrawRing(q, 6.0f * U, (7.5f + pulse * 2.0f) * U, 0, 360, 24, cWarn);
+        centredText("!", q.x, q.y, cWarn);
+        bool hov = mouseInCanvas && fabsf(m.x - q.x) + fabsf(m.y - q.y) < 16.0f * U;
+        std::string s = is.text;
+        if (!hov) {   // the headline only; the whole text on hover and in the floor's properties
+            size_t cut = s.find(':');
+            if (cut != std::string::npos && cut < 12 && s.find(':', cut + 1) != std::string::npos) cut = s.find(':', cut + 1);   // "CAFE: NO DOOR"
+            if (cut == std::string::npos && s.size() > 30) cut = s.find(' ', 24);
+            if (cut != std::string::npos) s = s.substr(0, cut);
+        }
+        float tw = txtW(s.c_str());
+        float tx = fminf(fmaxf(q.x - tw * 0.5f, canvas.x + 4.0f * U), canvas.x + canvas.width - tw - 4.0f * U);
+        DrawRectangleRec({tx - 3.0f * U, q.y + 10.0f * U, tw + 6.0f * U, 12.0f * U}, Fade(BLACK, 0.8f));
+        txt(s.c_str(), tx, q.y + 11.0f * U, cWarn);
+    }
+}
+
+void CadEditor::drawTermSide() {
+    PolyArea* t = term();
+    if (!t) return;
+    float y = side.y + 4.0f * U;
+    sideItem(y, TextFormat("TERMINAL %s", t->name.c_str()), false, cDosYel);
+    if (sideItem(y, "< BACK TO AIRPORT", false, WHITE)) { leaveTerminal(); return; }
+    y += 4.0f * U;
+
+    // floors, top floor first like a building section
+    int n = (int)t->floors.size();
+    floorIdx = std::max(0, std::min(floorIdx, n - 1));
+    for (int i = n - 1; i >= 0; i--)
+        if (sideItem(y, TextFormat("  F%d  %s", i, t->floors[i].label.c_str()), i == floorIdx, WHITE)) {
+            floorIdx = i;
+            tsel = {};
+            pend.clear();
+            jetGate = -1;
+        }
+    if (sideItem(y, "  + ADD FLOOR", false, cOk)) {
+        pushUndo();
+        Floor f;
+        f.label = n == 0 ? "GROUND" : n == 1 ? "DEPARTURES" : "FLOOR " + std::to_string(n);
+        t->floors.push_back(f);
+        floorIdx = (int)t->floors.size() - 1;
+        tsel = {};
+        ap->resolve();
+        say("Floor added. Rename it in the properties panel (e.g. ARRIVALS, DEPARTURES, BUS GATES).");
+    }
+    if (sideItem(y, "  - REMOVE FLOOR", false, cWarn)) {
+        if (t->floors.size() > 1) {
+            pushUndo();
+            t->floors.erase(t->floors.begin() + floorIdx);
+            floorIdx = std::max(0, floorIdx - 1);
+            tsel = {};
+            ap->resolve();
+            say("Floor removed (UNDO restores it).");
+        } else say("A terminal needs at least one floor.");
+    }
+    y += 4.0f * U;
+
+    if (sideItem(y, "SELECT / EDIT", ttool == TTool::Select, WHITE)) setTTool(TTool::Select);
+    if (sideItem(y, "  SECURED ZONE:", ttool == TTool::Secured, cZoneSecured)) setTTool(TTool::Secured);
+    if (sideItem(y, "  INTL ZONE:", ttool == TTool::Intl, cZoneIntl)) setTTool(TTool::Intl);
+    if (sideItem(y, "  WALL:", ttool == TTool::Wall && wallKind == WK_WALL, WHITE)) {
+        setTTool(TTool::Wall);
+        wallKind = WK_WALL;
+        say("WALL: click its points. Walls are what keeps people out of a zone and what makes a room. Doors and checkpoints go into them.");
+    }
+    if (sideItem(y, TextFormat("  ROOM: %s", roomName(roomType)), ttool == TTool::Room, roomColor(roomType))) {
+        setTTool(TTool::Room);
+        palCat = IC_COUNT;
+        say("ROOM: click inside a space closed by walls (with a DOOR in them) to give it a use. Pick the use under ROOMS in the palette.");
+    }
+    if (sideItem(y, "  QUEUE LINE:", ttool == TTool::Wall && wallKind == WK_QUEUE, cQueue)) {
+        setTTool(TTool::Wall);
+        wallKind = WK_QUEUE;
+        say("QUEUE LINE: first click where the first person waits (in front of the desk or lane), then draw back along the way the line should form.");
+    }
+    if (sideItem(y, "  CONVEYOR BELT:", ttool == TTool::Wall && wallKind == WK_CONVEYOR, cStand)) { setTTool(TTool::Wall); wallKind = WK_CONVEYOR; }
+    sideItem(y, ttool == TTool::Item ? TextFormat("  OBJECT: %s", itemName(itemType)) : "  OBJECTS: PALETTE ON THE LEFT", ttool == TTool::Item, cDosYel);
+    if (sideItem(y, "  JETWAY:", ttool == TTool::Jetway, WHITE)) { setTTool(TTool::Jetway); say("JETWAY: click a gate, then a stand within 10 m of the terminal."); }
+    if (sideItem(y, "  GATE > STANDS:", ttool == TTool::Link, cDosCyan)) {
+        setTTool(TTool::Link);
+        say("GATE > STANDS: click a gate (or bus gate), then every stand whose passengers use it. A gate can serve several stands.");
+    }
+
+    drawSettingsItems(y);
+    propY = y + 6.0f * U;
+    drawTermProps();
+}
+
+void CadEditor::drawTermProps() {
+    PolyArea* t = term();
+    Floor* f = curFloor();
+    if (!t || !f) return;
+    std::string v;
+    auto fval = [&](const std::string& s) { return (float)atof(s.c_str()); };
+
+    DrawLineEx({side.x, propY}, {side.x + side.width, propY}, (float)U, cDosCyan);
+    propY += 4.0f * U;
+
+    TermItem* it = tsel.kind == 3 ? byId(f->items, tsel.id) : nullptr;
+    TermZone* z = tsel.kind == 1 ? byId(f->zones, tsel.id) : nullptr;
+    TermWall* w = tsel.kind == 2 ? byId(f->walls, tsel.id) : nullptr;
+    int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+    TermNav& nav = navFor(*t, dragging);
+    auto wrapInfo = [&](const std::string& s, Color c) {   // a long text over several lines of the panel
+        float maxW = side.width - 14.0f * U;
+        std::string line;
+        for (size_t i = 0; i < s.size();) {
+            size_t j = s.find(' ', i);
+            if (j == std::string::npos) j = s.size();
+            std::string word = s.substr(i, j - i);
+            std::string trial = line.empty() ? word : line + " " + word;
+            if (!line.empty() && txtW(trial.c_str()) > maxW) { infoLine(line.c_str(), c); line = word; }
+            else line = trial;
+            i = j + 1;
+        }
+        if (!line.empty()) infoLine(line.c_str(), c);
+    };
+
+    if (it) {
+        infoLine(TextFormat("%s %s", itemName(it->type), it->name.c_str()), cDosYel);
+        v = it->name;
+        if (field("NAME", v, "ti.name") && !v.empty()) { pushUndo(); it->name = v; }
+        v = num(deg(it->rot), 0);
+        if (field("ROTATION", v, "ti.rot")) { pushUndo(); it->rot = rad(fval(v)); itemRot = it->rot; }
+        v = num(it->pos.x);
+        if (field("X", v, "ti.x")) { pushUndo(); it->pos.x = fval(v); }
+        v = num(it->pos.y);
+        if (field("Y", v, "ti.y")) { pushUndo(); it->pos.y = fval(v); }
+        v = paxZoneName(zoneAt(*f, it->pos));
+        field("ZONE", v, nullptr);
+        if (!itemOnWall(it->type)) infoLine(itemOpening(it->type) ? "R = TURN IT ROUND" : "R = TURN 90   SHIFT+R = 15", cDosGray);
+        // how it serves passengers: positions, seconds per passenger, its line
+        {
+            int lanes = 0, kind = 0, qi = -1;
+            for (auto& sv : nav.services)
+                if (sv.item == it->id && sv.floor == fi) { lanes++; kind = sv.kind; qi = sv.queue; }
+            if (lanes) {
+                v = TextFormat("%d x %.0f s EACH", lanes, svcTime(kind));
+                field("SERVES", v, nullptr);
+                v = qi >= 0 && qi < (int)nav.queues.size() && nav.queues[qi].wall >= 0
+                        ? TextFormat("DRAWN: %d PAX", (int)(nav.queues[qi].length() / kQueuePitch)) : "NOT DRAWN: 10";
+                field("QUEUE LINE", v, nullptr);
+            }
+        }
+        if (it->type == ItemType::GateDesk) {
+            v = "NO GATE WITHIN 25 m !";
+            for (auto& sv : nav.services)
+                if (sv.item == it->id && sv.gate >= 0)
+                    if (const TermItem* g = byId(f->items, sv.gate)) v = g->name;
+            field("BOARDS GATE", v, nullptr);
+            if (propButton(TextFormat("AGENTS AT THIS DESK: %d", it->staff == 2 ? 2 : 1))) {
+                pushUndo();
+                it->staff = it->staff == 2 ? 1 : 2;
+                say("Gate desk %s: %d agent(s). Each agent lets passengers through, so two board twice as fast.", it->name.c_str(), it->staff);
+            }
+        }
+        if (it->type == ItemType::CheckIn) {
+            if (propButton(TextFormat("AIRLINE: %s", it->airline < 0 ? "ANY (COMMON USE)" : Sim::airline(it->airline).name))) {
+                pushUndo();
+                it->airline = it->airline >= 7 ? -1 : it->airline + 1;
+            }
+            wrapInfo(it->airline < 0 ? "THE PLANNER GIVES THIS DESK TO THE FLIGHTS THAT OPEN CHECK-IN"
+                                     : "ONLY THIS AIRLINE'S FLIGHTS CHECK IN HERE", cDosGray);
+        }
+        if (it->type == ItemType::Gate || it->type == ItemType::BusGate) {
+            std::string names;
+            int n = ap->standsOfGate(it->id, &names);
+            v = n ? names : "NO STAND !";
+            field("STANDS", v, nullptr);
+            for (auto& s : ap->stands)
+                if (s.boarding == Boarding::Jetway && (s.gateId == it->id || s.gate2Id == it->id)) {
+                    v = "STAND " + s.name + (s.gate2Id < 0 ? "" : it->use == 1 ? " (ARRIVALS)" : " (BOARDING)");
+                    field("JETWAY TO", v, nullptr);
+                }
+            wrapInfo(it->type == ItemType::Gate ? "JETWAY GATE: FLOOR 1 OR 2. LINKING A STAND WITHIN 10 M BUILDS THE BRIDGE. ONE BRIDGE CAN SERVE GATES ON TWO FLOORS."
+                                                : "GROUND GATE: A STAND AT THE TERMINAL IS REACHED ON FOOT, A REMOTE STAND BY APRON BUS.", cDosGray);
+            if (propButton("LINK STANDS >")) {
+                int id = it->id;
+                setTTool(TTool::Link);
+                jetGate = id;
+                say("Click the stands this gate serves (a linked stand again = unlink). Esc = done.");
+                return;
+            }
+        }
+        std::string problem = itemProblem(*t, *f, *it);
+        if (problem.empty()) infoLine("STATUS: OK", cOk);
+        else wrapInfo(problem, cWarn);
+    } else if (z && isRoom(z->type)) {
+        const NavRoom* r = nullptr;
+        for (auto& e : nav.rooms) if (e.zone == z->id) r = &e;
+        infoLine(TextFormat("ROOM: %s", roomName(z->type)), cDosYel);
+        if (propButton("CHANGE USE >")) {
+            pushUndo();
+            int n = (int)z->type + 1;
+            if (n >= (int)TZoneType::Count) n = (int)TZoneType::Office;
+            z->type = roomType = (TZoneType)n;
+        }
+        float rate = roomRent(z->type);
+        if (r && r->closed) {
+            v = num(r->area, 0);
+            field("AREA m2", v, nullptr);
+            v = std::to_string(r->doors);
+            field("DOORS", v, nullptr);
+            if (rate > 0) {
+                v = TextFormat("%.0f  (%g / m2)", rate * r->area, rate);
+                field("RENT / DAY", v, nullptr);
+            }
+        }
+        wrapInfo(rate > 0 ? "A TENANT FITS IT OUT AND RUNS IT. WE ONLY COLLECT THE RENT." : "OUR OWN ROOM: FURNISHED BY ITS USE, NO RENT.", cDosGray);
+        wrapInfo("ITS SHAPE IS THE WALLS AROUND IT: MOVE THE WALLS TO CHANGE IT.", cDosGray);
+        if (!r || r->problem.empty()) infoLine("STATUS: OK", cOk);
+        else wrapInfo(r->problem, cWarn);
+    } else if (z) {
+        infoLine(z->type == TZoneType::Intl ? "INTERNATIONAL ZONE" : "SECURED ZONE", cDosYel);
+        v = std::to_string(z->pts.size());
+        field("CORNERS", v, nullptr);
+        v = num(fabsf(polyArea(z->pts)), 0);
+        field("AREA m2", v, nullptr);
+        std::string problem = zoneProblem(*t, *f, *z);
+        infoLine(problem.empty() ? "STATUS: OK" : problem.c_str(), problem.empty() ? cOk : cWarn);
+    } else if (w) {
+        infoLine(wallKindName(w->kind), cDosYel);
+        v = std::to_string(w->pts.size());
+        field("POINTS", v, nullptr);
+        float L = 0;
+        for (size_t i = 0; i + 1 < w->pts.size(); i++) L += dist(w->pts[i], w->pts[i + 1]);
+        v = num(L);
+        field("LENGTH m", v, nullptr);
+        if (w->kind == WK_QUEUE) {
+            const NavQueue* q = nullptr;
+            for (auto& e : nav.queues) if (e.floor == fi && e.wall == w->id) q = &e;
+            v = std::to_string((int)(L / kQueuePitch));
+            field("ROOM FOR", v, nullptr);
+            v = q && !q->services.empty() ? TextFormat("%d x %s", (int)q->services.size(), svcName(q->kind)) : "NOTHING !";
+            field("LEADS TO", v, nullptr);
+            if (propButton("SWAP HEAD AND TAIL")) {
+                pushUndo();
+                std::reverse(w->pts.begin(), w->pts.end());
+            }
+            if (q && !q->services.empty()) wrapInfo("PEOPLE JOIN AT THE TAIL AND MOVE UP ONE BY ONE. THE HEAD (DOT) IS WHERE THE FIRST ONE WAITS.", cDosGray);
+            else wrapInfo("ITS HEAD (DOT) MUST BE IN FRONT OF A DESK, KIOSK OR CHECKPOINT - WITHIN 9 m OF WHERE THE PASSENGER IS SERVED.", cWarn);
+        } else if (w->kind == WK_WALL) wrapInfo("NOBODY WALKS THROUGH A WALL. PUT A DOOR OR A CHECKPOINT INTO IT FOR AN OPENING.", cDosGray);
+    } else {
+        infoLine(TextFormat("FLOOR F%d", floorIdx), cDosYel);
+        v = f->label;
+        if (field("FLOOR NAME", v, "tf.label") && !v.empty()) { pushUndo(); f->label = v; }
+        v = num(f->height);
+        if (field("HEIGHT m", v, "tf.h") && fval(v) > 0) { pushUndo(); f->height = clampf(fval(v), 2.5f, 40); ap->resolve(); }
+        v = num(snapStep);
+        if (field("SNAP STEP m", v, "tf.snap") && fval(v) > 0) snapStep = clampf(fval(v), 0.1f, 500);
+        int gates = 0, problems = 0;
+        for (auto& i2 : f->items) {
+            if (isGate(i2.type)) gates++;
+            if (!itemProblem(*t, *f, i2).empty()) problems++;
+        }
+        for (auto& z2 : f->zones) if (!zoneProblem(*t, *f, z2).empty()) problems++;
+        v = std::to_string(f->zones.size());
+        field("ZONES", v, nullptr);
+        v = std::to_string(gates);
+        field("GATES", v, nullptr);
+        v = std::to_string(f->items.size());
+        field("ITEMS", v, nullptr);
+        float rent = 0;
+        int rooms = 0;
+        for (auto& r : nav.rooms) {
+            if (r.floor == fi) rooms++;
+            if (r.closed && r.problem.empty()) rent += roomRent(r.type) * r.area;
+        }
+        v = std::to_string(rooms);
+        field("ROOMS", v, nullptr);
+        v = num(rent, 0);
+        field("RENT / DAY", v, nullptr);
+        int here = 0, other = 0;
+        for (auto& is : nav.issues) (is.floor == fi ? here : other)++;
+        problems += here;
+        infoLine(problems ? TextFormat("%d PROBLEM(S) ON THIS FLOOR", problems) : "FLOOR OK", problems ? cWarn : cOk);
+        int shown = 0;
+        for (auto& is : nav.issues)
+            if (is.floor == fi && shown++ < 3) wrapInfo("- " + is.text, cWarn);
+        if (other) infoLine(TextFormat("+ %d ON OTHER FLOORS", other), cWarn);
+    }
+    if (editCommit) { editCommit = false; editKey.clear(); }
+}
+
+// The OBJECTS palette: a floating DOS window on the left of the floor plan. Groups open like
+// folders; click an object, then click on the floor to place it (it stays armed for more).
+void CadEditor::drawPalette() {
+    if (termId < 0) return;
+    Rectangle r = palRect;
+    DrawRectangleRec(r, Fade(cDosBlue, 0.95f));
+    DrawRectangleLinesEx(r, (float)U, cDosCyan);
+    Vector2 m = GetMousePosition();
+    float rowH = 11.0f * U, y = r.y + 4.0f * U;
+    txt("OBJECTS", r.x + 6.0f * U, y, cDosYel);
+    const char* hint = "click, then click floor";
+    txt(hint, r.x + r.width - txtW(hint) - 6.0f * U, y, cDosGray);
+    y += rowH + 3.0f * U;
+    for (int c = 0; c < IC_COUNT; c++) {
+        bool any = false;   // groups whose objects all became rooms are not shown
+        for (int i = 0; i < (int)ItemType::Count; i++)
+            if (itemCat((ItemType)i) == c && !itemLegacy((ItemType)i)) any = true;
+        if (!any) continue;
+        Rectangle rr = {r.x + 2.0f * U, y, r.width - 4.0f * U, rowH};
+        bool hov = CheckCollisionPointRec(m, rr);
+        if (hov) DrawRectangleRec(rr, Color{40, 40, 230, 255});
+        txt(TextFormat("%c %s", c == palCat ? '-' : '+', itemCatName(c)), rr.x + 4.0f * U, y + 0.5f * U, c == palCat ? WHITE : cDosCyan);
+        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) palCat = c;
+        y += rowH;
+        if (c != palCat) continue;
+        for (int i = 0; i < (int)ItemType::Count; i++) {
+            ItemType ty = (ItemType)i;
+            if (itemCat(ty) != c || itemLegacy(ty)) continue;
+            Rectangle ir = {r.x + 2.0f * U, y, r.width - 4.0f * U, rowH};
+            bool ih = CheckCollisionPointRec(m, ir);
+            bool active = ttool == TTool::Item && itemType == ty;
+            Color tc = WHITE;
+            if (active) { DrawRectangleRec(ir, cDosCyan); tc = BLACK; }
+            else if (ih) DrawRectangleRec(ir, Color{40, 40, 230, 255});
+            Color ic = itemColor(ty);
+            DrawRectangleRec({ir.x + 12.0f * U, y + 2.0f * U, 7.0f * U, 7.0f * U}, Fade(ic, 0.45f));
+            DrawRectangleLinesEx({ir.x + 12.0f * U, y + 2.0f * U, 7.0f * U, 7.0f * U}, (float)U, active ? BLACK : ic);
+            txt(itemName(ty), ir.x + 23.0f * U, y + 0.5f * U, tc);
+            float w, d;
+            itemSize(ty, w, d);
+            const char* sz = TextFormat("%gx%g", w, d);
+            txt(sz, ir.x + ir.width - txtW(sz) - 4.0f * U, y + 0.5f * U, active ? BLACK : cDosGray);
+            if (ih && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                setTTool(TTool::Item, ty);
+                if (itemOnWall(ty)) say("%s: click near the outer wall, it snaps into it.", itemName(ty));
+                else if (itemOpening(ty)) say("%s: click on an interior wall - it makes the opening in it. R turns it round, Esc stops.", itemName(ty));
+                else say("%s (%g x %g m): click on the floor to place. R or right-click turns it 90 deg, Shift+R 15 deg, Esc stops.", itemName(ty), w, d);
+            }
+            y += rowH;
+        }
+    }
+    // Rooms are not objects: a space closed by walls is given a use.
+    {
+        Rectangle rr = {r.x + 2.0f * U, y, r.width - 4.0f * U, rowH};
+        bool hov = CheckCollisionPointRec(m, rr), open = palCat == IC_COUNT;
+        if (hov) DrawRectangleRec(rr, Color{40, 40, 230, 255});
+        txt(TextFormat("%c ROOMS (CLICK INSIDE WALLS)", open ? '-' : '+'), rr.x + 4.0f * U, y + 0.5f * U, open ? WHITE : cDosCyan);
+        if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) palCat = IC_COUNT;
+        y += rowH;
+        if (open)
+            for (int i = (int)TZoneType::Office; i < (int)TZoneType::Count; i++) {
+                TZoneType ty = (TZoneType)i;
+                Rectangle ir = {r.x + 2.0f * U, y, r.width - 4.0f * U, rowH};
+                bool ih = CheckCollisionPointRec(m, ir);
+                bool active = ttool == TTool::Room && roomType == ty;
+                Color tc = WHITE;
+                if (active) { DrawRectangleRec(ir, cDosCyan); tc = BLACK; }
+                else if (ih) DrawRectangleRec(ir, Color{40, 40, 230, 255});
+                Color ic = roomColor(ty);
+                DrawRectangleRec({ir.x + 12.0f * U, y + 2.0f * U, 7.0f * U, 7.0f * U}, Fade(ic, 0.45f));
+                DrawRectangleLinesEx({ir.x + 12.0f * U, y + 2.0f * U, 7.0f * U, 7.0f * U}, (float)U, active ? BLACK : ic);
+                txt(roomName(ty), ir.x + 23.0f * U, y + 0.5f * U, tc);
+                const char* rt = roomRent(ty) > 0 ? TextFormat("RENT %g/m2", roomRent(ty)) : "OWN";
+                txt(rt, ir.x + ir.width - txtW(rt) - 4.0f * U, y + 0.5f * U, active ? BLACK : cDosGray);
+                if (ih && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    setTTool(TTool::Room);
+                    roomType = ty;
+                    if (roomRent(ty) > 0) say("%s: click inside a room closed by walls (with a DOOR). A tenant fits it out and pays %g per m2 a day.", roomName(ty), roomRent(ty));
+                    else say("%s: click inside a room closed by walls (with a DOOR). It is furnished by its use.", roomName(ty));
+                }
+                y += rowH;
+            }
+    }
+}

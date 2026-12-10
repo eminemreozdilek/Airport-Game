@@ -1,0 +1,13 @@
+# Source files are LF on every computer, whatever core.autocrlf says.
+* text=auto eol=lf
+
+# Windows scripts must be CRLF for cmd.exe and PowerShell.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.png binary
+*.ico binary
+*.exe binary
+*.a   binary
+*.dll binary

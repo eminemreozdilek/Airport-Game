@@ -1,0 +1,19 @@
+# What this project needs. NOT a pip file: the game is C++ and uses no Python.
+# setup.bat reads the table below, downloads each package and checks its SHA-256.
+#
+# name       version  sha256 of the downloaded archive
+raylib       5.5      fe8feda1b92fc02826e2d19c631d648fd0563b93b144893fe18140e9fe4fb6fd
+w64devkit    1.23.0   5c7dce6762be3e0dba648a9317790444c0e2f1ef3e677315c115727d7a549539
+#
+# raylib     graphics library, win64 MinGW build   -> external\raylib   (about 6 MB)
+# w64devkit  portable g++ 14.1 and gdb, no install -> tools\w64devkit   (about 310 MB)
+#
+# Needed on the computer itself:
+#   Windows 10 or 11, 64 bit, with a graphics driver that supports OpenGL 3.3
+#   Internet access the first time setup.bat runs
+#
+# Optional:
+#   Visual Studio Code with the "C/C++" extension (ms-vscode.cpptools): F5 builds and debugs
+#   MSYS2 in C:\msys64 with a newer g++ and a gdb that shows std::vector / std::string contents:
+#       pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb
+#     build_debug.bat uses it when it is there, otherwise the w64devkit above.

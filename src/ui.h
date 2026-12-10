@@ -1,0 +1,58 @@
+// ui.h - shared look & feel: the neon-on-black CAD palette and tiny draw helpers.
+#pragma once
+#include "raylib.h"
+#include "airport.h"
+
+extern int U;  // integer UI scale (1 on normal displays, 2 on high-DPI)
+
+// Neon layer colours (thin bright lines on a black screen).
+constexpr Color cRunway   = {0, 255, 255, 255};    // cyan
+constexpr Color cTaxiway  = {0, 255, 110, 255};    // green
+constexpr Color cPath     = {255, 235, 60, 255};   // yellow
+constexpr Color cApron    = {205, 90, 255, 255};   // purple
+constexpr Color cStand    = {255, 150, 30, 255};   // orange
+constexpr Color cTerminal = {255, 45, 80, 255};    // red
+constexpr Color cFree     = {90, 135, 255, 255};   // blue
+constexpr Color cWarn     = {255, 40, 40, 255};
+constexpr Color cOk       = {60, 255, 90, 255};
+
+// Old DOS CAD chrome.
+constexpr Color cDosBlue  = {0, 0, 168, 255};
+constexpr Color cDosCyan  = {85, 255, 255, 255};
+constexpr Color cDosYel   = {255, 255, 85, 255};
+constexpr Color cDosGray  = {170, 170, 170, 255};
+
+inline Color typeColor(EntType t) {
+    switch (t) {
+        case EntType::Runway: return cRunway;
+        case EntType::Taxiway: return cTaxiway;
+        case EntType::TaxiPath: return cPath;
+        case EntType::Apron: return cApron;
+        case EntType::Stand: return cStand;
+        case EntType::Terminal: return cTerminal;
+        case EntType::FreeZone: return cFree;
+        case EntType::Road: return Color{215, 220, 235, 255};
+        case EntType::VehiclePark: return Color{70, 225, 200, 255};
+        default: return cDosGray;
+    }
+}
+
+inline Color zoneColor(Zone z) {
+    switch (z) {
+        case Zone::Runway: return cRunway;
+        case Zone::Apron: return cApron;
+        case Zone::Terminal: return cTerminal;
+        default: return cFree;
+    }
+}
+
+inline Vector2 V(Vec2 v) { return {v.x, v.y}; }
+
+inline void txt(const char* s, float x, float y, Color c, int k = 1) { DrawText(s, (int)x, (int)y, 10 * U * k, c); }
+inline int txtW(const char* s, int k = 1) { return MeasureText(s, 10 * U * k); }
+
+// A thin bright line with a soft halo: the "shiny neon" look.
+inline void neonLine(Vector2 a, Vector2 b, Color c, float w = 1.0f) {
+    DrawLineEx(a, b, (w + 2.5f) * U, Fade(c, 0.16f));
+    DrawLineEx(a, b, w * U, c);
+}
