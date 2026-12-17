@@ -135,7 +135,8 @@ void CadEditor::drawGuide() {
                      {"Free zone: ENTRANCE on the outer wall,", "small CHECK-IN DESKs side by side (each",
                       "common use or one airline's own),", "CONVEYOR BELT behind them. SECURITY in",
                       "the wall of the secured zone. A gate:", "JETWAY GATE on floor 1 or 2, GROUND GATE",
-                      "on the ground floor - each with a", "GATE DESK (1 or 2 agents) + SEATS."}});
+                      "on the ground floor - each with a", "GATE DESK (1 or 2 agents) + SEATS.",
+                      "GATEKITS sets the standard desks,", "lines and seats at every gate."}});
     steps.push_back({"QUEUE LINES", qlines > 0, false,
                      {"QUEUE LINE: click where the first person", "waits (in front of the desks or lanes),",
                       "then draw back the way the line should", "form - a zigzag holds the most people.",
@@ -163,6 +164,14 @@ void CadEditor::drawGuide() {
                                         "only: a road joins a park or a remote", "apron that does not touch the others."};
         if (!reach.empty()) wrap("Now: " + reach, how);
         steps.push_back({"VEHICLE PARKS + SERVICE ROADS", anyVP && reach.empty(), false, how});
+    }
+    {
+        std::vector<std::string> tp = towerProblems(*ap);
+        std::vector<std::string> how = {"ATC TOWER: draw its base (about 30 m", "square) where the controllers see every",
+                                        "runway end - within 4.5 km and over the", "terminals. Select it: green lines = in",
+                                        "sight. EYE HEIGHT raises the cab."};
+        if (!tp.empty()) wrap("Now: " + tp[0], how);
+        steps.push_back({"ATC TOWER", !ap->towers.empty() && tp.empty(), false, how});
     }
     steps.push_back({"ROOMS: OFFICE, WC, SHOP, CAFE", rooms > 0, true,
                      {"Close a space with WALLs, put a DOOR", "into one, pick a use under ROOMS in the",

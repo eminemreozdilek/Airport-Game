@@ -149,8 +149,12 @@ TEST(tut2_a_busy_morning_without_trapped_passengers) {
     sim.speedIdx = 4;
     sim.update(0.1f);
     signUntilFull(sim, 8);
-    for (int i = 0; i < 3600; i++) sim.update(0.1f);   // six hours at x60
-    CHECK_EQ(standsInUse(sim), 8);
+    std::set<int> used;   // every stand has aircraft during the morning (a stand's last one may be gone by noon)
+    for (int i = 0; i < 3600; i++) {   // six hours at x60
+        sim.update(0.1f);
+        for (auto& f : sim.flights) if (f.airline >= 0 && f.stand >= 0 && f.ph >= Phase::Rollout && f.ph != Phase::Cancelled) used.insert(f.stand);
+    }
+    CHECK_EQ((int)used.size(), 8);
     CHECK(sim.handled >= 8);
     CHECK_EQ(sim.trapped, 0);
     CHECK_EQ(sim.secBreaches, 0);

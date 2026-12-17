@@ -26,9 +26,23 @@ TEST(stand_aircraft_stops_at_the_front) {
     const AircraftInfo* a320 = aircraftById("A320");
     Vec2 p = s.parkPos(a320->L);
     CHECK(fabsf(p.x) < 0.01f);
-    CHECK(fabsf((p.y + a320->L * 0.5f) - (s.length * 0.5f - 1.0f)) < 0.01f);   // nose 1 m short of the front edge
-    s.length = 38.6f;   // exactly fits: in the middle
-    CHECK(fabsf(s.parkPos(a320->L).y) < 0.01f);
+    CHECK(fabsf((p.y + a320->L * 0.5f) - (s.length * 0.5f - 10.0f)) < 0.01f);   // nose 10 m short of the front edge
+    s.length = 44;      // 6.4 m to spare: all of it in front of the nose, the tail at the entrance
+    CHECK_MSG(fabsf((s.parkPos(a320->L).y + a320->L * 0.5f) - (s.length * 0.5f - 6.4f)) < 0.01f, TextFormat("L %.2f nose at %.2f", a320->L, s.parkPos(a320->L).y + a320->L * 0.5f));
+    s.length = 38.6f;   // exactly fits: 1 m in front, the tail at the entrance
+    CHECK(fabsf(s.parkPos(a320->L).y - a320->L * 0.5f - (s.length * 0.5f - 1.0f)) < 0.01f || fabsf(s.parkPos(a320->L).y + a320->L * 0.5f - (s.length * 0.5f - 1.0f)) < 0.01f);
+    // a small aircraft (under 25 m) stops 5 m short
+    const AircraftInfo* small = aircraftById("DHC6");
+    s.length = 40;
+    if (small) CHECK(fabsf((s.parkPos(small->L).y + small->L * 0.5f) - (s.length * 0.5f - 5.0f)) < 0.01f);
+    // the standard sizes leave 10 m in front of the longest type of each code
+    float w, l;
+    standSizeForCode('C', w, l);
+    CHECK(l >= aircraftById("A321")->L + 10);
+    standSizeForCode('E', w, l);
+    CHECK(l >= aircraftById("B779")->L + 10);
+    standSizeForCode('F', w, l);
+    CHECK(l >= aircraftById("A388")->L + 10);
 }
 
 TEST(stand_big_stand_keeps_the_jetway_short) {
@@ -132,9 +146,21 @@ TEST(bridge_domestic_international_stand_takes_both_kinds_of_flight) {
     sim.setOpen(true, true);   // the old way of starting: every stand occupied at once
     sim.speedIdx = 4;
     sim.update(0.1f);
-    int dom = jetOffer(sim, false), intl = jetOffer(sim, true);
-    CHECK(dom >= 0 && intl >= 0);
-    for (size_t i = 0; i < sim.offers.size(); i++) sim.setOffer((int)i, (int)i == dom || (int)i == intl);
+    int intl = jetOffer(sim, true);
+    CHECK(intl >= 0);
+    for (size_t i = 0; i < sim.offers.size(); i++) sim.setOffer((int)i, (int)i == intl);
+    // domestic contracts, until one of them is planned on the dual stand within the next hours (the
+    // planner puts the first ones on the other jet stands)
+    int dom = -1;
+    for (size_t i = 0; i < sim.offers.size() && dom < 0; i++) {
+        const AircraftInfo* a = aircraftById(sim.offers[i].type);
+        int conf = 0;
+        if (!a || a->kind != 'n' || a->code != 'C' || sim.offers[i].intl || !sim.offerProblem((int)i, &conf).empty() || conf > 0) continue;
+        sim.setOffer((int)i, true);
+        for (auto& f : sim.flights)
+            if (f.offer == (int)i && f.stand == d.stand && f.sta < sim.now + 5 * 3600) dom = (int)i;
+    }
+    CHECK(dom >= 0);
     bool sawDom = false, sawIntl = false;
     for (int i = 0; i < 3600; i++) {   // six hours
         sim.update(0.1f);

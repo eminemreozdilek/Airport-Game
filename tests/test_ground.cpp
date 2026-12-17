@@ -64,7 +64,10 @@ TEST(ground_aircraft_never_overlap_widebodies) {
     for (auto& s : ap.stands)
         if (s.name == "A7" || s.name == "A8" || s.name == "A9") {
             Vec2 front = s.front();
-            standSizeForCode('E', s.width, s.length);
+            // code E width, and just long enough for a 777-300ER: the lane behind is too close for the
+            // standard 90 m (a code E wing needs 40 m from it), so the nose stops near the front
+            s.width = 75;
+            s.length = 75;
             s.code = 'E';
             s.pos = front - s.nose() * (s.length * 0.5f);
         }
@@ -90,7 +93,9 @@ TEST(ground_demo_airport_keeps_clear) {
     CHECK_MSG(r.aa == 0, describe(r));
     CHECK_MSG(r.vv < r.samples * r.vehicles / 200, describe(r));
     CHECK_MSG(r.offroad == 0, describe(r));
-    CHECK_MSG(r.handled >= 40, describe(r));
+    // 38: since the ICAO landing roll the narrow-bodies can't make the 1500 m exit and roll on to
+    // the far end, so each arrival holds the runway longer
+    CHECK_MSG(r.handled >= 38, describe(r));
 }
 
 TEST(ground_without_vehicle_parks_keeps_clear) {

@@ -26,7 +26,7 @@ const Color cFlap = {150, 160, 170, 255}, cProp = {36, 40, 46, 255}, cFan = {52,
 // Airline paint: tail colour, second colour, how the scheme divides the fuselage (see the
 // fuselage painter in render3d.cpp), and whether the engines carry the tail colour.
 struct Livery { Color tail, stripe; int scheme; bool colourEngines; };
-const Livery kLivery[] = {
+const Livery kLiveryBase[] = {
     {{0, 70, 170, 255}, {0, 150, 220, 255}, 1, false},
     {{200, 30, 40, 255}, {120, 20, 30, 255}, 2, false},
     {{245, 130, 0, 255}, {60, 60, 70, 255}, 3, true},
@@ -36,7 +36,25 @@ const Livery kLivery[] = {
     {{0, 160, 170, 255}, {240, 200, 40, 255}, 3, false},
     {{250, 200, 0, 255}, {30, 30, 30, 255}, 4, false},
 };
-const int kLiveryCount = (int)(sizeof kLivery / sizeof kLivery[0]);
+// One livery per airline: the first eight drawn by hand, the others mixed from a palette - a tail
+// colour, a second colour that stands out against it, the scheme and the engines.
+const int kLiveryCount = 48;
+const Livery* liveryTable() {
+    static Livery t[kLiveryCount];
+    static bool made = false;
+    if (made) return t;
+    made = true;
+    const int nb = (int)(sizeof kLiveryBase / sizeof kLiveryBase[0]);
+    for (int i = 0; i < kLiveryCount; i++) {
+        if (i < nb) { t[i] = kLiveryBase[i]; continue; }
+        float hue = fmodf((float)i * 47.0f, 360.0f);
+        float sat = 0.55f + 0.4f * (float)((i * 7) % 5) / 4.0f, val = 0.45f + 0.5f * (float)((i * 3) % 4) / 3.0f;
+        Color tail = ColorFromHSV(hue, sat, val);
+        Color stripe = (i % 3 == 0) ? Color{40, 40, 48, 255} : ColorFromHSV(fmodf(hue + 150.0f + (float)(i % 4) * 25.0f, 360.0f), 0.8f, 0.85f);
+        t[i] = {tail, stripe, i % 5, (i % 2) == 1};
+    }
+    return t;
+}
 
 const float D2R = 3.14159265f / 180.0f;
 
@@ -503,7 +521,7 @@ Built build(const AircraftInfo& A, int livery) {
     Built out;
     if (!A.shape) return out;
     const AcShape& p = *A.shape;
-    const Livery& liv = kLivery[((livery % kLiveryCount) + kLiveryCount) % kLiveryCount];
+    const Livery& liv = liveryTable()[((livery % kLiveryCount) + kLiveryCount) % kLiveryCount];
     // the colours the livery fills in: tail, engines, wingtips, wing-root fairing, propeller nacelles
     const Color cLiv = liv.tail;
     const Color cNac = !p.modern ? cMetal : liv.colourEngines ? cLiv : cBody;

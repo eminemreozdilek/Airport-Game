@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <utility>
 
-enum class EntType { None, Runway, Taxiway, TaxiPath, Apron, Stand, Terminal, FreeZone, Road, VehiclePark };
+enum class EntType { None, Runway, Taxiway, TaxiPath, Apron, Stand, Terminal, FreeZone, Road, VehiclePark, Tower };
 
 // Vehicle parking areas. A vehicle park takes every kind of ground vehicle (kinds 0 to 2 are the
 // three separate kinds of park of older files: they are all the same park now). VP_DEPOT is the
@@ -90,7 +90,13 @@ enum class ItemType { Entrance = 0, CheckIn, Security, Passport, Gate, Baggage, 
                       Restaurant, Bar, DutyFree, Pharmacy, Exchange, Vending, ATM,
                       Lounge, FIDS, Charging, Planter, Bin, Water, FirstAid, Prayer, Smoking, KidsArea, BabyRoom, CarRental,
                       Police, StaffRoom, OpsRoom, Storage,
-                      Door, ExitDoor, Count };
+                      Door, ExitDoor, Connector, Count };
+// Connector: an AIRSIDE CONNECTOR station - the people mover (or, under 300 m, a tunnel with moving
+// walkways) to another terminal, such as a satellite without an entrance of its own. Every
+// connector is joined to the connectors of the other terminals that stand in the same kind of zone.
+constexpr float kConnectorTunnel = 300.0f;   // up to this far apart the terminals are joined by a walk tunnel
+// Seconds from one connector to another (a tunnel with walkways is walked; a train is waited for and ridden).
+float connectorSecs(float metres);
 // Palette categories of the terminal objects.
 enum ItemCat { IC_ACCESS = 0, IC_CHECKIN, IC_SECURITY, IC_GATES, IC_BAGGAGE, IC_SEATING, IC_SHOPS, IC_SERVICES, IC_STAFF, IC_COUNT };
 const char* itemCatName(int cat);
@@ -98,6 +104,9 @@ int itemCat(ItemType t);
 const char* itemName(ItemType t);
 const char* itemCode(ItemType t);
 void itemSize(ItemType t, float& width, float& depth);
+struct TermItem;
+void itemSize(const TermItem& it, float& width, float& depth);   // this one object (a moving walkway has its own length)
+constexpr float kWalkwaySpeed = 0.65f;   // m/s a moving walkway's belt adds to the walking speed
 // 3D look: a shape class letter (see view3d.cpp) and a base colour.
 char itemShape(ItemType t);
 void itemRGB(ItemType t, unsigned char& r, unsigned char& g, unsigned char& b);
@@ -108,9 +117,10 @@ struct TermItem {
     std::string name;
     Vec2 pos;
     float rot = 0;  // facing direction, radians CCW from +X
-    int staff = 1;     // gate desks: one or two agents
+    int staff = 1;     // gate desks: one or two agents. Moving walkways: belts - 1 = one way (as it faces), 2 = one each way
     int airline = -1;  // check-in desks: -1 = common use (given to flights by the planner), else the airline
     int use = 0;       // jetway gates, set by Airport::resolve(): 1 = only arriving passengers come through it
+    float len = 0;     // moving walkways: the length in metres (0 = the standard 24 m)
     void corners(Vec2 out[4]) const;
     Vec2 at(float u, float v) const { return pos + Vec2{std::cos(rot), std::sin(rot)} * u + Vec2{-std::sin(rot), std::cos(rot)} * v; }
 };
@@ -179,6 +189,10 @@ enum BridgeUse { BU_DEP_UP = 0, BU_DEP_DOWN = 1, BU_DOM_INTL = 2 };
 const char* bridgeUseName(int u);
 // The largest ICAO code letter whose standard stand fits into this size.
 char standCodeForSize(float width, float length);
+// How far short of the stand's front edge (the terminal side) the nose stops: 10 m, 5 m for an
+// aircraft under 25 m long. The standard stand sizes include it; an aircraft still fits a stand
+// 1 m longer than itself, its nose then closer to the front.
+inline float standNoseRoom(float acL) { return acL < 25 ? 5.0f : 10.0f; }
 const char* standClassName(int c);
 
 // A parking area inside an apron. Always a rectangle, freely rotatable, holds one aircraft.
@@ -204,7 +218,13 @@ struct Stand {
     Vec2 door() const { return pos + nose() * (length * 0.24f) + side() * (width * 0.05f); }  // front-left door
     // Where the middle of a parked aircraft of length acL is: it stops with its nose at the stop line
     // near the front of the stand, so a short aircraft on a long stand is still close to the terminal.
-    Vec2 parkPos(float acL) const { return pos + nose() * std::max(0.0f, length * 0.5f - 1.0f - acL * 0.5f); }
+    // Where an aircraft acL long stands: its nose noseRoom() short of the front edge - less if the
+    // stand is shorter than that needs (down to 1 m: the tail then reaches the entrance).
+    Vec2 parkPos(float acL) const {
+        if (acL + 1 > length) return pos;   // too long for it: in the middle
+        float room = std::min(standNoseRoom(acL), std::max(1.0f, length - acL));
+        return pos + nose() * (length * 0.5f - room - acL * 0.5f);
+    }
     Vec2 front() const { return pos + nose() * (length * 0.5f); }
     float heading() const { return headingOf(nose()); }
     void corners(Vec2 out[4]) const;  // rear-left, front-left, front-right, rear-right
@@ -254,6 +274,9 @@ struct Airport {
     std::vector<TaxiPath> paths;
     std::vector<TaxiPath> roads;    // airside service roads for vehicles (polyline + width, no anchors)
     std::vector<PolyArea> vparks;   // vehicle parking areas (GSE, fuel trucks, buses)
+    // ATC towers: the outline is the base building, height the eye height of the controllers in
+    // the glass cab on top. The tower controllers work the runways from there (see towerView()).
+    std::vector<PolyArea> towers;
 
     TaxiPath* findRoad(int id);
     const TaxiPath* findRoad(int id) const;
@@ -318,6 +341,74 @@ struct Airport {
     static Airport demo();
 };
 
+// ---------------------------------------------------------------- ATC tower
+constexpr float kTowerMaxRange = 4500.0f;   // the controllers must see every runway end within this
+// What the controllers in a tower cab (eye at `eye`, `eyeH` m up) see of a point on the ground:
+// "" = in sight, else why not ("TOO FAR", "BEHIND T1" ...). Terminals and other towers block the view.
+std::string towerSight(const Airport& ap, Vec2 eye, float eyeH, Vec2 target, int selfId);
+// Every runway end the tower cannot see (empty = sees them all); no tower = one line saying so.
+std::vector<std::string> towerProblems(const Airport& ap);
+
+// ---------------------------------------------------------------- runways side by side
+// How the traffic of two runways depends on each other (the tower's rule, and the design hints):
+//   1  they cross, or their flight paths do (not parallel, closer than 600 m): one movement at a time
+//   2  parallel, less than 760 m apart: wake spacing as if one runway
+//   3  parallel, 760-1035 m apart: approaches to the two staggered by 30 s
+//   4  parallel, 1035 m or more apart: independent
+//   0  nothing in common
+// spacing (optional) receives the distance between the centre lines of two parallel runways.
+int runwayRelationOf(const Runway& a, const Runway& b, float* spacing = nullptr);
+const char* runwayRelationName(int rel);
+
+// ---------------------------------------------------------------- wings beside a taxi path
+// The paved width of a taxi path is for the wheels. The wings need a clear strip on each side of
+// its centre line: half the largest wingspan of the code letter plus a margin - 4.5 m (codes A-C)
+// or 7.5 m (D-F) on an apron, where aircraft taxi slowly to and from the stands, 8 m or 11 m
+// elsewhere (ICAO's taxilane / taxiway "centre line to object" distances), rounded up to 5 m:
+// on an apron C 25, D 35, E 40, F 50 m; elsewhere C 30, D 40, E 45, F 55 m. Buildings, the tower,
+// vehicle parks and parked aircraft (stands) count as objects; the stands a path leads into do not.
+float codeMaxSpan(char code);                 // A 15, B 24, C 36, D 52, E 65, F 80 m
+float wingClearNeed(char code, bool apron);   // the distance from the centre line to the nearest object
+char codeForTaxiWidth(float width);           // the biggest code whose wheels the paved width takes (0 = none)
+float taxiWidthNeed(char code);               // the paved width a code needs: A 7.5, B 10.5, C 15, D 18, E 23, F 25 m
+// The code a taxi path is planned for: what its width takes, but no bigger than the biggest stand
+// whose aircraft taxi on it (the shortest way from a runway to the stand runs over it). pathId < 0:
+// a path being drawn, planned for the stands at its ends (standA / standB) or, without one, for the
+// biggest stand of the airport. biggestStand: the stand code it was held to (0 = no stand).
+char pathWingCode(const Airport& ap, float width, char* biggestStand = nullptr, int pathId = -1, int standA = -1, int standB = -1);
+// The biggest stand code whose shortest way from a runway runs over that path (0 = none does).
+char pathTrafficCode(const Airport& ap, int pathId);
+char wingCodeFor(float clear, bool apron);    // the biggest code whose wings clear `clear` metres (0 = none)
+struct WingClear {
+    float d = 1e9f;        // the narrowest clearance (centre line to an object) along the path
+    bool apron = false;    // that stretch lies on an apron
+    char code = 'F';       // the biggest code whose wings clear the whole path (0 = none)
+    Vec2 from, at;         // the point on the path and the object there
+    std::string what;      // the object, e.g. "TERMINAL T1", "STAND S3"
+};
+// The wing clearance of a taxi path drawn through pts. Stands startStand / endStand (ids, -1 =
+// none) are the ones it leads into: they and, on the stretch touching them, every stand are skipped.
+WingClear wingClearance(const Airport& ap, const std::vector<Vec2>& pts, int startStand = -1, int endStand = -1);
+
+// ---------------------------------------------------------------- the landing roll
+// ICAO's Three Segment Method (Aerodrome Design Manual, Doc 9157 Part 2, 1.3.12):
+//   1. threshold to touchdown: 450 m for approach categories C and D (over 120 kt), 250 m for A and B
+//      (less on a runway too short for that);
+//   2. transition, 10 s: spoilers up and reversers out, the wheel brakes not yet hard; it touches down
+//      5 kt below the threshold speed and is 15 kt below it when it starts braking;
+//   3. braking down to the speed it can turn off at: 1.5 to 2.2 m/s2 is normal (ICAO plans with 1.5 for
+//      a wet runway; Airbus autobrake LO 1.7, Boeing 3 about 2.2), up to 3 m/s2 is firm (MED / Boeing 4).
+constexpr float kBrakeNormalMin = 1.5f, kBrakeNormal = 2.2f, kBrakeFirm = 3.0f;
+struct LandingRoll {
+    float aim = 0, td = 0;      // aiming point and touchdown, metres past the threshold
+    float vtd = 0, vba = 0;     // m/s at touchdown and when the brakes go on
+    float trans = 0;            // metres rolled in the transition
+};
+LandingRoll landingRoll(float vapp, float runwayLen);
+// How far past the threshold the turn-off point must be to leave at speed vex after braking at decel.
+// The margin covers the nose-to-centre distance of the aircraft (a quarter of its length) and 20 m.
+float landingExitDist(float vapp, float runwayLen, float decel, float vex, float acLength);
+
 // ---------------------------------------------------------------- floor links
 // Stairs, escalators and lifts join two floors. In the data each floor holds its own end: an object
 // on one floor and one of these on the next floor up, within kFloorLinkReach of each other, are the
@@ -360,3 +451,16 @@ int placeItem(Airport& ap, PolyArea& t, int floor, ItemType type, Vec2 at, float
 // the terminal), a ground gate takes the passengers on foot or by apron bus; linked already = unlink.
 // Returns what happened; `changed` = the airport was changed (false: refused, the text says why).
 std::string linkStandToGate(Airport& ap, PolyArea& t, int floor, int gateId, int standId, bool* changed = nullptr);
+// AUTOGATES. Links every jetway gate of terminal t (floors 1-2) that has no stand yet to the stand
+// its bridge reaches (within 10 m of the terminal, the nose nearest the gate; the closest pairs
+// first, one gate per stand and floor; a gate on each upper floor makes a two-floor bridge). Then
+// names every jetway gate after its stand: B10; the second gate of a two-floor bridge B10A (arrivals)
+// or B10I (international). Returns what it did; `linked` / `renamed` count it.
+std::string autoGates(Airport& ap, PolyArea& t, int* linked = nullptr, int* renamed = nullptr);
+// The standard gate (GATEKIT): the gate's desks are replaced by the standard ones - one desk with
+// two agents for a code A-C stand, two for D-E, three for F (the biggest stand linked to the gate;
+// code C when none is) - beside the door, each agent with a drawn queue line of 12 m into the hall,
+// and a seating area (about 120 seats) per desk where there is not that much seating yet.
+int gateKitDesks(char code);
+std::string gateKit(Airport& ap, PolyArea& t, int fi, int gateId, int* desks = nullptr);
+std::string gateKits(Airport& ap, PolyArea& t, int fi, int* gates = nullptr);   // every gate of the floor

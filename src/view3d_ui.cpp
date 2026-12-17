@@ -8,6 +8,7 @@
 #include "render3d.h"
 #include "sim.h"
 #include "termnav.h"
+#include "touchui.h"
 #include "ui.h"
 #include <algorithm>
 #include <cmath>
@@ -445,11 +446,24 @@ void View3D::tutFrame(float W, float H, Vector2 mp) {
 }
 
 bool View3D::frame() {
+    float saveU = U;
+    // phones: the 3D view's panels (flight board, details) no wider than the screen allows
+    if (mobileOn()) U = std::min(U, (float)GetScreenWidth() / 900.0f);
+    bool back = frameMain();
+    U = saveU;
+    return back;
+}
+
+bool View3D::frameMain() {
     float dt = GetFrameTime();
     float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
     Vector2 mp = GetMousePosition();
     Vector2 md = GetMouseDelta();
     bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    bool phone = mobileOn();
+    // phones: a bar of big buttons and a line of figures at the top, instead of the rows of small ones
+    topY = phone ? tui::unit() + 2 * tui::pad() + tui::smallPx() * 1.7f : 38.0f * U;
+    if (phone && click && mp.y < topY) click = false;   // (the bar's)
 
     if (sim) {
         if (IsKeyPressed(KEY_SPACE)) sim->paused = !sim->paused;
@@ -464,7 +478,7 @@ bool View3D::frame() {
 
     // the panels own the mouse where they are
     float bw = 480.0f * U;
-    Rectangle rBoard = {W - bw - 4.0f * U, 40.0f * U, bw, boardH(sim, H)};
+    Rectangle rBoard = {W - bw - 4.0f * U, topY + ((mobileOn() && sim) ? 16.0f : 2.0f) * U, bw, boardH(sim, H)};
     Rectangle rDetail = detailRect(H);
     const Flight* sf = sim ? sim->flightById(sel) : nullptr;
     // a closed airport: what is ready for the opening, in a panel at the left
@@ -472,7 +486,8 @@ bool View3D::frame() {
     std::vector<int> openState;
     if (sim && !sim->opened) openList = sim->openChecklist(&openState);
     Rectangle rOpen = {6.0f * U + mobileLeft(), 96.0f * U, 520.0f * U, (58.0f + 12.0f * openList.size()) * U};
-    bool overUi = page != 0 || mp.y < 38.0f * U || (sim && board && hit(rBoard, mp)) || ((sf || selPax >= 0) && hit(rDetail, mp)) ||
+    if (page == 0) uiCanvas({0, topY, W, H - topY});   // touch: the 3D world, below the button row
+    bool overUi = page != 0 || mp.y < topY || (sim && board && hit(rBoard, mp)) || ((sf || selPax >= 0) && hit(rDetail, mp)) ||
                   (tut >= 0 && hit(tutRect(W, H), mp)) || (!openList.empty() && hit(rOpen, mp));
     // a click on the 3D world that is not a drag picks what is under the mouse
     bool pickNow = false;
@@ -538,6 +553,7 @@ bool View3D::frame() {
     Rectangle bDn = {bCut.x + bCut.width + 4.0f * U, bCut.y, 60.0f * U, bCut.height};
     Rectangle bUp = {bDn.x + bDn.width + 4.0f * U, bCut.y, 60.0f * U, bCut.height};
     Rectangle bLab = {bUp.x + bUp.width + 4.0f * U, bCut.y, 96.0f * U, bCut.height};
+    if (phone) bCut = bDn = bUp = bLab = {-1e5f, -1e5f, 0, 0};   // (the bar has them)
     if (!page) {
         if (IsKeyPressed(KEY_C) || (click && hit(bCut, mp))) {
             cut = !cut;
@@ -576,7 +592,7 @@ bool View3D::frame() {
                 float dist2 = sqrtf(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
                 if (dv.x * cf.x + dv.y * cf.y + dv.z * cf.z <= 0 || dist2 > maxDist) return;
                 Vector2 sp2 = GetWorldToScreen(wp, cam);
-                if (sp2.x < 0 || sp2.x > W || sp2.y < 70.0f * U || sp2.y > H - 20.0f * U) return;
+                if (sp2.x < 0 || sp2.x > W || sp2.y < topY + 32.0f * U || sp2.y > H - 20.0f * U) return;
                 float tw = (float)txtW(s.c_str());
                 DrawRectangleRec({sp2.x - tw * 0.5f - 3.0f * U, sp2.y - 6.0f * U, tw + 6.0f * U, 12.0f * U}, Fade(BLACK, 0.6f));
                 txt(s.c_str(), sp2.x - tw * 0.5f, sp2.y - 5.0f * U, c);
@@ -610,6 +626,7 @@ bool View3D::frame() {
     }
 
     // HUD in the same DOS-CAD chrome as the design map
+    if (!phone) {
     DrawRectangleRec({0, 0, W, 16.0f * U}, cDosBlue);
     txt(TextFormat("3D VIEW   %s", ap->name.c_str()), 6.0f * U, 3.0f * U, WHITE);
     const char* back = "Tab / Esc = back to design map";
@@ -622,10 +639,10 @@ bool View3D::frame() {
         const char* spd = sim->paused ? "PAUSED" : TextFormat("SPEED x%d", (int)sim->speed());
         txt(spd, x, 3.0f * U, sim->paused ? cWarn : cDosYel);
         x += 80.0f * U;
-        txt(TextFormat("WIND %03d/%02d KT    %s IN USE    CASH %s%d,%03d    HANDLED %d   GO-AROUNDS %d   DIVERTED %d", (int)sim->windDir,
-                       (int)(sim->windSpd * 1.944f), sim->runwayName().c_str(), sim->money < 0 ? "-" : "", (int)(fabs(sim->money) / 1000),
-                       (int)fmod(fabs(sim->money), 1000.0), sim->handled, sim->goArounds, sim->diverted),
-            x, 3.0f * U, WHITE);
+        std::string cash = sim->sandbox ? std::string("SANDBOX") : std::string(money(sim->money));
+        txt(TextFormat("WIND %03d/%02d KT    %s IN USE    CASH %s    HANDLED %d   GO-AROUNDS %d   DIVERTED %d", (int)sim->windDir,
+                       (int)(sim->windSpd * 1.944f), sim->runwayName().c_str(), cash.c_str(), sim->handled, sim->goArounds, sim->diverted),
+            x, 3.0f * U, sim->money < 0 && !sim->sandbox ? cWarn : WHITE);
     }
     if (!page) {
         button(bCut, cut ? "C  CUTAWAY: ON" : "C  CUTAWAY: OFF", cut, mp);
@@ -670,15 +687,21 @@ bool View3D::frame() {
         }
     }
 
+    }   // (!phone)
     if (sim && !page) flightPanels(W, H, mp, click, cam);
-    if (sim && page) officePage(W, H, mp, click);
+    if (sim && page) {
+        if (phone) phoneOffice(W, H, mp, click);
+        else officePage(W, H, mp, click);
+    }
     if (sim) tutFrame(W, H, mp);
 
     const char* hint = sim ? "Drag = orbit   Wheel = zoom   WASD = move   C = cutaway   CLICK AN AIRCRAFT OR A PASSENGER = what it is doing and waiting for   O = operations (COO)   B = finance (CFO)   H = staff (HR)   F = flight board   Space = pause   + - = speed"
                            : "Drag = orbit    Wheel = zoom    WASD / middle-drag = move    Q E = rotate    C = cutaway (see inside the terminal)    L = object names";
-    DrawRectangleRec({0, H - 16.0f * U, W, 16.0f * U}, Fade(BLACK, 0.55f));
-    txt(hint, 6.0f * U, H - 13.0f * U, WHITE);
-    float noteY = 38.0f * U;
+    if (!phone) {
+        DrawRectangleRec({0, H - 16.0f * U, W, 16.0f * U}, Fade(BLACK, 0.55f));
+        txt(hint, 6.0f * U, H - 13.0f * U, WHITE);
+    }
+    float noteY = topY;
     if (sim && !page) {
         // the terminal at a glance: people, lines, what the tenants pay, and what goes wrong
         PaxCount pc = sim->paxCount();
@@ -712,24 +735,24 @@ bool View3D::frame() {
             for (auto& l : wl) {
                 const char* w = fit(l, maxW);
                 if (l.rfind("DO THIS", 0) == 0) advice = true;
-                DrawRectangleRec({0, noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-                txt(w, 6.0f * U, noteY + 2.0f * U, advice ? cDosYel : cWarn);
+                DrawRectangleRec({mobileLeft(), noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
+                txt(w, 6.0f * U + mobileLeft(), noteY + 2.0f * U, advice ? cDosYel : cWarn);
                 noteY += 14.0f * U;
             }
         }
         std::string ground = sim->separationWarning();
         if (!ground.empty()) {
             const char* w = fit("GROUND: " + ground, W - 500.0f * U);
-            DrawRectangleRec({0, noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-            txt(w, 6.0f * U, noteY + 2.0f * U, Color{255, 170, 60, 255});
+            DrawRectangleRec({mobileLeft(), noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
+            txt(w, 6.0f * U + mobileLeft(), noteY + 2.0f * U, Color{255, 170, 60, 255});
             noteY += 14.0f * U;
         }
         for (auto& [label, text] : {std::pair<const char*, std::string>{"STAFF (H): ", sim->staffWarning()},
                                     {"VEHICLES (O, 6 FLEET): ", sim->fleetWarning()}, {"FUEL (B, 3 FUEL): ", sim->fuelWarning()}}) {
             if (text.empty()) continue;
             const char* w = fit(label + text, W - 500.0f * U);
-            DrawRectangleRec({0, noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-            txt(w, 6.0f * U, noteY + 2.0f * U, cDosYel);
+            DrawRectangleRec({mobileLeft(), noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
+            txt(w, 6.0f * U + mobileLeft(), noteY + 2.0f * U, cDosYel);
             noteY += 14.0f * U;
         }
         if (!openList.empty()) {
@@ -756,15 +779,17 @@ bool View3D::frame() {
     }
     const char* prob = r3dProblem();
     if (prob[0]) {
-        DrawRectangleRec({0, noteY, txtW(prob) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-        txt(prob, 6.0f * U, noteY + 2.0f * U, cWarn);
+        DrawRectangleRec({mobileLeft(), noteY, txtW(prob) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
+        txt(prob, 6.0f * U + mobileLeft(), noteY + 2.0f * U, cWarn);
     }
     if (ap->empty()) {
         const char* e = "Nothing designed yet - draw a runway on the design map first.";
         txt(e, W / 2 - txtW(e) / 2.0f, H / 2, WHITE);
     }
+    bool toMap = false;
+    if (phone) toMap = phoneBar(W, H);
     if (page && IsKeyPressed(KEY_ESCAPE)) { page = 0; return false; }
-    return IsKeyPressed(KEY_TAB) || IsKeyPressed(KEY_ESCAPE);
+    return toMap || IsKeyPressed(KEY_TAB) || IsKeyPressed(KEY_ESCAPE);
 }
 
 // ---------------------------------------------------------------- flight board, tags, flight detail
@@ -773,14 +798,14 @@ void View3D::flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam
     // call-sign tags over the aircraft; a click selects and follows
     Vector3 cf = {cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
     float bw = 480.0f * U;
-    Rectangle rBoard = {W - bw - 4.0f * U, 40.0f * U, bw, boardH(sim, H)};
+    Rectangle rBoard = {W - bw - 4.0f * U, topY + ((mobileOn() && sim) ? 16.0f : 2.0f) * U, bw, boardH(sim, H)};
     for (auto& f : sim->flights) {
         if (!sim->visible(f)) continue;
         Vector3 wp = {f.pose.pos.x, f.pose.alt + f.ac->L * 0.22f + 6.0f, -f.pose.pos.y};
         Vector3 dv = {wp.x - cam.position.x, wp.y - cam.position.y, wp.z - cam.position.z};
         if (dv.x * cf.x + dv.y * cf.y + dv.z * cf.z <= 0) continue;
         Vector2 s2 = GetWorldToScreen(wp, cam);
-        if (s2.x < 0 || s2.x > W || s2.y < 40.0f * U || s2.y > H - 24.0f * U) continue;
+        if (s2.x < 0 || s2.x > W || s2.y < topY + 2.0f * U || s2.y > H - 24.0f * U) continue;
         if (board && hit(rBoard, s2)) continue;
         const char* nm = f.call.c_str();
         float tw = (float)txtW(nm);
@@ -807,6 +832,7 @@ void View3D::flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam
         for (auto& f : sim->flights) if (f.ph == Phase::Scheduled) next.push_back(&f);
         std::sort(next.begin(), next.end(), [](const Flight* a, const Flight* b) { return a->sta < b->sta; });
         for (size_t i = 0; i < next.size() && i < 8; i++) list.push_back(next[i]);
+        uiScrollArea(rBoard);
         if (hit(rBoard, mp)) scroll[0] = std::max(0.0f, scroll[0] - (GetMouseWheelMove() + mobileScroll()) * 3);
         scroll[0] = std::min(scroll[0], std::max(0.0f, (float)list.size() - 6));
         float yEnd = rBoard.y + rBoard.height - 10.0f * U;

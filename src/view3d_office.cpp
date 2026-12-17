@@ -10,6 +10,8 @@
 #include "sim.h"
 #include "termnav.h"
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -54,21 +56,31 @@ int roleOfKind(int kind) {
 
 void View3D::officePage(float W, float H, Vector2 mp, bool click) {
     static const char* const titles[] = {"", "COO - CHIEF OPERATING OFFICER", "CFO - CHIEF FINANCIAL OFFICER", "HR - HUMAN RESOURCES"};
-    static const char* const cooTabs[] = {"1  CONTRACTS", "2  SCHEDULE", "3  PERFORMANCE", "4  TIMES", "5  RULES", "6  FLEET", "7  AIRCRAFT"};
-    static const char* const cfoTabs[] = {"1  PROFIT AND LOSS", "2  AIRLINES AND FEES", "3  FUEL"};
+    static const char* const cooTabs[] = {"1  CONTRACTS", "2  SCHEDULE", "3  PERFORMANCE", "4  TIMES", "5  RULES", "6  FLEET", "7  AIRCRAFT", "8  RUNWAYS"};
+    static const char* const cfoTabs[] = {"1  PROFIT AND LOSS", "2  AIRLINES AND FEES", "3  FUEL", "4  CASH FLOW", "5  FEES AND BANK"};
     page = std::max(1, std::min(page, 3));
     Rectangle r = {20.0f * U + mobileLeft(), 22.0f * U, W - 40.0f * U - mobileLeft(), H - 44.0f * U};   // right of the touch buttons
     window(r, titles[page]);
+    uiScrollArea(r);   // touch: one finger up / down scrolls the lists
     float x = r.x + 12.0f * U, y = r.y + 16.0f * U;
-    int n = page == 1 ? 7 : page == 2 ? 3 : 0;
+    int n = page == 1 ? 8 : page == 2 ? 5 : 0;
     const char* const* tabs = page == 1 ? cooTabs : cfoTabs;
     tab[page] = std::max(0, std::min(tab[page], std::max(0, n - 1)));
-    for (int i = 0; i < n; i++) {
-        Rectangle b = {x + i * 142.0f * U, y, 138.0f * U, 14.0f * U};
+    bool phone = mobileOn();   // a phone: the tabs and the offices are big buttons in the bar above the page
+    for (int i = 0; i < n && !phone; i++) {
+        Rectangle b = {x + i * 124.0f * U, y, 120.0f * U, 14.0f * U};
         if (button(b, tabs[i], tab[page] == i, mp) || IsKeyPressed(KEY_ONE + i)) tab[page] = i;
     }
     if (page == 3) txt("WHO IS HIRED, WHO IS NEEDED, WHO IS AT WORK", x, y + 2.0f * U, cDosCyan);
     // the three offices and the way out, at the right
+    if (phone) {
+        y += (page == 3 ? 22.0f : 6.0f) * U;
+        Rectangle body = {x, y, r.width - 24.0f * U, r.y + r.height - 12.0f * U - y};
+        if (page == 1) cooPage(body, mp, click);
+        else if (page == 2) cfoPage(body, mp, click);
+        else hrPage(body, mp, click);
+        return;
+    }
     Rectangle b = {r.x + r.width - 92.0f * U, y, 80.0f * U, 14.0f * U};
     if (button(b, "ESC  CLOSE", false, mp)) { page = 0; return; }
     b.width = 96.0f * U;
@@ -96,23 +108,74 @@ void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
     int t = tab[1];
     if (t == 5) { fleetTab(body, mp); return; }
     if (t == 6) { aircraftTab(body, mp); return; }
+    if (t == 7) { runwaysTab(body, mp); return; }
 
     if (t == 0) {
         // ---- contracts: every airliner type of the year, offered by the airline it suits
-        int nAll = (int)sim->offers.size(), nCan = 0, nSigned = 0, nNo = 0;
+        // the size and the airline's business narrow the list first; the counts are of what is left
+        auto sizeOk = [&](const AircraftInfo* ac) {
+            char c = ac ? ac->code : 'C';
+            switch (offerCode) {
+                case 1: return c <= 'B';
+                case 2: return c == 'C';
+                case 3: return c == 'D' || c == 'E';
+                case 4: return c >= 'F';
+                default: return true;
+            }
+        };
+        int nAll = 0, nCan = 0, nSigned = 0, nNo = 0;
         std::vector<int> show;
-        for (int i = 0; i < nAll; i++) {
+        for (int i = 0; i < (int)sim->offers.size(); i++) {
             const Offer& o = sim->offers[i];
+            if (offerKind >= 0 && Sim::airline(o.airline).kind != offerKind) continue;
+            if (!sizeOk(aircraftById(o.type))) continue;
             bool ok = sim->offerProblem(i).empty();
+            nAll++;
             if (o.active) nSigned++;
             else if (ok) nCan++;
             else nNo++;
             bool in = offerFilter == 0 || (offerFilter == 1 && !o.active && ok) || (offerFilter == 2 && o.active) || (offerFilter == 3 && !o.active && !ok);
             if (in) show.push_back(i);
         }
+        if (offerSort == 1) {
+            std::vector<float> inc(sim->offers.size(), 0.0f);
+            for (int i : show) inc[i] = sim->offerIncome(i) * sim->offers[i].perDay;
+            std::stable_sort(show.begin(), show.end(), [&](int a, int b) { return inc[a] > inc[b]; });
+        } else if (offerSort == 2) {
+            std::stable_sort(show.begin(), show.end(), [&](int a, int b) {
+                const AircraftInfo* p = aircraftById(sim->offers[a].type);
+                const AircraftInfo* q = aircraftById(sim->offers[b].type);
+                return (p ? p->seats : 0) > (q ? q->seats : 0);
+            });
+        }
         txt("AIRLINES OFFER ROTATIONS: ONE AIRCRAFT TYPE AND CABIN, A ROUTE, SO MANY FLIGHTS A DAY. CLICK A LINE TO SIGN OR CANCEL IT. - / + MOVES ALL ITS SLOTS BY 15 MIN.",
             x, y, WHITE);
         y += lh * 1.4f;
+        // size, business, order
+        {
+            float bx = x;
+            auto pick = [&](const char* lab, bool on) {
+                float w = txtW(lab) + 14.0f * U;
+                bool b = button({bx, y - 1.0f * U, w, 13.0f * U}, lab, on, mp);
+                bx += w + 3.0f * U;
+                return b;
+            };
+            txt("SIZE", bx, y + 1.0f * U, cDosCyan);
+            bx += 36.0f * U;
+            static const char* const sz[5] = {"ALL", "A-B", "C", "D-E", "F"};
+            for (int k = 0; k < 5; k++) if (pick(sz[k], offerCode == k)) { offerCode = k; scroll[5] = 0; }
+            bx += 14.0f * U;
+            txt("AIRLINES", bx, y + 1.0f * U, cDosCyan);
+            bx += 66.0f * U;
+            if (pick("ALL", offerKind < 0)) { offerKind = -1; scroll[5] = 0; }
+            for (int k = 0; k < CR_KINDS; k++) if (pick(carrierName(k), offerKind == k)) { offerKind = k; scroll[5] = 0; }
+            bx += 14.0f * U;
+            txt("ORDER", bx, y + 1.0f * U, cDosCyan);
+            bx += 46.0f * U;
+            static const char* const so[3] = {"AIRLINE", "INCOME A DAY", "SEATS"};
+            for (int k = 0; k < 3; k++) if (pick(so[k], offerSort == k)) { offerSort = k; scroll[5] = 0; }
+        }
+        y += lh * 1.5f;
         // filters, and the year that decides which types are flying
         {
             const char* fl[4] = {"ALL", "CAN BE SIGNED", "SIGNED", "CANNOT COME HERE"};
@@ -139,7 +202,8 @@ void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
         rule(x, right, y - 2.0f * U);
         float listBottom = bottom - lh * 5.5f;
         int rows = std::max(1, (int)((listBottom - y) / lh));
-        scroll[5] = std::max(0.0f, std::min(scroll[5] - wheel * 4, std::max(0.0f, (float)show.size() - rows)));
+        float page5 = IsKeyPressed(KEY_PAGE_DOWN) ? (float)rows : IsKeyPressed(KEY_PAGE_UP) ? -(float)rows : 0.0f;
+        scroll[5] = std::max(0.0f, std::min(scroll[5] - wheel * 4 + page5, std::max(0.0f, (float)show.size() - rows)));
         int hovered = -1;
         for (size_t k = (size_t)scroll[5]; k < show.size() && y + lh <= listBottom; k++) {
             int i = show[k];
@@ -181,7 +245,7 @@ void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
         }
         if (show.empty()) { txt("NOTHING IN THIS LIST", x, y, cDosGray); y += lh; }
         if (show.size() > (size_t)rows)
-            txt(TextFormat("WHEEL = SCROLL   LINES %d-%d OF %d", (int)scroll[5] + 1, std::min((int)show.size(), (int)scroll[5] + rows), (int)show.size()), right - 260.0f * U,
+            txt(TextFormat("WHEEL / PGUP PGDN = SCROLL   LINES %d-%d OF %d", (int)scroll[5] + 1, std::min((int)show.size(), (int)scroll[5] + rows), (int)show.size()), right - 330.0f * U,
                 listBottom + 1.0f * U, cDosGray);
         // the foot: what the mouse points at in full, and the totals
         y = listBottom + lh * 0.9f;
@@ -195,8 +259,9 @@ void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
             const AircraftInfo* ac = aircraftById(o.type);
             CabinSeats cs = cabinSeats(ac, o.cabin);
             std::string prob = sim->offerProblem(hovered);
-            txt(fit(TextFormat("%s %s: %s, %d SEATS (%d FIRST, %d BUSINESS, %d ECONOMY), ABOUT %d PASSENGERS EACH WAY. TO %s, %d KM: RUNWAY %d M, STAND %d x %d M, TAXI PATHS %d M WIDE.",
-                               Sim::airline(o.airline).name, ac ? aircraftFullName(ac) : o.type, cabinName(o.cabin), cs.total(), cs.f, cs.c, cs.y, sim->offerPax(hovered), o.dest,
+            txt(fit(TextFormat("%s (%s, PAYS UP TO %d %% OF THE LIST FEES) %s: %s, %d SEATS (%d FIRST, %d BUSINESS, %d ECONOMY), ABOUT %d PASSENGERS EACH WAY. TO %s, %d KM: RUNWAY %d M, STAND %d x %d M, TAXI PATHS %d M WIDE.",
+                               Sim::airline(o.airline).name, carrierName(Sim::airline(o.airline).kind), (int)std::lround(o.maxTariff * 100),
+                               ac ? aircraftFullName(ac) : o.type, cabinName(o.cabin), cs.total(), cs.f, cs.c, cs.y, sim->offerPax(hovered), o.dest,
                                o.distKm, ac ? (int)runwayNeed(ac, (float)o.distKm) : 0, ac ? (int)ceilf(standWidthNeed(ac)) : 0, ac ? (int)ceilf(standLengthNeed(ac)) : 0,
                                ac ? (int)taxiWidthNeed(ac->code) : 0),
                     body.width),
@@ -212,7 +277,8 @@ void View3D::cooPage(Rectangle body, Vector2 mp, bool click) {
                        sim->opened ? "THE AIRPORT IS OPEN" : "THE AIRPORT IS CLOSED: OPEN IT IN THE 3D VIEW (TOP RIGHT) - UNTIL THEN NO AIRCRAFT COME"),
             x, y, sim->opened ? cDosYel : cWarn);
         y += lh;
-        txt(sim->graphReport().c_str(), x, y, cDosGray);
+        if (!sim->moneyNote.empty()) txt(fit(sim->moneyNote, body.width), x, y, cWarn);
+        else txt(sim->graphReport().c_str(), x, y, cDosGray);
     } else if (t == 1) {
         // ---- the day's schedule, with the changes the COO may make to one flight
         std::vector<const Flight*> list;
@@ -468,6 +534,8 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
     float x = body.x, y = body.y, right = body.x + body.width, bottom = body.y + body.height;
     float lh = 12.0f * U;
     if (tab[2] == 2) { fuelTab(body, mp); return; }
+    if (tab[2] == 3) { cashTab(body, mp); return; }
+    if (tab[2] == 4) { bankTab(body, mp); return; }
     if (tab[2] == 0) {
         // ---- profit and loss
         DayBook cols[4];
@@ -494,7 +562,9 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
         };
         txt("INCOME", x, y, cDosYel);
         y += lh;
+        auto any = [&](int i) { for (int k = 0; k < 4; k++) if (fabs(cols[k].v[i]) > 0.5) return true; return false; };
         for (int i = 0; i < L_INCOME_END; i++) {
+            if (!any(i)) continue;   // a heading nothing was booked under yet
             double v[4];
             for (int k = 0; k < 4; k++) v[k] = cols[k].v[i];
             row(Sim::ledgerName(i), v, WHITE, false);
@@ -509,9 +579,10 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
         txt("COSTS", x, y, cDosYel);
         y += lh;
         for (int i = L_INCOME_END; i < L_COUNT; i++) {
+            if (!any(i)) continue;
             double v[4];
             for (int k = 0; k < 4; k++) v[k] = cols[k].v[i];
-            row(Sim::ledgerName(i), v, i >= L_PEN_STAND ? cOrange : WHITE, false);
+            row(Sim::ledgerName(i), v, i >= L_PEN_STAND && i <= L_PEN_BREACH ? cOrange : WHITE, false);
         }
         {
             double v[4];
@@ -526,11 +597,12 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
         // at the right: cash and what a day costs and brings as things stand
         {
             float rx = x + 760.0f * U, ry = body.y + lh * 1.5f;
-            double exp = sim->rentPerDay();
+            Sim::Forecast fc = sim->forecastDay();
+            double exp = fc.in();
             int perDay = 0;
             for (size_t i = 0; i < sim->offers.size(); i++)
-                if (sim->offers[i].active) { exp += sim->offers[i].perDay * sim->offerIncome((int)i); perDay += sim->offers[i].perDay; }
-            double wages = sim->wagesPerDay(), upkeep = sim->upkeepPerDay();
+                if (sim->offers[i].active) perDay += sim->offers[i].perDay;
+            double wages = sim->wagesPerDay(), upkeep = sim->upkeepPerDay() + fc.interest;
             int people = 0;
             for (int r = 0; r < SR_COUNT; r++) people += sim->hired[r];
             txt("AS THINGS STAND", rx, ry, cDosYel);
@@ -540,11 +612,12 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
                 txtR(TextFormat("%s%s", sign && v > 0.5 ? "+" : "", money(v)), rx + 400.0f * U, ry, c);
                 ry += lh;
             };
-            line("CASH", sim->money, sim->money < 0 ? cWarn : cOk, false);
+            line(sim->sandbox ? "CASH (SANDBOX: IT NEVER RUNS OUT)" : "CASH", sim->money, sim->money < 0 ? cWarn : cOk, false);
+            if (sim->loan > 0.5) line("OWED TO THE BANK", -sim->loan, cOrange, false);
             ry += lh * 0.5f;
-            line(TextFormat("CONTRACTS (%d FLIGHTS A DAY) AND RENT, PER DAY", perDay), exp, WHITE, false);
+            line(TextFormat("CONTRACTS (%d FLIGHTS A DAY), GA, SHOPS, RENT, PER DAY", perDay), exp, WHITE, false);
             line(TextFormat("WAGES: %d PEOPLE AND 3 MANAGERS, PER DAY", people), -wages, WHITE, false);
-            line("UPKEEP OF STANDS, VEHICLES, TERMINAL, PER DAY", -upkeep, WHITE, false);
+            line("UPKEEP AND INTEREST, PER DAY", -upkeep, WHITE, false);
             DrawLineEx({rx, ry - 1.0f * U}, {rx + 400.0f * U, ry - 1.0f * U}, 1, cDosCyan);
             line("EXPECTED RESULT PER DAY (BEFORE COMPENSATIONS)", exp - wages - upkeep, exp - wages - upkeep < 0 ? cWarn : cOk, true);
             ry += lh * 0.5f;
@@ -591,12 +664,26 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
         y += lh;
         rule(x, right, y - 2.0f * U);
         AirlineBook sum;
-        for (int a = 0; a < 8; a++) {
+        // the airlines that have a contract or have flown here, as many as there is room for (the
+        // sum is of all of them)
+        std::vector<int> list;
+        std::vector<char> has(kAirlineCount, 0);
+        for (auto& o : sim->offers) if (o.active) has[o.airline] = 1;
+        for (int a = 0; a < kAirlineCount; a++) if (has[a] || sim->airlineBook[a].flights) list.push_back(a);
+        float tableBottom = bottom - lh * 9.0f;
+        int rowsFit = std::max(1, (int)((tableBottom - y) / lh));
+        scroll[7] = std::max(0.0f, std::min(scroll[7] - (GetMouseWheelMove() + mobileScroll()) * 3, std::max(0.0f, (float)list.size() - rowsFit)));
+        for (int a = 0; a < kAirlineCount; a++) {
             const AirlineBook& b = sim->airlineBook[a];
-            bool has = false;
-            for (auto& o : sim->offers) if (o.airline == a && o.active) has = true;
+            sum.flights += b.flights; sum.late += b.late; sum.downgrades += b.downgrades;
+            sum.income += b.income; sum.penalty += b.penalty; sum.delayMin += b.delayMin;
+        }
+        if (list.empty()) { txt("NO AIRLINE HAS A CONTRACT YET (COO, KEY O)", x, y, cDosGray); y += lh; }
+        for (size_t k = (size_t)scroll[7]; k < list.size() && y + lh <= tableBottom; k++) {
+            int a = list[k];
+            const AirlineBook& b = sim->airlineBook[a];
             Color c = b.flights ? WHITE : cDosGray;
-            txt(TextFormat("%s%s", Sim::airline(a).name, has ? "" : "   (NO CONTRACT)"), x, y, c);
+            txt(TextFormat("%s  (%s)%s", Sim::airline(a).name, carrierName(Sim::airline(a).kind), has[a] ? "" : "   NO CONTRACT"), x, y, c);
             txtR(TextFormat("%d", b.flights), x + cx[1] * U, y, c);
             txtR(TextFormat("%d", b.late), x + cx[2] * U, y, b.late ? cDosYel : c);
             txtR(b.flights ? TextFormat("%.1f MIN", b.delayMin / b.flights) : "-", x + cx[3] * U, y, c);
@@ -604,10 +691,9 @@ void View3D::cfoPage(Rectangle body, Vector2 mp, bool click) {
             txtR(money(b.income), x + cx[5] * U, y, c);
             txtR(money(-b.penalty), x + cx[6] * U, y, b.penalty > 0 ? cOrange : c);
             txtR(money(b.income - b.penalty), x + cx[7] * U, y, b.flights ? cOk : c);
-            sum.flights += b.flights; sum.late += b.late; sum.downgrades += b.downgrades;
-            sum.income += b.income; sum.penalty += b.penalty; sum.delayMin += b.delayMin;
             y += lh;
         }
+        if (list.size() > (size_t)rowsFit) { txt(TextFormat("WHEEL = SCROLL   %d AIRLINES", (int)list.size()), right - 220.0f * U, y, cDosGray); y += lh; }
         rule(x, right, y - 1.0f * U);
         txt("ALL AIRLINES", x, y, cDosYel);
         txtR(TextFormat("%d", sum.flights), x + cx[1] * U, y, cDosYel);
@@ -811,6 +897,76 @@ void View3D::fleetTab(Rectangle body, Vector2 mp) {
         x, y, cDosGray);
 }
 
+// ---------------------------------------------------------------- COO: the runways (the tower)
+
+void View3D::runwaysTab(Rectangle body, Vector2 mp) {
+    float x = body.x, y = body.y, right = body.x + body.width;
+    float lh = 12.0f * U;
+    txt("THE TOWER CLEARS EVERY LANDING, TAKE-OFF AND RUNWAY CROSSING. EVERY RUNWAY IS USED INTO THE WIND, PARALLEL ONES THE SAME WAY.", x, y, WHITE);
+    y += lh;
+    txt("SAY WHAT EACH RUNWAY IS FOR. AUTO: THE TOWER TAKES THE BEST RUNWAY FOR THE WIND; OF TWO PARALLEL ONES THE ONE NEAREST THE STANDS TAKES THE", x, y, WHITE);
+    y += lh;
+    txt("DEPARTURES AND THE OTHER THE ARRIVALS - THEY CROSS THE DEPARTURE RUNWAY BETWEEN TWO TAKE-OFFS. EACH FLIGHT GETS THE RUNWAY WITH THE SHORTEST WAY.", x, y, WHITE);
+    y += lh * 1.5f;
+    std::vector<std::string> tp = towerProblems(*ap);
+    std::string tw = TextFormat("WIND %03d / %d KT     ", (int)sim->windDir, (int)(sim->windSpd * 1.944f));
+    if (ap->towers.empty()) tw += "NO ATC TOWER ON THE MAP: DRAW ONE (DESIGN MAP, ATC TOWER) WHERE IT SEES EVERY RUNWAY END";
+    else if (!tp.empty()) tw += tp[0];
+    else tw += "THE TOWER SEES EVERY RUNWAY END";
+    txt(fit(tw, body.width), x, y, ap->towers.empty() || !tp.empty() ? cDosYel : cOk);
+    y += lh * 1.7f;
+    int n = (int)ap->runways.size();
+    if (n == 0) { txt("NO RUNWAY YET.", x, y, cDosYel); return; }
+    const float cx[] = {0, 82, 170, 350, 640, 840};
+    const char* hd[] = {"RUNWAY", "LENGTH", "IN USE AS", "WHAT IT IS FOR (CLICK)", "NOW", "WAITING"};
+    for (int i = 0; i < 6; i++) txt(hd[i], x + cx[i] * U, y, cDosCyan);
+    y += lh;
+    rule(x, right, y - 2.0f * U);
+    for (int ri = 0; ri < n; ri++) {
+        const Runway& r = ap->runways[ri];
+        int use = ri < (int)sim->rwyUse.size() ? sim->rwyUse[ri] : 0, dir = ri < (int)sim->rwyDirs.size() ? sim->rwyDirs[ri] : 0;
+        Color c = use ? WHITE : cDosGray;
+        txt(r.name.c_str(), x + cx[0] * U, y + 1.0f * U, c);
+        txt(TextFormat("%.0f x %.0f M", r.length(), r.width), x + cx[1] * U, y + 1.0f * U, c);
+        std::string u = use == 3 ? "ARRIVALS + DEPARTURES" : use == 1 ? "ARRIVALS" : use == 2 ? "DEPARTURES" : "-";
+        if (use) u = sim->rwyEndName(ri, dir) + "  " + u;
+        txt(fit(u, (cx[3] - cx[2] - 6) * U), x + cx[2] * U, y + 1.0f * U, use ? cOk : cDosGray);
+        int mode = sim->rwyModeOf(ri);
+        float bx = x + cx[3] * U;
+        for (int m = 0; m < Sim::RM_COUNT; m++) {
+            const char* lab = m == Sim::RM_ARR ? "ARR" : m == Sim::RM_DEP ? "DEP" : Sim::rwyModeName(m);
+            float w = txtW(lab) + 14.0f * U;
+            if (button({bx, y - 1.0f * U, w, 14.0f * U}, lab, mode == m, mp)) sim->setRwyMode(ri, m);
+            bx += w + 4.0f * U;
+        }
+        txt(fit(sim->rwyStatus(ri), (cx[5] - cx[4] - 6) * U), x + cx[4] * U, y + 1.0f * U, c);
+        int qa = sim->rwyQueue(ri, true), qd = sim->rwyQueue(ri, false), qx = sim->rwyCrossings(ri);
+        txt(fit(TextFormat("%d LANDING  %d TAXIING OUT  %d CROSSING", qa, qd, qx), right - (x + cx[5] * U)), x + cx[5] * U, y + 1.0f * U, c);
+        y += lh * 1.6f;
+    }
+    y += lh * 0.4f;
+    bool anyRel = false;
+    for (int i = 0; i < n; i++)
+        for (int j = i + 1; j < n; j++) {
+            if (!sim->rwyRelation(i, j)) continue;
+            if (!anyRel) { txt("HOW THE RUNWAYS DEPEND ON EACH OTHER", x, y, cDosCyan); y += lh; anyRel = true; }
+            txt(fit(ap->runways[i].name + " AND " + ap->runways[j].name + ": " + sim->rwyRelationText(i, j), body.width), x, y, WHITE);
+            y += lh;
+        }
+    y += lh * 0.6f;
+    txt("RULES OF THE TOWER", x, y, cDosCyan);
+    y += lh;
+    static const char* const rules[] = {
+        "ONE LANDING OR TAKE-OFF AT A TIME ON A RUNWAY, AND ON TWO RUNWAYS THAT CROSS. A LANDING AIRCRAFT GOES AROUND IF THE RUNWAY IS NOT FREE AT 55 M.",
+        "A TAXI ROUTE ACROSS ANOTHER RUNWAY: THE AIRCRAFT HOLDS SHORT UNTIL NOTHING LANDS OR TAKES OFF THERE BEFORE IT IS ACROSS. NO TAKE-OFF OR LANDING",
+        "  WHILE IT CROSSES. WAITING LONG TO CROSS: DEPARTURES LET IT GO FIRST AND THE NEXT ARRIVAL IS SPACED FOR IT.",
+        "WAKE TURBULENCE (SAME RUNWAY OR A PARALLEL ONE CLOSER THAN 760 M): ARRIVALS 75 S APART, 120 S BEHIND A HEAVY, 150 S FOR A LIGHT BEHIND A HEAVY;",
+        "  DEPARTURES 60 S APART, 120 S BEHIND A HEAVY. HEAVY = WIDE-BODY (CODE D-E), SUPER = A380, LIGHT = CODE A-B AND PRIVATE AIRCRAFT.",
+        "PARALLEL RUNWAYS 760-1035 M APART: APPROACHES TO THE TWO STAGGERED BY 30 S. 1035 M OR MORE APART: INDEPENDENT.",
+    };
+    for (auto* l : rules) { txt(fit(l, body.width), x, y, cDosGray); y += lh; }
+}
+
 // ---------------------------------------------------------------- COO: every aircraft type and what it needs
 
 void View3D::aircraftTab(Rectangle body, Vector2 mp) {
@@ -905,7 +1061,7 @@ void View3D::fuelTab(Rectangle body, Vector2 mp) {
     DrawRectangle((int)(x + 2 * U), (int)(y + 2 * U), (int)((bw - 4 * U) * share), (int)(12 * U), share < 0.25 ? cWarn : share < 0.5 ? cDosYel : cOk);
     txt(TextFormat("IN THE DEPOTS: %.0f T OF %.0f T (%d %%)", sim->fuelStock / 1000, cap / 1000, (int)(share * 100)), x + bw + 12.0f * U, y + 4.0f * U, WHITE);
     y += 26.0f * U;
-    txt(TextFormat("TODAY'S PRICE: %.3f PER KG (%s PER TONNE)     THE AIRLINES PAY %.3f PER KG", sim->fuelPrice(), money(sim->fuelPrice() * 1000), Sim::fuelSellPrice()), x, y,
+    txt(TextFormat("TODAY'S PRICE: %.3f PER KG (%s PER TONNE)     THE AIRLINES PAY %.3f, PRIVATE AIRCRAFT %.3f (THE DAY'S PRICE AND A FEE: BUY STOCK ON CHEAP DAYS)", sim->fuelPrice(), money(sim->fuelPrice() * 1000), sim->fuelSellPrice(), sim->fuelSellPriceGA()), x, y,
         cDosYel);
     y += lh * 1.6f;
     double room = std::max(0.0, cap - sim->fuelStock);
@@ -927,9 +1083,17 @@ void View3D::fuelTab(Rectangle body, Vector2 mp) {
     if (!w.empty()) { txt(fit(w, body.width), x, y, cWarn); y += lh; }
     y += lh * 0.6f;
     DayBook d = sim->sumDays(1), wk = sim->sumDays(7);
-    txt(TextFormat("TODAY:  PUMPED INTO AIRCRAFT %.1f T   SOLD FOR %s   BOUGHT FOR %s", d.fuelKg / 1000, money(d.v[L_FUEL]), money(d.v[L_FUELBUY])), x, y, WHITE);
+    txt(TextFormat("TODAY:  PUMPED INTO AIRCRAFT %.1f T   SOLD FOR %s   IT COST %s   MARGIN %s   BOUGHT FOR THE DEPOT %s", d.fuelKg / 1000, money(d.v[L_FUEL]),
+                   money(d.v[L_FUELBUY]), money(d.v[L_FUEL] - d.v[L_FUELBUY]), money(d.v[L_FUELSTOCK] + d.v[L_FUELBUY])),
+        x, y, WHITE);
     y += lh;
-    txt(TextFormat("LAST 7 DAYS:  PUMPED %.1f T   SOLD FOR %s   BOUGHT FOR %s", wk.fuelKg / 1000, money(wk.v[L_FUEL]), money(wk.v[L_FUELBUY])), x, y, WHITE);
+    txt(TextFormat("LAST 7 DAYS:  PUMPED %.1f T   SOLD FOR %s   IT COST %s   MARGIN %s   BOUGHT FOR THE DEPOT %s", wk.fuelKg / 1000, money(wk.v[L_FUEL]),
+                   money(wk.v[L_FUELBUY]), money(wk.v[L_FUEL] - wk.v[L_FUELBUY]), money(wk.v[L_FUELSTOCK] + wk.v[L_FUELBUY])),
+        x, y, WHITE);
+    y += lh;
+    txt(TextFormat("IN THE DEPOT: %.0f T, BOUGHT FOR %s (%.2f A KILOGRAM ON AVERAGE)", sim->fuelStock / 1000, money(sim->fuelStockCost),
+                   sim->fuelStock > 1 ? sim->fuelStockCost / sim->fuelStock : 0.0),
+        x, y, cDosGray);
     y += lh * 1.6f;
     int trucks = 0, empty = 0, filling = 0;
     for (auto& v : sim->vehicles)
@@ -937,4 +1101,213 @@ void View3D::fuelTab(Rectangle body, Vector2 mp) {
     txt(TextFormat("FUEL TRUCKS: %d (%d EMPTY, %d AT THE DEPOT NOW). EACH HOLDS 40 T; THE DEPOT FILLS ONE AT A TIME. MORE TRUCKS: COO, 6 FLEET.", trucks, empty, filling), x, y, WHITE);
     y += lh;
     txt("A DEPOT HOLDS 400 T PER TANK; A BIGGER DEPOT HAS MORE TANKS (UP TO SIX). UPKEEP 300 A DAY PER TANK.", x, y, cDosGray);
+}
+
+// ---------------------------------------------------------------- CFO 4: cash flow
+
+void View3D::cashTab(Rectangle body, Vector2 mp) {
+    (void)mp;
+    float x = body.x, y = body.y, right = body.x + body.width, bottom = body.y + body.height;
+    float lh = 12.0f * U;
+    txt("WHERE THE CASH CAME FROM AND WENT: THE OPERATIONS, WHAT WAS BUILT OR BOUGHT, AND THE BANK. AT THE RIGHT: THE NEXT 30 DAYS AS THINGS STAND.", x, y, WHITE);
+    y += lh * 1.5f;
+    DayBook cols[3] = {sim->sumDays(1), sim->sumDays(7), sim->sumDays(0)};
+    const char* hd[] = {"TODAY", "LAST 7 DAYS", "ALL TIME"};
+    const float cr[] = {330, 440, 550};
+    for (int c = 0; c < 3; c++) txtR(hd[c], x + cr[c] * U, y, cDosCyan);
+    y += lh;
+    rule(x, x + 560.0f * U, y - 2.0f * U);
+    auto row = [&](const char* name, double v0, double v1, double v2, Color c, bool head) {
+        txt(name, x + (head ? 0.0f : 12.0f * U), y, head ? cDosYel : WHITE);
+        double v[3] = {v0, v1, v2};
+        for (int k = 0; k < 3; k++) txtR(TextFormat("%s%s", v[k] > 0.5 ? "+" : "", money(v[k])), x + cr[k] * U, y, head ? (v[k] < -0.5 ? cWarn : cOk) : c);
+        y += lh;
+    };
+    auto col = [&](auto f) { return std::array<double, 3>{f(cols[0]), f(cols[1]), f(cols[2])}; };
+    auto opIn = col([](const DayBook& b) { return b.opIncome(); });
+    auto opOut = col([](const DayBook& b) { return -(b.opCost() - b.v[L_INTEREST]); });
+    auto inv = col([](const DayBook& b) { return -b.invest(); });
+    auto fin = col([](const DayBook& b) { return b.borrowed - b.repaid - b.v[L_INTEREST]; });
+    txt("OPERATIONS", x, y, cDosYel); y += lh;
+    row("FEES, GA, SHOPS, RENT, FUEL SOLD", opIn[0], opIn[1], opIn[2], WHITE, false);
+    row("WAGES, UPKEEP, FUEL COST, COMPENSATIONS", opOut[0], opOut[1], opOut[2], WHITE, false);
+    row("CASH FROM THE OPERATIONS", opIn[0] + opOut[0], opIn[1] + opOut[1], opIn[2] + opOut[2], WHITE, true);
+    y += lh * 0.5f;
+    txt("INVESTMENTS", x, y, cDosYel); y += lh;
+    auto b0 = col([](const DayBook& b) { return -b.v[L_BUILD]; });
+    auto b1 = col([](const DayBook& b) { return b.v[L_SALVAGE]; });
+    auto b2 = col([](const DayBook& b) { return b.v[L_VEHSOLD] - b.v[L_VEHBUY]; });
+    auto b3 = col([](const DayBook& b) { return -b.v[L_FUELSTOCK]; });
+    row("CONSTRUCTION", b0[0], b0[1], b0[2], WHITE, false);
+    row("SALVAGE OF WHAT WAS PULLED DOWN", b1[0], b1[1], b1[2], WHITE, false);
+    row("VEHICLES BOUGHT AND SOLD", b2[0], b2[1], b2[2], WHITE, false);
+    row("FUEL INTO STOCK (BOUGHT LESS SOLD)", b3[0], b3[1], b3[2], WHITE, false);
+    row("CASH INTO THE AIRPORT", inv[0], inv[1], inv[2], WHITE, true);
+    y += lh * 0.5f;
+    txt("THE BANK", x, y, cDosYel); y += lh;
+    auto f0 = col([](const DayBook& b) { return b.borrowed; });
+    auto f1 = col([](const DayBook& b) { return -b.repaid; });
+    auto f2 = col([](const DayBook& b) { return -b.v[L_INTEREST]; });
+    row("BORROWED", f0[0], f0[1], f0[2], WHITE, false);
+    row("PAID BACK", f1[0], f1[1], f1[2], WHITE, false);
+    row("INTEREST", f2[0], f2[1], f2[2], WHITE, false);
+    row("FROM THE BANK", fin[0], fin[1], fin[2], WHITE, true);
+    y += lh * 0.3f;
+    rule(x, x + 560.0f * U, y - 2.0f * U);
+    row("CHANGE OF THE CASH", opIn[0] + opOut[0] + inv[0] + fin[0], opIn[1] + opOut[1] + inv[1] + fin[1], opIn[2] + opOut[2] + inv[2] + fin[2], WHITE, true);
+
+    // the forecast
+    Sim::Forecast fc = sim->forecastDay();
+    float rx = x + 620.0f * U, ry = body.y + lh * 1.5f, rw = std::min(430.0f * U, right - rx - 4.0f * U);
+    txt("A DAY AS THINGS STAND", rx, ry, cDosYel);
+    ry += lh;
+    auto line = [&](const char* name, double v, Color c) {
+        txt(name, rx, ry, WHITE);
+        txtR(TextFormat("%s%s", v > 0.5 ? "+" : "", money(v)), rx + rw, ry, c);
+        ry += lh;
+    };
+    line("AIRLINE FEES (SIGNED CONTRACTS)", fc.airlines, WHITE);
+    line("GENERAL AVIATION", fc.ga, WHITE);
+    line("SHOPS AND CAFES: RENT AND SHARE", fc.rent + fc.shops, WHITE);
+    if (fc.fuel > 0.5) line("FUEL: WHAT IS LEFT AFTER BUYING IT", fc.fuel, WHITE);
+    line("WAGES", -fc.wages, WHITE);
+    line("UPKEEP", -fc.upkeep, WHITE);
+    if (fc.interest > 0.5) line("INTEREST", -fc.interest, cOrange);
+    double net = fc.in() - fc.out();
+    DrawLineEx({rx, ry - 1.0f * U}, {rx + rw, ry - 1.0f * U}, 1, cDosCyan);
+    line("A DAY", net, net < 0 ? cWarn : cOk);
+    ry += lh * 0.5f;
+    // the cash day by day for 30 days: a bar for every day
+    txt("THE CASH IN THE NEXT 30 DAYS", rx, ry, cDosYel);
+    ry += lh;
+    float gh = std::min(110.0f * U, bottom - ry - lh * 4.0f);
+    if (gh > 30.0f * U) {
+        double lo = std::min(0.0, std::min(sim->money, sim->money + net * 30)), hi = std::max(sim->money, sim->money + net * 30);
+        if (hi - lo < 1) hi = lo + 1;
+        DrawRectangleLinesEx({rx, ry, rw, gh}, 1, cDosGray);
+        float zeroY = ry + gh * (float)(hi / (hi - lo));
+        DrawLineEx({rx, zeroY}, {rx + rw, zeroY}, 1, cDosCyan);
+        float bw = rw / 31.0f;
+        for (int d = 0; d <= 30; d++) {
+            double c = sim->money + net * d;
+            float yy = ry + gh * (float)((hi - c) / (hi - lo));
+            DrawRectangleRec({rx + d * bw + 1, std::min(yy, zeroY), bw - 2, fabsf(zeroY - yy)}, c < 0 ? cWarn : cOk);
+        }
+        ry += gh + 3.0f * U;
+    }
+    line("IN 7 DAYS", sim->money + net * 7, sim->money + net * 7 < 0 ? cWarn : WHITE);
+    line("IN 30 DAYS", sim->money + net * 30, sim->money + net * 30 < 0 ? cWarn : WHITE);
+    if (sim->sandbox) txt("SANDBOX: THE CASH NEVER RUNS OUT.", rx, ry, cDosGray);
+    else if (net < 0 && sim->money + sim->creditLeft() > 0)
+        txt(TextFormat("AT THIS RATE THE CASH AND THE CREDIT LAST %d DAYS: SIGN CONTRACTS, RAISE FEES OR CUT COSTS.", (int)((sim->money + sim->creditLeft()) / -net)), rx, ry, cWarn);
+    else if (net > 0 && sim->loan > 0) txt(TextFormat("THE LOAN COULD BE PAID BACK IN %d DAYS (CFO 5).", (int)ceil(sim->loan / net)), rx, ry, cDosGray);
+    else if (sim->broke()) txt("THE BANK LENDS NO MORE: NOTHING IS BOUGHT OR BUILT UNTIL THE CASH IS BACK.", rx, ry, cWarn);
+}
+
+// ---------------------------------------------------------------- CFO 5: fees and the bank
+
+void View3D::bankTab(Rectangle body, Vector2 mp) {
+    float x = body.x, y = body.y, right = body.x + body.width;
+    float lh = 12.0f * U;
+    (void)right;
+    txt("THE FEE LEVELS (AGAINST THE LIST PRICES) AND THE BANK. HIGHER FEES BRING MORE A VISIT - BUT SOME AIRLINES AND PRIVATE PILOTS GO ELSEWHERE.", x, y, WHITE);
+    y += lh * 1.6f;
+    // ---- the airlines
+    txt("AIRLINE FEES", x, y, cDosYel);
+    if (step(x + 140.0f * U, y, "-", mp)) sim->setTariff(sim->tariff - 0.05f);
+    txt(TextFormat("%d %%", (int)lroundf(sim->tariff * 100)), x + 162.0f * U, y, sim->tariff > 1.001f ? cDosYel : sim->tariff < 0.999f ? cDosCyan : WHITE);
+    if (step(x + 204.0f * U, y, "+", mp)) sim->setTariff(sim->tariff + 0.05f);
+    int refuse = 0, leave = 0;
+    for (auto& o : sim->offers) {
+        if (o.maxTariff + 1e-4f >= sim->tariff) continue;
+        if (o.active) leave++;
+        else refuse++;
+    }
+    txt(TextFormat("%d OFFERS REFUSE AT THIS LEVEL%s", refuse, leave ? TextFormat(" - %d SIGNED CONTRACTS END TONIGHT", leave) : ""), x + 240.0f * U, y, leave ? cWarn : cDosGray);
+    y += lh * 1.4f;
+    if (!sim->moneyNote.empty()) { txt(fit(sim->moneyNote, body.width), x + 12.0f * U, y, cWarn); y += lh * 1.4f; }
+    auto upper = [](const char* s) {
+        std::string u = s;
+        for (auto& ch : u) ch = (char)toupper((unsigned char)ch);
+        return u;
+    };
+    const float c1 = 260, c2 = 400;
+    struct Ex { const char* id; int cabin; int cls; double stay; };
+    const Ex ex[] = {{"AT72", CAB_STANDARD, SC_REMOTE, 30}, {"A320", CAB_TWO_CLASS, SC_JETWAY, 45}, {"B77W", CAB_THREE_CLASS, SC_JETWAY, 120}};
+    txt("ONE TURNAROUND (FULL CABIN)", x, y, cDosCyan);
+    float ex0 = x + c1 * U;
+    for (int i = 0; i < 3; i++) {
+        const AircraftInfo* ac = aircraftById(ex[i].id);
+        float cx = ex0 + (c2 - c1) * U * (i + 1) - 4.0f * U;
+        txtR(fit(ac ? upper(ac->name) : std::string(ex[i].id), (c2 - c1 - 12) * U), cx, y, cDosCyan);
+        txtR(TextFormat("%s STAND", standClassName(ex[i].cls)), cx, y + lh, cDosCyan);
+    }
+    y += lh * 2;
+    const char* names[] = {"LANDING (BY WEIGHT)", "PASSENGERS", "STAND", "PARKING (BY THE HOUR)", "GROUND HANDLING", "TOTAL"};
+    for (int r = 0; r < 6; r++) {
+        txt(names[r], x + 12.0f * U, y, r == 5 ? cDosYel : WHITE);
+        for (int i = 0; i < 3; i++) {
+            const AircraftInfo* ac = aircraftById(ex[i].id);
+            if (!ac) continue;
+            int pax = cabinSeats(ac, ex[i].cabin).total();
+            Sim::Fees f = sim->turnFees(ac, ex[i].cabin, pax, pax, ex[i].cls, ex[i].stay, 0);
+            double v = r == 0 ? f.landing : r == 1 ? f.pax : r == 2 ? f.stand : r == 3 ? f.parking : r == 4 ? f.handling : f.total();
+            txtR(money(v), ex0 + (c2 - c1) * U * (i + 1) - 4.0f * U, y, r == 5 ? cDosYel : WHITE);
+        }
+        y += lh;
+    }
+    txt("THE SHOPS GIVE THE AIRPORT A SHARE OF WHAT EVERY DEPARTING PASSENGER SPENDS: MORE SHOPS, MORE IS SPENT.", x, y, cDosGray);
+    y += lh;
+    txt(TextFormat("NOW %.2f A DEPARTING PASSENGER (%.0f M2 OF SHOPS, CAFES ...); AT MOST ABOUT 3.50 WITH MANY SHOPS", sim->concessionPerPax(), sim->shopArea()), x, y, cDosGray);
+    y += lh * 1.8f;
+
+    // ---- general aviation
+    int gaStands = 0;
+    for (auto& s : sim->ap->stands) if (s.use == 1) gaStands++;
+    txt("GENERAL AVIATION", x, y, cDosYel);
+    if (step(x + 140.0f * U, y, "-", mp)) sim->setGaTariff(sim->gaTariff - 0.1f);
+    txt(TextFormat("%d %%", (int)lroundf(sim->gaTariff * 100)), x + 162.0f * U, y, sim->gaTariff > 1.001f ? cDosYel : WHITE);
+    if (step(x + 204.0f * U, y, "+", mp)) sim->setGaTariff(sim->gaTariff + 0.1f);
+    txt(gaStands ? TextFormat("%d GA STANDS: ABOUT %.0f VISITS A DAY AT THIS LEVEL", gaStands, sim->gaDemand()) : "NO GA STAND: SELECT A STAND ON THE DESIGN MAP, PRESS GENERAL AVIATION (OR TYPE GA)",
+        x + 240.0f * U, y, gaStands ? WHITE : cWarn);
+    y += lh * 1.4f;
+    struct GaEx { const char* id; double stay; };
+    const GaEx gx[] = {{"BE20", 90}, {"C25B", 240}, {"E135", 480}, {"B737", 720}};
+    for (auto& g : gx) {
+        const AircraftInfo* ac = aircraftById(g.id);
+        if (!ac) continue;
+        Sim::Fees f = sim->gaFees(ac, g.stay, 0);
+        txt(TextFormat("%s, %.0f H: LANDING %s  PARKING %s  HANDLING %s  =  %s   (NEEDS A CODE %c STAND)", upper(ac->name).c_str(), g.stay / 60, money(f.landing), money(f.parking), money(f.handling),
+                       money(f.total()), ac->code),
+            x + 12.0f * U, y, WHITE);
+        y += lh;
+    }
+    DayBook wk = sim->sumDays(7);
+    txt(TextFormat("LAST 7 DAYS: %.0f PRIVATE VISITS, %s", wk.gaPax, money(wk.v[L_GA])), x + 12.0f * U, y, cDosGray);
+    y += lh * 1.8f;
+
+    // ---- the bank
+    txt("THE BANK", x, y, cDosYel);
+    y += lh * 1.2f;
+    if (sim->sandbox) { txt("SANDBOX: THE CASH NEVER RUNS OUT, NOTHING NEEDS TO BE BORROWED.", x + 12.0f * U, y, cDosGray); return; }
+    txt(TextFormat("OWED: %s AT %.0f %% A YEAR (%s A DAY).   CASH BELOW ZERO IS AN OVERDRAFT AT %.0f %%.", money(sim->loan), Sim::loanRate() * 100,
+                   money(sim->loan * Sim::loanRate() / 365), Sim::overdraftRate() * 100),
+        x + 12.0f * U, y, WHITE);
+    y += lh;
+    txt(TextFormat("THE BANK LENDS UP TO %s (HALF OF WHAT IS BUILT AND A MONTH OF FEES): %s MORE.", money(sim->creditLimit()), money(sim->creditLeft())), x + 12.0f * U, y,
+        sim->creditLeft() > 0 ? WHITE : cWarn);
+    y += lh * 1.5f;
+    float bx = x + 12.0f * U;
+    auto btn = [&](const char* label) {
+        float w = txtW(label) + 20.0f * U;
+        bool r = button({bx, y, w, 15.0f * U}, label, false, mp);
+        bx += w + 8.0f * U;
+        return r;
+    };
+    if (btn("BORROW 1 M")) bankMsg = sim->borrow(1e6);
+    if (btn("BORROW 10 M")) bankMsg = sim->borrow(1e7);
+    if (btn("PAY BACK 1 M")) bankMsg = sim->repay(1e6);
+    if (btn("PAY BACK ALL")) bankMsg = sim->repay(sim->loan);
+    y += lh * 2.0f;
+    if (!bankMsg.empty()) txt(bankMsg.c_str(), x + 12.0f * U, y, cDosYel);
 }

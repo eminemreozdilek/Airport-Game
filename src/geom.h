@@ -45,6 +45,31 @@ inline float distPointSeg(Vec2 p, Vec2 a, Vec2 b, float* tOut = nullptr) {
     return dist(p, a + ab * t);
 }
 
+// Distance between segments ab and cd (0 when they cross); pOut / qOut receive the nearest points
+// on ab and on cd.
+inline float segSegDist(Vec2 a, Vec2 b, Vec2 c, Vec2 d, Vec2* pOut = nullptr, Vec2* qOut = nullptr) {
+    Vec2 e = b - a, f = d - c;
+    float den = cross(e, f);
+    if (std::fabs(den) > 1e-6f) {
+        float t = cross(c - a, f) / den, u = cross(c - a, e) / den;
+        if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+            if (pOut) *pOut = a + e * t;
+            if (qOut) *qOut = a + e * t;
+            return 0;
+        }
+    }
+    float best = 1e30f, t = 0;
+    Vec2 p, q;
+    auto take = [&](float dd, Vec2 pp, Vec2 qq) { if (dd < best) { best = dd; p = pp; q = qq; } };
+    take(distPointSeg(a, c, d, &t), a, c + f * t);
+    take(distPointSeg(b, c, d, &t), b, c + f * t);
+    take(distPointSeg(c, a, b, &t), a + e * t, c);
+    take(distPointSeg(d, a, b, &t), a + e * t, d);
+    if (pOut) *pOut = p;
+    if (qOut) *qOut = q;
+    return best;
+}
+
 inline bool pointInPoly(Vec2 p, const std::vector<Vec2>& poly) {
     bool in = false;
     size_t n = poly.size();

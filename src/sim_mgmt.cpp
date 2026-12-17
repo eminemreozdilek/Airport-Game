@@ -4,6 +4,7 @@
 //   CFO  finance: every amount that comes in or goes out is booked under a heading, day by day.
 //   HR   staff: how many people of each kind are hired. A position without a person stays closed,
 //        a vehicle without a driver stays parked.
+#include "economy.h"
 #include "sim.h"
 #include <algorithm>
 #include <cmath>
@@ -26,10 +27,12 @@ const OpTimeDef kOpt[OT_COUNT] = {
 
 const char* const kLedger[L_COUNT] = {
     "PASSENGER FEES", "STAND FEES", "PARKING (TIME ON STAND)", "GENERAL AVIATION", "RENT FROM SHOPS, CAFES ...",
-    "FUEL SOLD INTO AIRCRAFT", "VEHICLES SOLD",
-    "WAGES", "UPKEEP: STANDS, VEHICLES, DEPOT, TERMINAL", "FUEL BOUGHT FOR THE DEPOT", "VEHICLES BOUGHT",
+    "FUEL SOLD INTO AIRCRAFT", "VEHICLES SOLD", "LANDING FEES", "GROUND HANDLING", "SHOPS AND CAFES: SHARE OF SALES",
+    "SALVAGE: WHAT WAS PULLED DOWN",
+    "WAGES", "UPKEEP: WHAT IS BUILT, VEHICLES, POWER", "FUEL: WHAT THE FUEL SOLD COST", "VEHICLES BOUGHT",
     "COMPENSATION: WORSE STAND THAN CONTRACTED", "COMPENSATION: PASSENGERS LEFT BEHIND",
-    "DIVERTED FLIGHTS", "SECURITY BREACH FINES",
+    "DIVERTED FLIGHTS", "SECURITY BREACH FINES", "CONSTRUCTION", "INTEREST TO THE BANK",
+    "FUEL INTO STOCK (BOUGHT LESS USED)",
 };
 
 const StaffDef kStaff[SR_COUNT] = {
@@ -45,11 +48,14 @@ const StaffDef kStaff[SR_COUNT] = {
 const double kManagers = 3 * 1500.0;   // the COO, the CFO and the HR manager
 const double kPaxFee = 12.0;           // per economy passenger and turnaround (half for each way)
 const double kFuelBase = 0.70;         // the usual price of a kilogram of fuel, bought in bulk
-const double kFuelSell = 0.78;         // what the airlines pay for it in the wing
+const double kIntoPlane = 0.08;        // what the airlines pay on top of the day's price, per kilogram in the wing
 const int kVehPrice[V_KINDS] = {20000, 60000, 50000, 25000, 40000};   // stairs, bus, fuel truck, baggage train, tug
 
-// The order of the ledger columns in files written before the fuel and the fleet were added.
+// The order of the ledger columns in files written before the fuel and the fleet were added (2), and
+// before building cost money (3).
 const int kLedgerV2[11] = {L_PAX, L_STAND, L_PARKING, L_GA, L_RENT, L_WAGES, L_UPKEEP, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH};
+const int kLedgerV3[15] = {L_PAX, L_STAND, L_PARKING, L_GA, L_RENT, L_FUEL, L_VEHSOLD,
+                           L_WAGES, L_UPKEEP, L_FUELBUY, L_VEHBUY, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH};
 
 float hashDay(int day, unsigned salt) {
     unsigned x = (unsigned)(day + 1000) * 2654435761u + salt;
@@ -72,6 +78,7 @@ const char* vehName(int kind) {
 void DayBook::add(const DayBook& o) {
     for (int i = 0; i < L_COUNT; i++) v[i] += o.v[i];
     fuelKg += o.fuelKg; pax += o.pax;
+    borrowed += o.borrowed; repaid += o.repaid; gaPax += o.gaPax;
     flights += o.flights; late += o.late; standChanges += o.standChanges; downgrades += o.downgrades;
     groundWaits += o.groundWaits; skyHolds += o.skyHolds;
     delayMin += o.delayMin; groundWaitMin += o.groundWaitMin; skyHoldMin += o.skyHoldMin;
@@ -112,34 +119,45 @@ void Sim::book(int cat, double amount) {
     money += cat < L_INCOME_END ? amount : -amount;
 }
 
+// A stand of that class for one turnaround, at today's fee level (the stand part of turnFees).
 float Sim::standFee(const AircraftInfo* ac, int cls) const {
     if (!ac) return 0;
-    return (float)ac->seats * (cls <= SC_JETWAY ? 4.0f : cls == SC_CONTACT ? 2.0f : 0.6f);
+    return (float)turnFees(ac, CAB_STANDARD, 0, 0, cls, 0, 0).stand;
 }
 
 float Sim::downgradeFee(const AircraftInfo* ac, int steps) const { return ac ? 3.0f * (float)ac->seats * (float)std::max(0, steps) : 0.0f; }
 
-// The airline pays when its aircraft is pushed back: for the passengers, for the time on the
-// stand, and for the stand - at the rate of the class it asked for, or of the cheaper class it got.
-// A worse stand than contracted costs the airport a compensation on top.
+// The airline pays when its aircraft is pushed back (sim_money.cpp: the fees): landing, the
+// passengers, the stand - at the rate of the class it asked for, or of the cheaper class it got -
+// the time on it and the handling. A worse stand than contracted costs the airport a compensation on
+// top. The departing passengers have spent in the shops meanwhile: the airport's share is booked too.
+// A private aircraft pays the general-aviation fees.
 void Sim::settle(Flight& f) {
     DayBook& d = today();
     double late = std::max(0.0, (now - (f.sdt0 > 0 ? f.sdt0 : f.sdt)) / 60.0);
     d.flights++;
     d.delayMin += late;
     if (late > 15) d.late++;
-    if (f.offer < 0) { book(L_GA, 150 + (f.sdt - f.sta) / 60 * 2); return; }
+    double stayMin = std::max(10.0, (now - (f.tPark > 0 ? f.tPark : f.sta)) / 60.0);
+    if (f.offer < 0) {
+        Fees g = gaFees(f.ac, stayMin, 0);
+        book(L_GA, g.landing + g.parking + g.handling);
+        d.gaPax += 1;
+        return;
+    }
     const Offer& o = offers[f.offer];
     int si = standIndex(f.stand);
     int cls = si >= 0 ? ap->stands[si].cls() : o.want;
     double inc = 0, pen = 0;
     auto in = [&](int cat, double a) { book(cat, a); inc += a; };
-    // every passenger pays: business twice, first class three and a half times an economy fare
-    CabinSeats cs = cabinSeats(f.ac, o.cabin);
-    double cf = cs.total() > 0 ? (cs.y + 2.0 * cs.c + 3.5 * cs.f) / cs.total() : 1.0;
-    in(L_PAX, (f.paxIn + f.brd) * 0.5 * kPaxFee * cf);
-    in(L_PARKING, o.stayMin * 3.0);
-    in(L_STAND, standFee(f.ac, std::max(cls, o.want)));
+    int boarded = (int)std::lround(f.brd);
+    Fees fe = turnFees(f.ac, o.cabin, f.paxIn, boarded, std::max(cls, o.want), o.stayMin, 0);
+    in(L_LANDING, fe.landing);
+    in(L_PAX, fe.pax);
+    in(L_STAND, fe.stand);
+    in(L_PARKING, fe.parking);
+    in(L_HANDLING, fe.handling);
+    book(L_CONCESSION, boarded * concessionPerPax());
     bool worse = cls > o.want && f.debTotal > 0;   // an aircraft that only stood here overnight did not ask for anything
     if (worse) {
         double a = downgradeFee(f.ac, cls - o.want);
@@ -148,11 +166,11 @@ void Sim::settle(Flight& f) {
         d.downgrades++;
     }
     if (f.paxMissed > 0) {
-        double a = 14.0 * f.paxMissed;
+        double a = 40.0 * f.paxMissed;
         book(L_PEN_MISSED, a);
         pen += a;
     }
-    AirlineBook& ab = airlineBook[o.airline & 7];
+    AirlineBook& ab = airlineBook[std::max(0, std::min(kAirlineCount - 1, o.airline))];
     ab.flights++;
     ab.income += inc;
     ab.penalty += pen;
@@ -244,19 +262,12 @@ void Sim::mgmtReset() {
     for (int r = 0; r < SR_COUNT; r++) need_[r] = 0;
     paxStaffNeed(need_);
     int airlineStands = 0;
-    upkeep_ = 0;
-    for (size_t i = 0; i < ap->stands.size(); i++) {
-        const Stand& s = ap->stands[i];
-        if (s.use == 1) { upkeep_ += 80; continue; }
-        if (standNode[i] >= 0) airlineStands++;
-        upkeep_ += s.cls() == SC_JETWAY ? 900 : s.cls() == SC_CONTACT ? 350 : 120;
-    }
+    for (size_t i = 0; i < ap->stands.size(); i++)
+        if (ap->stands[i].use == 0 && standNode[i] >= 0) airlineStands++;
     need_[SR_RAMP] = 2 * airlineStands;
     need_[SR_CLEANER] = airlineStands > 0 ? 2 * ((airlineStands + 2) / 3) : 0;
     need_[SR_DRIVER] = (int)vehicles.size();
-    upkeep_ += 120.0 * (double)vehicles.size();
-    for (int di : depots_) upkeep_ += 300.0 * depotTanks(ap->vparks[di].pts);
-    for (auto& t : ap->terminals) upkeep_ += 0.12 * fabs(polyArea(t.pts)) * (double)std::max<size_t>(1, t.floors.size());
+    upkeep_ = upkeepFor(*ap);
     if (!hrInit) {
         hrInit = true;
         for (int r = 0; r < SR_COUNT; r++) hired[r] = need_[r];
@@ -270,6 +281,7 @@ void Sim::mgmtTick(float h, bool tick) {
         book(L_WAGES, wagesPerDay() * h / 86400.0);
         book(L_UPKEEP, upkeep_ * h / 86400.0);
     }
+    moneyTick(h, tick);
     if (!tick) return;
     fleetTick();
     fuelTick();
@@ -494,6 +506,7 @@ int Sim::parkBays() const { return (int)bays_.size(); }
 std::string Sim::buyVehicle(int kind) {
     if (kind < 0 || kind >= V_KINDS) return "";
     if (bays_.empty()) return "NO VEHICLE PARK: DRAW ONE ON THE DESIGN MAP FIRST (EVERY STAND KEEPS ITS OWN EQUIPMENT UNTIL THEN)";
+    if (!sandbox && kVehPrice[kind] > money + creditLeft()) return std::string("NOT ENOUGH MONEY FOR A ") + vehName(kind) + " (" + moneyText(kVehPrice[kind]) + ") - NOR DOES THE BANK LEND IT";
     if (!addFleetVehicle(kind)) return std::string("NO FREE BAY LONG ENOUGH FOR ANOTHER ") + vehName(kind) + ": MAKE A VEHICLE PARK BIGGER OR DRAW ANOTHER ONE";
     fleet[kind] = fleetParked(kind);
     book(L_VEHBUY, kVehPrice[kind]);
@@ -550,7 +563,7 @@ std::string Sim::fleetWarning() const {
 void Sim::fleetTick() {
     if (!autoFleet || bays_.empty() || ((int)now % 20) != 0) return;
     for (int k = 0; k < V_KINDS; k++) {
-        if (fleetParked(k) >= fleetNeed(k) || money < kVehPrice[k] + 30000) continue;
+        if (fleetParked(k) >= fleetNeed(k) || (!sandbox && money < kVehPrice[k] + 30000)) continue;
         bool keep = autoFleet;
         std::string r = buyVehicle(k);
         autoFleet = keep;
@@ -569,16 +582,33 @@ double Sim::fuelCapacity() const {
 
 // The price moves from day to day, 15 % either side of the usual.
 double Sim::fuelPrice() const { return kFuelBase * (0.85 + 0.30 * hashDay((int)(now / 86400), 77u)); }
-double Sim::fuelSellPrice() { return kFuelSell; }
+double Sim::fuelSellPrice() const { return fuelPrice() + kIntoPlane; }
+
+// Fuel out of a truck into an aircraft (already taken from the truck): the sale, and what it was
+// bought for - the average of what the depot and the trucks hold - becomes a cost now.
+void Sim::sellFuel(double kg, bool ga) {
+    if (kg <= 0) return;
+    double held = fuelStock + kg;
+    for (auto& v : vehicles) if (v.kind == V_FUEL) held += v.tank;
+    double cost = std::min(fuelStockCost, fuelStockCost * kg / std::max(1.0, held));
+    fuelStockCost -= cost;
+    book(L_FUEL, kg * (ga ? fuelSellPriceGA() : fuelSellPrice()));
+    book(L_FUELBUY, cost);
+    book(L_FUELSTOCK, -cost);
+    today().fuelKg += kg;
+}
 
 std::string Sim::buyFuel(double kg) {
     double room = fuelCapacity() - fuelStock;
     if (fuelCapacity() <= 0) return "NO FUEL DEPOT: DRAW ONE ON THE DESIGN MAP (APRON TOOLS: FUEL DEPOT)";
     if (room < 1000) return "THE DEPOT IS FULL";
     kg = std::min(kg, room);
+    if (!sandbox) kg = std::min(kg, std::max(0.0, money + creditLeft()) / fuelPrice());
+    if (kg < 1000) return "NOT ENOUGH MONEY TO BUY FUEL - NOR DOES THE BANK LEND IT";
     double cost = kg * fuelPrice();
     fuelStock += kg;
-    book(L_FUELBUY, cost);
+    fuelStockCost += cost;
+    book(L_FUELSTOCK, cost);   // into the stock; its cost is booked as the fuel is sold (sellFuel)
     saveState();
     return TextFormat("BOUGHT %.0f T OF FUEL FOR %.0f (%.2f A KILOGRAM)", kg / 1000, cost, fuelPrice());
 }
@@ -619,7 +649,9 @@ void Sim::saveState() const {
     if (savePath_.empty()) return;
     std::ofstream o(savePath_);
     if (!o) return;
-    o << "OPS 3\n";
+    o << "OPS 5\n";
+    o << "BANK " << (long long)loan << " " << (long long)paidValue << " " << (sandbox ? 1 : 0) << "\n";
+    o << "TARIFF " << tariff << " " << gaTariff << "\n";
     o << "MONEY " << (long long)money << "\n";
     o << "COUNT " << handled << " " << goArounds << " " << diverted << "\n";
     o << "STARTER " << (starterDone ? 1 : 0) << "\n";
@@ -636,17 +668,20 @@ void Sim::saveState() const {
     o << "FLEET " << (autoFleet ? 1 : 0) << " " << (fleetInit ? 1 : 0);
     for (int k = 0; k < V_KINDS; k++) o << " " << fleet[k];
     o << "\n";
-    o << "FUEL " << (autoFuel ? 1 : 0) << " " << (fuelInit ? 1 : 0) << " " << (long long)fuelStock << "\n";
+    o << "FUEL " << (autoFuel ? 1 : 0) << " " << (fuelInit ? 1 : 0) << " " << (long long)fuelStock << " " << (long long)fuelStockCost << "\n";
+    for (auto& m : rwyModes) o << "RWYMODE " << m.first << " " << m.second << "\n";
     auto wb = [&](const char* tag, const DayBook& b) {
         o << tag << " " << b.day;
         for (int i = 0; i < L_COUNT; i++) o << " " << (long long)b.v[i];
         o << " " << b.flights << " " << b.late << " " << b.standChanges << " " << b.downgrades << " " << b.groundWaits << " " << b.skyHolds << " "
-          << (long long)b.delayMin << " " << (long long)b.groundWaitMin << " " << (long long)b.skyHoldMin << " " << (long long)b.fuelKg << " " << b.pax << "\n";
+          << (long long)b.delayMin << " " << (long long)b.groundWaitMin << " " << (long long)b.skyHoldMin << " " << (long long)b.fuelKg << " " << b.pax << " "
+          << (long long)b.borrowed << " " << (long long)b.repaid << " " << (long long)b.gaPax << "\n";
     };
     wb("TOTAL", total);
     for (auto& b : books) wb("DAY", b);
-    for (int a = 0; a < 8; a++) {
+    for (int a = 0; a < kAirlineCount; a++) {
         const AirlineBook& ab = airlineBook[a];
+        if (!ab.flights && ab.income == 0 && ab.penalty == 0) continue;
         o << "AIRLINE " << a << " " << ab.flights << " " << ab.late << " " << ab.downgrades << " " << (long long)ab.income << " " << (long long)ab.penalty << " "
           << (long long)ab.delayMin << "\n";
     }
@@ -662,6 +697,16 @@ void Sim::loadState() {
         if (!(ls >> key)) continue;
         if (key == "OPS") ls >> version;
         else if (key == "MONEY") { long long m; if (ls >> m) money = (double)m; }
+        else if (key == "BANK") {
+            long long l = 0, pv = -1;
+            int sb = 0;
+            if (ls >> l >> pv) { loan = (double)std::max(0LL, l); paidValue = (double)pv; }
+            if (ls >> sb) sandbox = sb != 0;
+        } else if (key == "TARIFF") {
+            float t = 1, g = 1;
+            if (ls >> t) tariff = std::max(0.5f, std::min(2.5f, t));
+            if (ls >> g) gaTariff = std::max(0.5f, std::min(3.0f, g));
+        }
         else if (key == "COUNT") ls >> handled >> goArounds >> diverted;
         // a file from before the aircraft market: its contracts are numbers of a list that is gone,
         // so the first airlines sign again, and the airport waits to be opened
@@ -688,11 +733,18 @@ void Sim::loadState() {
             int a = 1, init = 0;
             long long st = 0;
             if (ls >> a >> init >> st) { autoFuel = a != 0; fuelInit = init != 0; fuelStock = (double)std::max(0LL, st); }
+            long long sc = 0;
+            fuelStockCost = ls >> sc ? (double)std::max(0LL, sc) : fuelStock * kFuelBase;
+        } else if (key == "RWYMODE") {
+            int id = 0, m = 0;
+            if (ls >> id >> m && m > RM_AUTO && m < RM_COUNT) rwyModes[id] = m;
         } else if (key == "TOTAL" || key == "DAY") {
             DayBook b;
             long long x;
             ls >> b.day;
-            if (version >= 3) { for (int i = 0; i < L_COUNT && (ls >> x); i++) b.v[i] = (double)x; }
+            if (version >= 5) { for (int i = 0; i < L_COUNT && (ls >> x); i++) b.v[i] = (double)x; }
+            else if (version == 4) { for (int i = 0; i < L_FUELSTOCK && (ls >> x); i++) b.v[i] = (double)x; }
+            else if (version == 3) { for (int i = 0; i < 15 && (ls >> x); i++) b.v[kLedgerV3[i]] = (double)x; }
             else for (int i = 0; i < 11 && (ls >> x); i++) b.v[kLedgerV2[i]] = (double)x;
             ls >> b.flights >> b.late >> b.standChanges >> b.downgrades >> b.groundWaits >> b.skyHolds;
             if (ls >> x) b.delayMin = (double)x;
@@ -700,12 +752,15 @@ void Sim::loadState() {
             if (ls >> x) b.skyHoldMin = (double)x;
             if (ls >> x) b.fuelKg = (double)x;
             if (ls >> x) b.pax = (int)x;
+            if (ls >> x) b.borrowed = (double)x;
+            if (ls >> x) b.repaid = (double)x;
+            if (ls >> x) b.gaPax = (double)x;
             if (key == "TOTAL") total = b;
             else books.push_back(b);
         } else if (key == "AIRLINE") {
             int a = 0;
             long long x;
-            if (!(ls >> a) || a < 0 || a > 7) continue;
+            if (!(ls >> a) || a < 0 || a >= kAirlineCount) continue;
             AirlineBook& ab = airlineBook[a];
             ls >> ab.flights >> ab.late >> ab.downgrades;
             if (ls >> x) ab.income = (double)x;

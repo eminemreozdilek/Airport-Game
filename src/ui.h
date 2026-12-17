@@ -33,6 +33,7 @@ inline Color typeColor(EntType t) {
         case EntType::FreeZone: return cFree;
         case EntType::Road: return Color{215, 220, 235, 255};
         case EntType::VehiclePark: return Color{70, 225, 200, 255};
+        case EntType::Tower: return Color{255, 150, 60, 255};
         default: return cDosGray;
     }
 }
@@ -53,6 +54,20 @@ inline Vector2 V(Vec2 v) { return {v.x, v.y}; }
 void uiNote(const char* label, Rectangle r);
 bool uiFind(const char* label, Rectangle* r);   // the last frame's rectangle of that label
 void uiNewFrame();                              // called once a frame, before anything is drawn
+// For touch screens (mobile.cpp), noted every frame like the clickable things:
+void uiScrollArea(Rectangle r);   // a list the mouse wheel scrolls: there one finger dragged up / down scrolls it
+// A map or 3D world: a tap there means that very spot, it is not pulled to a button. dragPans: one finger
+// dragged there moves the view (the middle button) - unless dragHere says the finger is on something to drag.
+void uiCanvas(Rectangle r, bool dragPans = false, bool (*dragHere)(Vector2) = nullptr);
+bool uiCanvasPans(Vector2 p);     // touch: does a one-finger drag from p pan?
+// Touch: the small clickable things near p (their rectangles), nearest first; none when p is on a canvas or
+// on one that is big enough for a finger.
+int uiSmallTargets(Vector2 p, float reach, float fingerSize, Rectangle* out, int max);
+// Touch: where a finger tap at p should click. Off every clickable thing, but within reach of one (radius in
+// pixels; the smaller one on a canvas), it moves into the nearest one. False = stays where it is.
+bool uiTouchSnap(Vector2 p, float reach, float reachOnCanvas, Vector2* out);
+bool uiInScrollArea(Vector2 p);
+void uiMute(bool on);   // true: nothing drawn now is noted (it is drawn into a picture shown elsewhere)
 
 // What has been drawn this frame, exactly the size of the frame buffer. (raylib 5.5's
 // LoadImageFromScreen multiplies by the Windows display scale and reads past the picture at 125 %.)
@@ -63,6 +78,10 @@ Image grabScreen();
 // pixel font. k = size: 1 normal, 2 headings, up to 4.
 extern bool gPixelFont;
 const Font* uiFont(int k);   // nullptr = use the pixel font
+const Font* uiFontPx(int px);   // the face at this pixel size
+// Lettering of any pixel size (the touch screens' big buttons): y is the top of the letters.
+void txtPx(const char* s, float x, float y, float px, Color c);
+float txtPxW(const char* s, float px);
 inline void txt(const char* s, float x, float y, Color c, int k = 1) {
     if (const Font* f = uiFont(k)) DrawTextEx(*f, s, {(float)(int)x, (float)(int)y - 1.0f * U * k}, (float)f->baseSize, 0, c);
     else DrawText(s, (int)x, (int)y, 10 * U * k, c);

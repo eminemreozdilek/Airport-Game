@@ -58,7 +58,7 @@ struct NavQueue {
 };
 
 struct NavLink {
-    int item = 0, kind = 0;               // 0 stairs / escalator, 1 lift, 2 one-way door
+    int item = 0, kind = 0;               // 0 stairs / escalator, 1 lift, 2 one-way door, 3 moving walkway (one belt)
     int floorA = 0, floorB = 0;
     Vec2 a, b;
     float time = 10;
@@ -81,6 +81,9 @@ struct NavPortal {
 struct NavGate { int item = 0, floor = 0; bool bus = false, arrOnly = false; Vec2 pos, out, inside, lounge; PaxZone zone = PaxZone::Free; std::string name; };
 struct NavDoor { int item = 0, floor = 0; Vec2 pos, out, inside, kerb; };
 struct NavBelt { int item = 0, floor = 0; Vec2 pos; float rot = 0; std::vector<Vec2> slots; std::vector<float> slotRot; };
+// An airside connector station: passengers step in at `at` (and come out there when they arrive from
+// another terminal). zone: connectors join those of other terminals in the same kind of zone.
+struct NavConn { int item = 0, floor = 0; Vec2 pos, at; PaxZone zone = PaxZone::Secured; std::string name; };
 struct NavRoom {
     int zone = 0, floor = 0;
     TZoneType type = TZoneType::Office;
@@ -128,6 +131,7 @@ public:
     std::vector<NavGate> gates;
     std::vector<NavDoor> doors;
     std::vector<NavBelt> belts;
+    std::vector<NavConn> conns;
     std::vector<NavRoom> rooms;
     std::vector<NavIssue> issues;         // the floor links first, then leaks, gates, rooms
     std::vector<NavOrphan> orphans;       // stairs, escalators and lifts without their other end

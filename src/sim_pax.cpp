@@ -22,11 +22,11 @@ float hash01(unsigned x) { return (hashU(x) & 0xffffff) / 16777216.0f; }
 Vec2 dirOf(float r) { return {cosf(r), sinf(r)}; }
 
 // what a passenger is doing
-enum { S_PENDING, S_GO, S_PATH, S_QUEUE, S_SERVE, S_WAIT, S_LINK, S_SEATED, S_STANDING, S_BELT, S_STUCK };
+enum { S_PENDING, S_GO, S_PATH, S_QUEUE, S_SERVE, S_WAIT, S_LINK, S_SEATED, S_STANDING, S_BELT, S_STUCK, S_RIDE };
 // what the passenger wants next
 enum { G_CHECKIN, G_BAGDROP, G_LOUNGE, G_BOARD, G_BELT, G_EXIT };
 // what is at the end of the field being followed
-enum { AR_PORTAL, AR_QUEUE, AR_LOUNGE, AR_BELT, AR_DOOR };
+enum { AR_PORTAL, AR_QUEUE, AR_LOUNGE, AR_BELT, AR_DOOR, AR_CONN };
 // what happens at the end of a short walk or a wait
 enum { AF_NEXT, AF_RESUME, AF_SERVE, AF_ASIDE, AF_ASIDE2, AF_SIT, AF_STAND, AF_BELT, AF_REMOVE, AF_GATE };
 
@@ -56,9 +56,12 @@ struct Pax {
     int seat = -1, belt = -1, slot = -1, door = -1, bside = 0;
     bool screened = false, stamped = false, bags = false, extra = false, egate = false, kiosk = false;
     bool walking = false, seated = false, hidden = false, doorWalk = false, missed = false;
-    Vec2 la, lb;                 // on a link: from, to
+    Vec2 la, lb;                 // on a link: from, to (and riding to another terminal: where they come out there)
     float lh0 = 0, lh1 = 0;
     int lkind = 0, lfloor = 0;
+    // to another terminal: the connector here, the one there (TermNav::conns) and that terminal
+    int connAt = -1, connTo = -1;
+    short dest = -1;
     // for the passenger's story (click a passenger)
     double tIn = 0, tJoin = 0;   // came into the building, joined the line
     float waited = 0;            // seconds spent in lines so far
@@ -82,6 +85,7 @@ struct PaxWorld {
         }
     };
     struct TermRt {
+        int id = 0;                  // the terminal's id (PolyArea::id): it outlives an edit, the index may not
         const PolyArea* poly = nullptr;
         TermNav* nav = nullptr;
         std::vector<QRt> q;
@@ -99,6 +103,7 @@ struct PaxWorld {
     std::vector<Pax> pax;
     std::vector<int> freeIdx;
     float rent = 0;
+    float shopArea = 0;                  // square metres of rooms with a tenant
     // why passengers found no way, and what to build: worked out once per start region and target
     std::vector<std::string> whys;
     std::map<long long, int> whyIx;
@@ -141,8 +146,10 @@ struct PaxOps {
         W.whys.clear();
         W.whyIx.clear();
         W.rent = 0;
+        W.shopArea = 0;
         for (auto& t : S.ap->terminals) {
             TermRt T;
+            T.id = t.id;
             T.poly = &t;
             T.nav = &navFor(t);
             TermNav& nav = *T.nav;
@@ -189,8 +196,70 @@ struct PaxOps {
                     T.beltField.push_back(n >= 2 ? nav.field(b.floor, nav.freeNear(b.floor, b.slots[sd * (n / 2) + n / 4], 4)) : -1);
             }
             for (auto& r : nav.rooms)
-                if (r.closed && r.doors > 0 && r.problem.empty()) W.rent += roomRent(r.type) * r.area;
+                if (r.closed && r.doors > 0 && r.problem.empty()) {
+                    W.rent += roomRent(r.type) * r.area;
+                    if (roomRent(r.type) > 0) W.shopArea += r.area;
+                }
             W.terms.push_back(std::move(T));
+        }
+    }
+
+    // The terminals were edited while the airport runs. Every line, desk, seat and belt is new, so
+    // nobody can keep a place in them: everybody stays with what they have done so far (checked in,
+    // screened, stamped), steps to the nearest place they can stand in the new layout and decides
+    // again where to go. Who was in a terminal that is gone is gone with it.
+    void rehome() {
+        std::vector<int> oldIds;
+        for (auto& T : W.terms) oldIds.push_back(T.id);
+        std::vector<Pax> old;
+        old.swap(W.pax);
+        reset();
+        auto newIndex = [&](int t) {
+            if (t < 0 || t >= (int)oldIds.size()) return -1;
+            for (size_t k = 0; k < W.terms.size(); k++) if (W.terms[k].id == oldIds[t]) return (int)k;
+            return -1;
+        };
+        for (auto& f : S.flights) {
+            f.gateTerm = newIndex(f.gateTerm);
+            f.landTerm = newIndex(f.landTerm);
+            if (f.gateTerm < 0) f.gateItem = f.arrGate = -1;
+            f.desks.clear();
+            bool gone = f.ph == Phase::Done || f.ph == Phase::Cancelled;
+            if (!gone && f.ph <= Phase::PushWait) S.paxGate(f);
+            int lt = f.landTerm;   // the belts are in the landside terminal
+            if (lt < 0 || f.belt >= (int)W.terms[lt].nav->belts.size() || f.belt == -2) f.belt = -1;   // chosen again
+            if (f.ciOpen && !f.ciDone) assignDesks(f);
+        }
+        for (auto& o : old) {
+            if (!o.alive) continue;
+            Flight* f = flight(o.flight);
+            int nt = newIndex(o.term);
+            if (o.st == S_RIDE) nt = newIndex(o.dest);   // riding over: they arrive
+            if (o.st == S_PENDING && f && f->landTerm >= 0) nt = f->landTerm;   // not here yet: they come to the flight's terminal
+            TermNav* nav = nt >= 0 ? W.terms[nt].nav : nullptr;
+            if (!nav || nav->floors.empty()) {
+                if (o.dep && f && !o.missed) { f->paxMissed++; S.missedPax++; }
+                continue;
+            }
+            Pax a = o;
+            a.term = (short)nt;
+            a.why = -1;
+            a.stuckSince = -1;
+            int lt = f && f->landTerm >= 0 ? f->landTerm : nt;   // the belt is in the landside terminal
+            if (a.belt >= (int)W.terms[lt].nav->belts.size()) a.belt = -1;
+            if (a.st == S_PENDING) { add(a); continue; }
+            if (a.st == S_LINK || a.st == S_RIDE) { a.floor = (short)a.lfloor; a.pos = a.lb; }
+            a.connAt = a.connTo = -1;
+            a.dest = -1;
+            a.floor = (short)std::max(0, std::min((int)a.floor, (int)nav->floors.size() - 1));
+            a.pos = nav->freeNear(a.floor, a.pos, 40);
+            a.field = a.goalField = a.portal = a.queue = a.svc = a.hq = a.tq = -1;
+            a.seat = a.slot = a.door = -1;
+            a.path.clear();
+            a.pi = 0;
+            a.hasWp = a.seated = a.hidden = a.doorWalk = false;
+            a.st = S_GO;
+            next(add(a));
         }
     }
 
@@ -298,6 +367,87 @@ struct PaxOps {
         return tf >= 0 ? T.nav->route(a.floor, a.pos, tf, a.egate ? T.pen : T.penNoE, first) : 1e9f;
     }
 
+    // ------------------------------------------------------------ between terminals
+
+    // The terminal with an entrance that the passengers of terminal ti come in and go out through:
+    // ti itself, or (a satellite) the nearest one an airside connector joins it to. -1 = none.
+    static int landOf(const PaxWorld& W, int ti) {
+        if (ti < 0 || ti >= (int)W.terms.size()) return -1;
+        if (!W.terms[ti].nav->doors.empty()) return ti;
+        int best = -1;
+        float bd = 1e9f;
+        for (auto& c : W.terms[ti].nav->conns)
+            for (size_t tj = 0; tj < W.terms.size(); tj++) {
+                if ((int)tj == ti || W.terms[tj].nav->doors.empty()) continue;
+                for (auto& o : W.terms[tj].nav->conns)
+                    if (o.zone == c.zone && dist(o.at, c.at) < bd) { bd = dist(o.at, c.at); best = (int)tj; }
+            }
+        return best;
+    }
+    // The terminal the passenger has to be in for what they want next.
+    int needTerm(const Pax& a, const Flight* f) {
+        if (f) {
+            if (a.goal == G_CHECKIN || a.goal == G_BAGDROP || a.goal == G_BELT) return f->landTerm >= 0 ? f->landTerm : a.term;
+            if (a.goal == G_LOUNGE || a.goal == G_BOARD) return f->gateTerm >= 0 ? f->gateTerm : a.term;
+        }
+        if (!W.terms[a.term].nav->doors.empty()) return a.term;   // out: through a door of this one
+        int l = f && f->landTerm >= 0 ? f->landTerm : landOf(W, a.term);
+        return l >= 0 ? l : a.term;
+    }
+    // Sets off to another terminal: to the connector here that gets them there soonest (the walk
+    // to it and the ride). False = no connector joins the two.
+    bool toTerm(int i, int to) {
+        Pax& a = W.pax[i];
+        TermNav& nav = *W.terms[a.term].nav;
+        const TermNav& dn = *W.terms[to].nav;
+        int bestA = -1, bestB = -1;
+        float bc = 1e8f;
+        for (size_t ca = 0; ca < nav.conns.size(); ca++) {
+            float walk = -1;
+            for (size_t cb = 0; cb < dn.conns.size(); cb++) {
+                if (dn.conns[cb].zone != nav.conns[ca].zone) continue;
+                if (walk < 0) walk = costTo(a, nav.field(nav.conns[ca].floor, nav.conns[ca].at));
+                float c = walk + connectorSecs(dist(nav.conns[ca].at, dn.conns[cb].at)) * 1.35f;
+                if (c < bc) { bc = c; bestA = (int)ca; bestB = (int)cb; }
+            }
+        }
+        if (bestA < 0) return false;
+        a.connAt = bestA;
+        a.connTo = bestB;
+        a.dest = (short)to;
+        route(a, nav.field(nav.conns[bestA].floor, nav.conns[bestA].at), AR_CONN);
+        return true;
+    }
+    // At the connector: in, and out again in the other terminal after the ride.
+    void ride(int i) {
+        Pax& a = W.pax[i];
+        const TermNav& nav = *W.terms[a.term].nav;
+        if (a.dest < 0 || a.dest >= (int)W.terms.size() || a.connAt < 0 || a.connAt >= (int)nav.conns.size() ||
+            a.connTo < 0 || a.connTo >= (int)W.terms[a.dest].nav->conns.size()) { next(i); return; }
+        const NavConn& here = nav.conns[a.connAt];
+        const NavConn& there = W.terms[a.dest].nav->conns[a.connTo];
+        setHead(a, -1);
+        a.la = a.pos;
+        a.lb = there.at;
+        a.lfloor = there.floor;
+        a.t0 = S.now;
+        a.t1 = S.now + connectorSecs(dist(here.at, there.at));
+        a.hidden = true;
+        a.st = S_RIDE;
+    }
+    void rideEnd(int i) {
+        Pax& a = W.pax[i];
+        a.term = a.dest;
+        a.floor = (short)a.lfloor;
+        a.pos = a.lb;
+        a.hidden = false;
+        a.hasWp = false;
+        a.connAt = a.connTo = -1;
+        a.dest = -1;
+        a.st = S_GO;
+        next(i);
+    }
+
     // Decides the next leg from what the passenger wants.
     void next(int i) {
         Pax& a = W.pax[i];
@@ -307,8 +457,18 @@ struct PaxOps {
         setHead(a, -1);
         a.tq = -1;
         a.doorWalk = false;
-        if (a.dep && a.goal != G_EXIT && (!f || f->ph == Phase::Cancelled || f->gateItem < 0 || f->gateTerm != a.term)) a.goal = G_EXIT;
+        if (a.dep && a.goal != G_EXIT && (!f || f->ph == Phase::Cancelled || f->gateItem < 0 || f->gateTerm < 0)) a.goal = G_EXIT;
         for (int guard = 0; guard < 4; guard++) {
+            // what they want is in another terminal (a satellite, or the main one from there): the
+            // airside connector first
+            int need = needTerm(a, f);
+            if (need != a.term) {
+                if (toTerm(i, need)) return;
+                std::string w = "WHAT THEY NEED IS IN " + W.terms[need].poly->name + " AND NO AIRSIDE CONNECTOR JOINS IT TO " + T.poly->name +
+                                ". DO THIS: PUT AN AIRSIDE CONNECTOR INTO BOTH TERMINALS, IN THE SAME KIND OF ZONE (SECURED OR INTERNATIONAL)";
+                stuck(a, -1, w.c_str());
+                return;
+            }
             switch (a.goal) {
                 case G_CHECKIN:
                 case G_BAGDROP:
@@ -692,6 +852,7 @@ struct PaxOps {
                 break;
             }
             case AR_QUEUE: join(i, a.tq); break;
+            case AR_CONN: ride(i); break;
             case AR_LOUNGE: settle(i); break;
             case AR_BELT: toBelt(i); break;
             default: {
@@ -714,15 +875,18 @@ struct PaxOps {
     // A departing passenger reaches the airport: at the door from which the way is shortest.
     void enter(int i) {
         Pax& a = W.pax[i];
+        Flight* f = flight(a.flight);
+        // in through the terminal with the entrance (for a satellite gate: the main one)
+        if (f && f->landTerm >= 0 && f->landTerm < (int)W.terms.size()) a.term = (short)f->landTerm;
         TermRt& T = W.terms[a.term];
         TermNav& nav = *T.nav;
-        Flight* f = flight(a.flight);
-        int gi = f ? gateIndex(T, f->gateItem) : -1;
-        if (!f || gi < 0 || f->gateTerm != a.term || f->doorsClosed || nav.doors.empty()) {
+        bool gateOk = f && f->gateTerm >= 0 && f->gateTerm < (int)W.terms.size() && gateIndex(W.terms[f->gateTerm], f->gateItem) >= 0;
+        if (!f || !gateOk || f->landTerm != a.term || f->doorsClosed || nav.doors.empty()) {
             if (f && !a.missed) { f->paxMissed++; S.missedPax++; }
             remove(i);
             return;
         }
+        int gi = f->gateTerm == a.term ? gateIndex(T, f->gateItem) : -1;
         // how they check in: at home (hand baggage only), at a machine, or at a desk of their flight
         float r = hash01(a.seed * 3u + 11u);
         bool desk = !f->desks.empty(), kiosk = !T.kioskQueues.empty();
@@ -733,7 +897,11 @@ struct PaxOps {
         else if (kiosk && (r < 0.45f || !desk)) { a.goal = G_CHECKIN; a.kiosk = true; }
         else a.goal = G_CHECKIN;
         a.bags = a.goal == G_CHECKIN && (!a.kiosk || !T.dropQueues.empty()) && hash01(a.seed * 5u + 3u) < 0.7f;
-        int tf = nav.field(nav.gates[gi].floor, nav.gates[gi].lounge);
+        // the door is chosen by the way to the first thing they want: check-in, the gate, or (a
+        // satellite gate) the airside connector
+        int tf = -1;
+        if (gi >= 0) tf = nav.field(nav.gates[gi].floor, nav.gates[gi].lounge);
+        else if (!nav.conns.empty()) tf = nav.field(nav.conns[0].floor, nav.conns[0].at);
         if (a.goal == G_CHECKIN) {
             const std::vector<int>& c = a.kiosk ? T.kioskQueues : f->desks;
             tf = queueField(T, c[a.seed % c.size()]);
@@ -742,7 +910,7 @@ struct PaxOps {
         float bc = 9e8f;
         for (size_t di = 0; di < nav.doors.size(); di++) {
             int first;
-            float c = nav.route(nav.doors[di].floor, nav.doors[di].inside, tf, T.pen, first) + 25.0f * hash01(a.seed + (unsigned)di * 77u);
+            float c = (tf >= 0 ? nav.route(nav.doors[di].floor, nav.doors[di].inside, tf, T.pen, first) : 0.0f) + 25.0f * hash01(a.seed + (unsigned)di * 77u);
             if (c < bc) { bc = c; best = (int)di; }
         }
         if (best < 0) best = (int)(a.seed % nav.doors.size());   // no way in from any door: they stand there
@@ -765,7 +933,8 @@ struct PaxOps {
         a.flight = f.id;
         a.dep = dep;
         a.intl = f.offer >= 0 && S.offers[f.offer].intl;
-        a.term = (short)f.gateTerm;
+        // arriving ones step in at the gate; departing ones come in through the landside terminal
+        a.term = (short)(dep && f.landTerm >= 0 ? f.landTerm : f.gateTerm);
         a.seed = hashU((unsigned)f.id * 7919u + k * 31u + (dep ? 5u : 77u));
         a.speed = 1.15f + 0.4f * hash01(a.seed + 1u);
         a.side = (hash01(a.seed + 2u) - 0.5f) * 1.6f;
@@ -784,10 +953,11 @@ struct PaxOps {
         f.paxGate = f.paxMissed = 0;
         if (gi < 0) return;
         const NavGate& g = nav.gates[gi];
-        if (nav.doors.empty()) {
+        if (f.landTerm < 0 || W.terms[f.landTerm].nav->doors.empty()) {
             f.paxMissed = f.paxDep;
             S.missedPax += f.paxDep;
-            f.note = "NO ENTRANCE DOOR IN THE TERMINAL: NO PASSENGERS";
+            f.note = nav.doors.empty() ? "NO ENTRANCE DOOR IN THE GATE'S TERMINAL AND NO AIRSIDE CONNECTOR TO ONE THAT HAS: NO PASSENGERS"
+                                       : "NO ENTRANCE DOOR IN THE TERMINAL: NO PASSENGERS";
             return;
         }
         // an aircraft that stands there when the day starts has part of its passengers aboard already
@@ -799,6 +969,7 @@ struct PaxOps {
             float u = 0.5f * (hash01(a.seed + 40u) + hash01(a.seed + 41u));
             a.t0 = f.sdt - (35.0 + 45.0 * u) * 60.0;
             if (a.t0 < S.now) {   // already here: sitting at the gate (or standing, when every seat is taken)
+                a.term = (short)f.gateTerm;
                 a.floor = (short)g.floor;
                 a.screened = a.stamped = a.checked = true;
                 a.tIn = a.t0;
@@ -834,11 +1005,21 @@ struct PaxOps {
         if (f.belt == -1) {   // the belt for this flight: the one that is reached soonest and is least crowded
             f.belt = -2;
             float bc = 1e8f;
-            std::vector<float> none;
-            for (size_t b = 0; b < nav.belts.size(); b++) {
+            // the belts are in the landside terminal; from a satellite the way is counted from where the
+            // connector lets them out there
+            int lt = f.landTerm >= 0 ? f.landTerm : f.gateTerm;
+            TermRt& L = W.terms[lt];
+            TermNav& ln = *L.nav;
+            int fl = g.floor;
+            Vec2 from = g.inside;
+            if (lt != f.gateTerm) {
+                if (ln.conns.empty()) fl = -1;
+                else { fl = ln.conns[0].floor; from = ln.conns[0].at; }
+            }
+            for (size_t b = 0; b < ln.belts.size() && fl >= 0; b++) {
                 int first, waiting = 0;
-                for (int u : T.beltUse[b]) waiting += u;
-                float c = std::min(nav.route(g.floor, g.inside, T.beltField[b * 2], T.pen, first), nav.route(g.floor, g.inside, T.beltField[b * 2 + 1], T.pen, first));
+                for (int u : L.beltUse[b]) waiting += u;
+                float c = std::min(ln.route(fl, from, L.beltField[b * 2], L.pen, first), ln.route(fl, from, L.beltField[b * 2 + 1], L.pen, first));
                 if (c < 1e8f && c + 4.0f * waiting < bc) { bc = c + 4.0f * waiting; f.belt = (int)b; }
             }
         }
@@ -860,12 +1041,15 @@ struct PaxOps {
     void step(int i, float dt) {
         Pax& a = W.pax[i];
         if (a.st == S_QUEUE || a.st == S_SEATED) return;
-        TermRt& T = W.terms[a.term];
         float budget = a.speed * dt;
         a.moved = 0;
         for (int guard = 0; guard < 6 && a.alive; guard++) {
             bool again = false;
+            TermRt& T = W.terms[a.term];   // (again each time: coming in or riding over changes the terminal)
             switch (a.st) {
+                case S_RIDE:
+                    if (S.now >= a.t1) { rideEnd(i); again = true; }
+                    break;
                 case S_PENDING:
                     if (S.now >= a.t0) { enter(i); again = true; }
                     break;
@@ -931,10 +1115,12 @@ struct PaxOps {
 
     // ------------------------------------------------------------ flights
 
+    // Check-in lines for a flight, in its landside terminal (f.desks: queue indices there).
     void assignDesks(Flight& f) {
-        TermRt& T = W.terms[f.gateTerm];
-        TermNav& nav = *T.nav;
         f.desks.clear();
+        if (f.landTerm < 0 || f.landTerm >= (int)W.terms.size()) return;
+        TermRt& T = W.terms[f.landTerm];
+        TermNav& nav = *T.nav;
         std::vector<std::pair<float, int>> common;
         for (int qi : T.ciQueues) {
             const NavQueue& Q = nav.queues[qi];
@@ -952,8 +1138,8 @@ struct PaxOps {
         for (int qi : f.desks) T.q[qi].flights.push_back(f.id);
     }
     void releaseDesks(Flight& f) {
-        if (f.gateTerm < 0 || f.gateTerm >= (int)W.terms.size()) return;
-        for (auto& q : W.terms[f.gateTerm].q) q.flights.erase(std::remove(q.flights.begin(), q.flights.end(), f.id), q.flights.end());
+        for (auto& T : W.terms)   // (wherever they were: the landside terminal may have changed)
+            for (auto& q : T.q) q.flights.erase(std::remove(q.flights.begin(), q.flights.end(), f.id), q.flights.end());
     }
 
     // Passengers who are not at the gate when the flight cannot wait any longer are left behind.
@@ -967,7 +1153,7 @@ struct PaxOps {
             a.missed = true;
             n++;
             if (a.st == S_PENDING) { remove((int)i); continue; }
-            if (a.st == S_LINK || a.st == S_SERVE || (a.st == S_PATH && a.after != AF_SIT && a.after != AF_STAND)) { a.goal = G_EXIT; continue; }   // they turn round at the next decision
+            if (a.st == S_LINK || a.st == S_RIDE || a.st == S_SERVE || (a.st == S_PATH && a.after != AF_SIT && a.after != AF_STAND)) { a.goal = G_EXIT; continue; }   // they turn round at the next decision
             detach((int)i);
             a.goal = G_EXIT;
             next((int)i);
@@ -987,7 +1173,7 @@ struct PaxOps {
             Pax& a = W.pax[i];
             if (!a.alive || !a.dep || a.flight != f.id || a.st == S_PENDING || a.goal == G_EXIT) continue;
             if (a.goal != G_LOUNGE && a.goal != G_BOARD) continue;
-            if (a.st == S_LINK || a.st == S_SERVE) { a.goal = G_LOUNGE; continue; }
+            if (a.st == S_LINK || a.st == S_RIDE || a.st == S_SERVE) { a.goal = G_LOUNGE; continue; }
             if (a.st == S_PATH && a.after != AF_SIT && a.after != AF_STAND) { if (a.after != AF_GATE) a.goal = G_LOUNGE; continue; }
             detach((int)i);
             a.goal = G_LOUNGE;
@@ -999,12 +1185,10 @@ struct PaxOps {
         if (f.airline < 0 || !f.ac) return;
         bool gone = f.ph == Phase::Done || f.ph == Phase::Cancelled;
         if (!gone && f.ph <= Phase::PushWait) {
-            int oldT = f.gateTerm, oldG = f.gateItem;
+            int oldT = f.gateTerm, oldG = f.gateItem, oldL = f.landTerm;
             S.paxGate(f);
-            if (f.paxInit && (oldT != f.gateTerm || oldG != f.gateItem)) {
-                if (oldT != f.gateTerm && oldT >= 0) { int nt = f.gateTerm; f.gateTerm = oldT; releaseDesks(f); f.gateTerm = nt; f.ciOpen = false; }
-                regate(f);
-            }
+            if (oldL != f.landTerm && oldL >= 0 && f.ciOpen && !f.ciDone) { releaseDesks(f); f.ciOpen = false; }   // check-in opens again over there
+            if (f.paxInit && (oldT != f.gateTerm || oldG != f.gateItem)) regate(f);
         }
         if (f.gateItem < 0) return;
         TermRt& T = W.terms[f.gateTerm];
@@ -1129,13 +1313,18 @@ void Sim::paxReset() {
     PaxOps{*this, *pw}.reset();
 }
 
+void Sim::paxRehome() {
+    if (!pw) { paxReset(); return; }
+    PaxOps{*this, *pw}.rehome();
+}
+
 void Sim::paxUpdate(float dt) {
     if (!pw || dt <= 0) return;
     PaxOps{*this, *pw}.update(dt);
 }
 
 void Sim::paxGate(Flight& f) const {
-    f.gateTerm = f.gateItem = f.arrGate = -1;
+    f.gateTerm = f.gateItem = f.arrGate = f.landTerm = -1;
     if (f.airline < 0 || !pw) return;
     int si = standIndex(f.stand);
     if (si < 0) return;
@@ -1148,6 +1337,7 @@ void Sim::paxGate(Flight& f) const {
     if (ti < 0 || ti >= (int)pw->terms.size() || !pw->terms[ti].nav->gate(g->id)) return;
     f.gateTerm = ti;
     f.gateItem = g->id;
+    f.landTerm = PaxOps::landOf(*pw, ti);
     // a bridge that serves two floors: the gate the arriving passengers come in through (by the bridge's use)
     const PolyArea* t2 = nullptr;
     const TermItem* ga = ap->gateOfStand(ap->stands[si], &t2, nullptr, true, intl);
@@ -1223,6 +1413,7 @@ PaxCount Sim::paxCount() const {
 }
 
 float Sim::rentPerDay() const { return pw ? pw->rent : 0.0f; }
+double Sim::shopArea() const { return pw ? pw->shopArea : 0.0; }
 
 static int termIndexOf(const Airport* ap, int termId) {
     for (size_t i = 0; ap && i < ap->terminals.size(); i++) if (ap->terminals[i].id == termId) return (int)i;
@@ -1441,10 +1632,13 @@ bool Sim::paxInfo(int idx, unsigned seed, std::vector<std::string>& lines, Vec2*
             if (p.queue >= 0) return std::string("WALKING TO ") + svcName(nav.queues[p.queue].kind);
             if (p.link >= 0) {
                 const NavLink& l = nav.links[p.link];
-                return l.kind == 1 ? "WALKING TO THE LIFT" : l.kind == 2 ? "WALKING TO THE DOOR" : "WALKING TO THE STAIRS";
+                return l.kind == 1 ? "WALKING TO THE LIFT" : l.kind == 2 ? "WALKING TO THE DOOR" : l.kind == 3 ? "WALKING TO THE MOVING WALKWAY" : "WALKING TO THE STAIRS";
             }
         }
         if (a.arr == AR_QUEUE && a.tq >= 0 && a.tq < (int)nav.queues.size()) return std::string("WALKING TO ") + svcName(nav.queues[a.tq].kind);
+        if (a.arr == AR_CONN && a.dest >= 0 && a.dest < (int)pw->terms.size())
+            return "WALKING TO THE AIRSIDE CONNECTOR, FOR " + pw->terms[a.dest].poly->name +
+                   (a.goal == G_LOUNGE || a.goal == G_BOARD ? " (THE GATE IS THERE)" : a.goal == G_BELT ? " (THE BAGGAGE BELT IS THERE)" : "");
         switch (a.goal) {
             case G_CHECKIN: return a.kiosk ? "WALKING TO A CHECK-IN KIOSK" : "WALKING TO CHECK-IN";
             case G_BAGDROP: return "WALKING TO THE BAG DROP";
@@ -1475,7 +1669,14 @@ bool Sim::paxInfo(int idx, unsigned seed, std::vector<std::string>& lines, Vec2*
             if (a.extra) now_ += " (IT TAKES LONGER: A CLOSER CHECK)";
             break;
         case S_WAIT: now_ = "BAG IS BEING SEARCHED AT THE SIDE TABLE"; break;
-        case S_LINK: now_ = a.lkind == 1 ? "IN THE LIFT" : a.lkind == 2 ? "GOING THROUGH A ONE-WAY DOOR" : "ON THE STAIRS"; break;
+        case S_LINK: now_ = a.lkind == 1 ? "IN THE LIFT" : a.lkind == 2 ? "GOING THROUGH A ONE-WAY DOOR" : a.lkind == 3 ? "ON THE MOVING WALKWAY" : "ON THE STAIRS"; break;
+        case S_RIDE: {
+            bool tunnel = dist(a.la, a.lb) <= kConnectorTunnel;
+            std::string to = a.dest >= 0 && a.dest < (int)pw->terms.size() ? pw->terms[a.dest].poly->name : std::string("THE OTHER TERMINAL");
+            snprintf(b, sizeof b, "%s TO %s, %.0f S TO GO", tunnel ? "IN THE WALKWAY TUNNEL" : "ON THE AIRSIDE TRAIN", to.c_str(), std::max(0.0, a.t1 - now));
+            now_ = b;
+            break;
+        }
         case S_SEATED: now_ = f && f->gateOpen ? "SITTING AT THE GATE - BOARDING HAS STARTED" : "SITTING AT THE GATE, WAITING FOR BOARDING"; break;
         case S_STANDING: now_ = "STANDING AT THE GATE - NO FREE SEAT NEARBY (ADD SEATS)"; break;
         case S_BELT: now_ = "WAITING FOR THE BAG AT THE BELT"; break;

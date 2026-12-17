@@ -76,7 +76,7 @@ bool svcPortal(int k) { return k >= SV_SECURITY; }
 
 void seatSpots(const TermItem& it, std::vector<Vec2>& pos, std::vector<float>& rot) {
     float w, d;
-    itemSize(it.type, w, d);
+    itemSize(it, w, d);
     if (it.type == ItemType::Table) {
         for (int q = 0; q < 4; q++) {
             float a = q * kPi * 0.5f;
@@ -123,7 +123,7 @@ int NavFloor::cellAt(Vec2 p) const {
 
 void TermNav::build(const PolyArea& t) {
     floors.clear(); services.clear(); queues.clear(); links.clear(); portals.clear(); seats.clear();
-    gates.clear(); doors.clear(); belts.clear(); rooms.clear(); issues.clear();
+    gates.clear(); doors.clear(); belts.clear(); conns.clear(); rooms.clear(); issues.clear();
     fields.clear(); fieldIx.clear(); pp.clear(); stamp.clear(); gCost.clear(); parent.clear();
     secLeaks = 0;
     termId = t.id;
@@ -216,7 +216,7 @@ void TermNav::raster(const PolyArea& t, int fi) {
         Vec2 q, o;
         if (!nearestWall(t, it.pos, q, o)) continue;
         float w, d;
-        itemSize(it.type, w, d);
+        itemSize(it, w, d);
         float ow = it.type == ItemType::Entrance ? w - 2.0f : it.type == ItemType::BusGate ? w * 0.7f : 2.4f;
         eachInRect(fl, q - o * 0.9f, o, 1.5f, ow * 0.5f, [&](int c) { if (inside[c]) fl.flag[c] &= ~NF_WALL; });
     }
@@ -231,7 +231,7 @@ void TermNav::raster(const PolyArea& t, int fi) {
     for (auto& it : F.items) {
         if (!itemOpening(it.type)) continue;
         float w, d;
-        itemSize(it.type, w, d);
+        itemSize(it, w, d);
         bool door = it.type == ItemType::Door;
         eachInRect(fl, it.pos, dv(it.rot), std::max(d * 0.5f, 0.6f) + 0.75f, w * 0.5f - 0.05f, [&](int c) {
             if (outer[c] & NF_WALL) return;
@@ -244,7 +244,7 @@ void TermNav::raster(const PolyArea& t, int fi) {
     for (auto& it : F.items) {
         if (itemOnWall(it.type) || itemOpening(it.type) || it.type == ItemType::KidsArea) continue;
         float w, d;
-        itemSize(it.type, w, d);
+        itemSize(it, w, d);
         eachInRect(fl, it.pos, dv(it.rot), d * 0.5f + 0.1f, w * 0.5f + 0.1f, [&](int c) { fl.flag[c] |= NF_SOLID; });
     }
     for (int c = 0; c < N; c++)
@@ -256,7 +256,7 @@ void TermNav::addServices(const PolyArea& t, int fi) {
     // gates, doors to the kerb, belts, seats and the ways between floors
     for (auto& it : F.items) {
         float w, d;
-        itemSize(it.type, w, d);
+        itemSize(it, w, d);
         if (itemOnWall(it.type)) {
             Vec2 q = it.pos, o = dv(it.rot);
             nearestWall(t, it.pos, q, o);
@@ -321,6 +321,29 @@ void TermNav::addServices(const PolyArea& t, int fi) {
             L.b = freeNear(fi, it.at(1.9f, 0), 4);
             links.push_back(L);
         }
+        if (it.type == ItemType::MovingWalk) {
+            // a belt is stepped on at one end and off at the other: one way each. Two belts: the one
+            // going the way it faces on its right-hand side, the other one back.
+            int belts = it.staff == 2 ? 2 : 1;
+            for (int k = 0; k < belts; k++) {
+                float sg = k == 0 ? 1.0f : -1.0f, v = belts == 1 ? 0.0f : -0.75f * sg;
+                NavLink L;
+                L.item = it.id; L.kind = 3; L.floorA = L.floorB = fi; L.oneWay = true;
+                L.name = it.name;
+                L.a = freeNear(fi, it.at(-sg * (d * 0.5f + 0.9f), v), 4);
+                L.b = freeNear(fi, it.at(sg * (d * 0.5f + 0.9f), v), 4);
+                // seconds for someone who walks 1.3 m/s, walking on: the passengers' own pace scales it
+                L.time = (d + 1.8f) / (1.3f + kWalkwaySpeed);
+                links.push_back(L);
+            }
+        }
+        if (it.type == ItemType::Connector) {   // stepped into from the side it faces
+            NavConn c;
+            c.item = it.id; c.floor = fi; c.pos = it.pos; c.name = it.name;
+            c.at = freeNear(fi, it.at(d * 0.5f + 1.2f, 0), 4);
+            c.zone = zoneAt(F, c.at);
+            conns.push_back(c);
+        }
     }
     // the places where one passenger at a time is served
     auto nearGate = [&](Vec2 p) -> const NavGate* {
@@ -331,7 +354,7 @@ void TermNav::addServices(const PolyArea& t, int fi) {
     };
     for (auto& it : F.items) {
         float w, d;
-        itemSize(it.type, w, d);
+        itemSize(it, w, d);
         Vec2 f = dv(it.rot);
         NavService s;
         s.item = it.id; s.floor = fi; s.face = it.rot + kPi; s.back = f;
@@ -650,8 +673,12 @@ void TermNav::check(const PolyArea& t) {
         }
 
     if (doors.empty()) {
-        issues.push_back({0, polyCentroid(t.pts), "NO ENTRANCE DOOR: PASSENGERS CANNOT GET IN OR OUT. DO THIS: PUT AN ENTRANCE DOOR INTO THE OUTER WALL, WHERE IT OPENS INTO THE FREE ZONE",
-                          NI_NODOOR});
+        // a satellite has no entrance: its passengers come and go by the airside connector
+        if (conns.empty())
+            issues.push_back({0, polyCentroid(t.pts),
+                              "NO ENTRANCE DOOR: PASSENGERS CANNOT GET IN OR OUT. DO THIS: PUT AN ENTRANCE DOOR INTO THE OUTER WALL, WHERE IT OPENS INTO THE FREE ZONE"
+                              " - OR, FOR A SATELLITE, AN AIRSIDE CONNECTOR HERE AND ONE IN THE MAIN TERMINAL",
+                              NI_NODOOR});
         for (auto& is : later) issues.push_back(is);
         return;
     }
@@ -1217,6 +1244,7 @@ unsigned termHash(const PolyArea& t) {
         for (auto& it : f.items) {
             h = mix(h, (float)it.type); h = mix(h, it.pos.x); h = mix(h, it.pos.y); h = mix(h, it.rot);
             h = mix(h, (float)(it.staff * 16 + it.airline + it.use * 64));
+            h = mix(h, it.len);
         }
     }
     return h;

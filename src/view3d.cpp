@@ -234,7 +234,7 @@ static void facadeStorey(Vec2 a, Vec2 b, Vec2 out, float y0, float y1) {
 static void drawWallItem3D(const TermItem& it, float base) {
     Vec2 out = {cosf(it.rot), sinf(it.rot)};
     float w, d;
-    itemSize(it.type, w, d);
+    itemSize(it, w, d);
     const Color frame = K(70, 76, 84, MAT_METAL), glass = K(40, 70, 95, MAT_GLASS), white = K(236, 238, 240, MAT_PAINT);
     if (it.type == ItemType::Entrance) {
         box(it.pos + out * 0.25f, it.rot, 0.5f, w, base, base + 2.7f, glass);
@@ -490,7 +490,7 @@ static void tableSetAt(Vec2 p, float rot, float base, unsigned sd) {
 static void drawItem3D(const TermItem& it, float base, float floorH, bool topEnd = false) {
     if (itemOnWall(it.type)) { drawWallItem3D(it, base); return; }
     float w, d;
-    itemSize(it.type, w, d);
+    itemSize(it, w, d);
     unsigned char cr, cg, cb;
     itemRGB(it.type, cr, cg, cb);
     const Color col = K(cr, cg, cb, MAT_PAINT), colM = K(cr, cg, cb), sign = K(cr, cg, cb, MAT_EMISSIVE);
@@ -1103,7 +1103,7 @@ static void drawTerminalCut(const PolyArea& t, int fi) {
                 for (auto& it : fl.items) {
                     if (!itemOpening(it.type) || distPointSeg(it.pos, a, b) > 0.9f) continue;
                     float iw, id;
-                    itemSize(it.type, iw, id);
+                    itemSize(it, iw, id);
                     float c = dot(it.pos - a, e);
                     gaps.push_back({c - iw * 0.5f, c + iw * 0.5f});
                 }
@@ -1354,6 +1354,37 @@ static void drawJetway3D(const Airport& ap, const Stand& s, const AircraftInfo* 
     DrawTriangle3D(P(st0 + perp(toAc) * 0.4f, hr), P(st1 - perp(toAc) * 0.4f, 0.1f), P(st0 - perp(toAc) * 0.4f, hr), steel);
 }
 
+// The ATC tower: a low base building on its outline, a concrete shaft and the glass cab on top
+// with the controllers' eyes at t.height.
+static void drawTower3D(const PolyArea& t) {
+    if (t.pts.size() < 3) return;
+    const Color base = K(196, 192, 182, MAT_CONCRETE), shaft = K(214, 212, 206, MAT_CONCRETE);
+    const Color glass = K(46, 82, 104, MAT_GLASS), dark = K(52, 56, 62, MAT_METAL), white = K(236, 238, 240, MAT_PAINT);
+    const float baseH = 9.0f, eye = std::max(15.0f, t.height);
+    size_t n = t.pts.size();
+    for (size_t i = 0; i < n; i++) {
+        wallQ(t.pts[i], t.pts[(i + 1) % n], 0, baseH, base);
+        wallQ(t.pts[(i + 1) % n], t.pts[i], 0, baseH, base);
+        wallQ(t.pts[i], t.pts[(i + 1) % n], baseH - 0.6f, baseH, white);
+        wallQ(t.pts[(i + 1) % n], t.pts[i], baseH - 0.6f, baseH, white);
+    }
+    polyFill(t.pts, base, baseH);
+    Vec2 c = polyCentroid(t.pts);
+    float cab0 = eye - 2.2f;
+    DrawCylinderEx(P(c, baseH), P(c, cab0 - 1.2f), 4.6f, 3.9f, 16, shaft);
+    DrawCylinderEx(P(c, cab0 - 3.2f), P(c, cab0 - 1.2f), 3.9f, 7.6f, 8, shaft);    // the flared neck under the cab
+    DrawCylinderEx(P(c, cab0 - 1.2f), P(c, cab0), 7.8f, 7.8f, 8, white);           // cab floor
+    DrawCylinderEx(P(c, cab0), P(c, eye + 2.6f), 7.4f, 8.2f, 8, glass);            // leaning-out glass, no reflections on the ground
+    DrawCylinderEx(P(c, eye + 2.6f), P(c, eye + 3.4f), 8.8f, 8.4f, 8, white);       // roof
+    DrawCylinderEx(P(c, eye + 3.4f), P(c, eye + 12.0f), 0.25f, 0.12f, 6, dark);     // antenna mast
+    DrawCylinderEx(P(c, eye + 12.0f), P(c, eye + 12.6f), 0.35f, 0.35f, 6, K(255, 40, 30, MAT_EMISSIVE));   // obstruction light
+    for (int k = 0; k < 8; k++) {   // the mullions of the cab glazing
+        float a = 2 * kPi * (k + 0.5f) / 8;
+        Vec2 d = {cosf(a), sinf(a)};
+        DrawCylinderEx(P(c + d * 7.25f, cab0), P(c + d * 8.05f, eye + 2.6f), 0.14f, 0.14f, 4, dark);
+    }
+}
+
 // ---------------------------------------------------------------- the scene
 
 static void drawGround(const Airport& ap) {
@@ -1573,6 +1604,7 @@ static void drawScene(const Airport& ap, int cutFloor, const FlyingAircraft* fly
         if (cutFloor >= 0 && !t.floors.empty()) drawTerminalCut(t, cutFloor);
         else drawTerminal3D(t);
     }
+    for (auto& t : ap.towers) drawTower3D(t);
 
     // ground-level doors where the passengers of stair and walk-out stands enter the building
     if (cutFloor < 0)

@@ -44,7 +44,7 @@ static void dashLine(Vector2 a, Vector2 b, float dash, float gap, Color c, float
 }
 
 // Neon colour of an object on the floor plan, by palette group.
-static Color itemColor(ItemType t) {
+Color itemColor(ItemType t) {   // (cad_touch.cpp too)
     switch (itemCat(t)) {
         case IC_ACCESS: return cZoneFree;
         case IC_CHECKIN: return cDosYel;
@@ -79,7 +79,7 @@ static bool labelFree(std::vector<Rectangle>& taken, Rectangle r) {
 constexpr Color cQueue = {190, 255, 90, 255};
 
 // The room colour of the 3D view, pushed to full brightness for the black plan.
-static Color roomColor(TZoneType t) {
+Color roomColor(TZoneType t) {   // (cad_touch.cpp too)
     unsigned char r, g, b;
     roomRGB(t, r, g, b);
     float m = 255.0f / (float)std::max(std::max((int)r, (int)g), std::max((int)b, 1));
@@ -143,12 +143,16 @@ void CadEditor::enterTerminal(int id) {
     cam = (mn + mx) * 0.5f;
     zoom = fminf(canvas.width / (fmaxf(mx.x - mn.x, 20.0f) * 1.45f), canvas.height / (fmaxf(mx.y - mn.y, 20.0f) * 1.7f));
     say("TERMINAL %s interior. The red outline is the outside boundary; everything not zoned is the FREE zone.", t->name.c_str());
-    say("Zones name the areas, WALLS keep people out. Objects: pick from the palette, click to place. R (or right-click) turns an object, Shift+R by 15 deg. Esc = back.");
+    if (phone()) say("Zones name the areas, WALLS keep people out. Objects (desks, seats, shops ...): TOOLS - OBJECTS, then PLACE at the cross; TURN turns it.");
+    else say("Zones name the areas, WALLS keep people out. Objects: pick from the palette, click to place. R (or right-click) turns an object, Shift+R by 15 deg. Esc = back.");
 }
 
 void CadEditor::debugTerminal(int floor, Vec2 centre, float pxPerMetre, int selItem) {
     if (ap->terminals.empty()) return;
-    enterTerminal(ap->terminals[0].id);
+    int tid = ap->terminals[0].id;   // the terminal around the centre, else the first one
+    for (const PolyArea& t : ap->terminals)
+        if (pointInPoly(centre, t.pts)) { tid = t.id; break; }
+    enterTerminal(tid);
     floorIdx = floor;
     cam = centre;
     zoom = pxPerMetre;
@@ -248,7 +252,7 @@ void CadEditor::termBuildGrips() {
         TermItem* it = byId(f->items, tsel.id);
         if (!it) { tsel = {}; return; }
         float w, d;
-        itemSize(it->type, w, d);
+        itemSize(*it, w, d);
         Vec2 dir = {cosf(it->rot), sinf(it->rot)};
         grips.push_back({it->pos + dir * (d * 0.5f + 14.0f * U / zoom), G_ROTATE, 0});
     }
@@ -593,6 +597,39 @@ void CadEditor::linkFloors() {
     say("LINKFLOORS: %d stair / escalator / lift end(s) added on the next floor at the same spot (%d joined nothing). UNDO takes them away.", n, need);
 }
 
+void CadEditor::autoLinkGates() {
+    std::vector<int> ids;
+    if (const PolyArea* t = term()) ids.push_back(t->id);
+    else for (auto& t : ap->terminals) ids.push_back(t.id);
+    if (ids.empty()) { say("AUTOGATES: there is no terminal yet."); return; }
+    pushUndo();
+    int linked = 0, renamed = 0;
+    std::string msg;
+    for (int id : ids)
+        if (PolyArea* t = ap->findPoly(EntType::Terminal, id)) {
+            int l = 0, r = 0;
+            msg = autoGates(*ap, *t, &l, &r);
+            linked += l;
+            renamed += r;
+        }
+    if (ids.size() > 1) msg = TextFormat("AUTOGATES: %d jetway gate(s) linked to the stand in front, %d gate(s) renamed after their stand.", linked, renamed);
+    say("%s UNDO takes it back.", msg.c_str());
+}
+
+// GATEKIT: the selected gate gets the standard desks, lines and seats; with no gate selected (or
+// all = true) every gate of this floor does.
+void CadEditor::gateKitCmd(bool all) {
+    PolyArea* t = term();
+    Floor* f = curFloor();
+    if (!t || !f) { say("GATEKIT works inside a terminal: open it first (double-click it)."); return; }
+    int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
+    const TermItem* g = tsel.kind == 3 ? byId(f->items, tsel.id) : nullptr;
+    if (g && !isGate(g->type)) g = nullptr;
+    pushUndo();
+    if (g && !all) say("%s UNDO takes it back.", gateKit(*ap, *t, fi, g->id).c_str());
+    else say("%s UNDO takes it back.", gateKits(*ap, *t, fi).c_str());
+}
+
 void CadEditor::termEnter() {
     Floor* f = curFloor();
     if (!f) return;
@@ -705,7 +742,12 @@ bool CadEditor::termCommand(const std::string& cmd, const std::string& arg) {
     if (is({"STAIRS"})) { setTTool(TTool::Item, ItemType::Stairs); return true; }
     if (is({"ESCALATOR", "ESC"})) { setTTool(TTool::Item, ItemType::Escalator); return true; }
     if (is({"LIFT", "ELEVATOR"})) { setTTool(TTool::Item, ItemType::Elevator); return true; }
+    if (is({"WALKWAY", "MOVINGWALK", "TRAVELATOR", "MW"})) { setTTool(TTool::Item, ItemType::MovingWalk); return true; }
+    if (is({"CONNECTOR", "PEOPLEMOVER", "APM", "SATELLITE"})) { setTTool(TTool::Item, ItemType::Connector); return true; }
     if (is({"LINKFLOORS", "JOINFLOORS", "LF"})) { linkFloors(); return true; }
+    if (is({"AUTOGATES", "AUTOLINK", "GATENAMES", "AG"})) { autoLinkGates(); return true; }
+    if (is({"GATEKIT", "STANDARDGATE", "GK"})) { gateKitCmd(false); return true; }
+    if (is({"GATEKITS", "STANDARDGATES", "GKS"})) { gateKitCmd(true); return true; }
     if (is({"FLOOR", "F"})) {
         PolyArea* t = term();
         int n = atoi(arg.c_str());
@@ -873,7 +915,7 @@ void CadEditor::drawTerminalMode() {
         // a plan symbol inside the outline, so an object reads as what it is
         {
             float iw, id;
-            itemSize(it.type, iw, id);
+            itemSize(it, iw, id);
             Vec2 fd = {cosf(it.rot), sinf(it.rot)}, sd = {-sinf(it.rot), cosf(it.rot)};
             Color gc = Fade(c, 0.85f);
             auto at = [&](float u, float v) { return w2s(it.pos + fd * u + sd * v); };   // u = to the front, v = sideways
@@ -961,8 +1003,19 @@ void CadEditor::drawTerminalMode() {
                     ln(id * 0.35f, 0, id * 0.2f, -iw * 0.15f);
                     break;
                 }
-                case 'e':
-                case 'w':  // escalator / moving walkway: rails and direction arrows
+                case 'w':
+                    if (it.staff == 2) {   // two belts: the one on the right goes the way it faces, the other back
+                        ln(-id / 2, 0, id / 2, 0);
+                        for (float u = -id * 0.4f; u <= id * 0.41f; u += std::max(4.0f, id * 0.2f))
+                            for (float sg : {1.0f, -1.0f}) {
+                                float v = -0.75f * sg, tip = u + 0.6f * sg;
+                                ln(tip, v, tip - 0.9f * sg, v + 0.5f);
+                                ln(tip, v, tip - 0.9f * sg, v - 0.5f);
+                            }
+                        break;
+                    }
+                    [[fallthrough]];
+                case 'e':  // escalator / moving walkway: rails and direction arrows
                     ln(-id / 2, iw * 0.3f, id / 2, iw * 0.3f);
                     ln(-id / 2, -iw * 0.3f, id / 2, -iw * 0.3f);
                     for (float u = -id * 0.3f; u <= id * 0.31f; u += id * 0.3f) { ln(u + 0.6f, 0, u - 0.3f, iw * 0.2f); ln(u + 0.6f, 0, u - 0.3f, -iw * 0.2f); }
@@ -1137,7 +1190,7 @@ void CadEditor::drawTerminalMode() {
                 centredText(itemType == ItemType::GateDesk ? "AGENTS (2 LINES)" : "STAFF", bp.x, bp.y, Fade(cDosYel, 0.8f));
             }
             Vector2 cp = w2s(ghost.pos);
-            centredText(TextFormat("%.0f DEG  (R = TURN 90, SHIFT+R = 15)", fmodf(deg(ghost.rot) + 720.0f, 360.0f)), cp.x, cp.y + std::max(px, iw * zoom) * 0.5f + 18.0f * U, WHITE);
+            centredText(TextFormat(phone() ? "%.0f DEG  (TURN = 90)" : "%.0f DEG  (R = TURN 90, SHIFT+R = 15)", fmodf(deg(ghost.rot) + 720.0f, 360.0f)), cp.x, cp.y + std::max(px, iw * zoom) * 0.5f + 18.0f * U, WHITE);
         }
         if (!ok) readout = "outside terminal";
         else if (!gp.empty()) readout = std::string(itemName(itemType)) + ": " + gp;
@@ -1162,10 +1215,15 @@ void CadEditor::drawTerminalMode() {
 
     // floor title + zone legend
     float x = canvas.x + 10.0f * U, y = canvas.y + 8.0f * U;
-    DrawRectangleRec({canvas.x, canvas.y, canvas.width, 48.0f * U}, Fade(BLACK, 0.7f));   // keeps the title readable over the plan
-    txt(TextFormat("TERMINAL %s    FLOOR %d/%d   %s", t->name.c_str(), std::min(floorIdx, (int)t->floors.size() - 1) + 1,
-                   (int)t->floors.size(), f->label.c_str()), x, y, cDosYel, 2);
-    y += 26.0f * U;
+    if (phone()) {   // the floor is on its button above; the legend goes along the foot of the map
+        y = canvas.y + canvas.height - 13.0f * U;
+        DrawRectangleRec({canvas.x, y - 2.0f * U, canvas.width, 13.0f * U}, Fade(BLACK, 0.7f));
+    } else {
+        DrawRectangleRec({canvas.x, canvas.y, canvas.width, 48.0f * U}, Fade(BLACK, 0.7f));   // keeps the title readable over the plan
+        txt(TextFormat("TERMINAL %s    FLOOR %d/%d   %s", t->name.c_str(), std::min(floorIdx, (int)t->floors.size() - 1) + 1,
+                       (int)t->floors.size(), f->label.c_str()), x, y, cDosYel, 2);
+        y += 26.0f * U;
+    }
     auto legend = [&](const char* label, Color c) {
         DrawRectangleRec({x, y + 1.0f * U, 8.0f * U, 8.0f * U}, Fade(c, 0.5f));
         DrawRectangleLinesEx({x, y + 1.0f * U, 8.0f * U, 8.0f * U}, (float)U, c);
@@ -1341,7 +1399,8 @@ void CadEditor::drawTermSide() {
     PolyArea* t = term();
     if (!t) return;
     float y = side.y + 4.0f * U;
-    sideItem(y, TextFormat("TERMINAL %s", t->name.c_str()), false, cDosYel);
+    if (phone()) y = sheets[SH_TOOLS].y;   // phones: the TOOLS sheet (the settings and properties have sheets of their own)
+    if (!phone()) sideItem(y, TextFormat("TERMINAL %s", t->name.c_str()), false, cDosYel);
     if (sideItem(y, "< BACK TO AIRPORT", false, WHITE)) { leaveTerminal(); return; }
     y += 4.0f * U;
 
@@ -1396,12 +1455,17 @@ void CadEditor::drawTermSide() {
         say("QUEUE LINE: first click where the first person waits (in front of the desk or lane), then draw back along the way the line should form.");
     }
     if (sideItem(y, "  CONVEYOR BELT:", ttool == TTool::Wall && wallKind == WK_CONVEYOR, cStand)) { setTTool(TTool::Wall); wallKind = WK_CONVEYOR; }
-    sideItem(y, ttool == TTool::Item ? TextFormat("  OBJECT: %s", itemName(itemType)) : "  OBJECTS: PALETTE ON THE LEFT", ttool == TTool::Item, cDosYel);
+    if (phone()) {   // phones: the objects have a sheet of their own
+        if (sideItem(y, ttool == TTool::Item ? TextFormat("OBJECT: %s  (CHANGE)", itemName(itemType)) : "OBJECTS: DESKS, GATES, SEATS ...",
+                     ttool == TTool::Item, cDosYel)) { openSheet(SH_OBJECTS); return; }
+    } else
+        sideItem(y, ttool == TTool::Item ? TextFormat("  OBJECT: %s", itemName(itemType)) : "  OBJECTS: PALETTE ON THE LEFT", ttool == TTool::Item, cDosYel);
     if (sideItem(y, "  JETWAY:", ttool == TTool::Jetway, WHITE)) { setTTool(TTool::Jetway); say("JETWAY: click a gate, then a stand within 10 m of the terminal."); }
     if (sideItem(y, "  GATE > STANDS:", ttool == TTool::Link, cDosCyan)) {
         setTTool(TTool::Link);
         say("GATE > STANDS: click a gate (or bus gate), then every stand whose passengers use it. A gate can serve several stands.");
     }
+    if (phone()) { sheets[SH_TOOLS].y = y; return; }
 
     drawSettingsItems(y);
     propY = y + 6.0f * U;
@@ -1450,7 +1514,7 @@ void CadEditor::drawTermProps() {
         if (field("Y", v, "ti.y")) { pushUndo(); it->pos.y = fval(v); }
         v = paxZoneName(zoneAt(*f, it->pos));
         field("ZONE", v, nullptr);
-        if (!itemOnWall(it->type)) infoLine(itemOpening(it->type) ? "R = TURN IT ROUND" : "R = TURN 90   SHIFT+R = 15", cDosGray);
+        if (!itemOnWall(it->type) && !phone()) infoLine(itemOpening(it->type) ? "R = TURN IT ROUND" : "R = TURN 90   SHIFT+R = 15", cDosGray);
         // how it serves passengers: positions, seconds per passenger, its line
         {
             int lanes = 0, kind = 0, qi = -1;
@@ -1478,10 +1542,49 @@ void CadEditor::drawTermProps() {
                     it->name.c_str(), it->staff, it->staff);
             }
         }
+        if (it->type == ItemType::Connector) {
+            // the connectors of the other terminals it joins (same kind of zone), with the ride
+            PaxZone zh = zoneAt(*f, it->at(3.0f + 1.2f, 0));
+            int n = 0;
+            for (auto& ot : ap->terminals) {
+                if (ot.id == t->id) continue;
+                for (size_t ofi = 0; ofi < ot.floors.size(); ofi++)
+                    for (auto& o : ot.floors[ofi].items) {
+                        if (o.type != ItemType::Connector) continue;
+                        if (zoneAt(ot.floors[ofi], o.at(3.0f + 1.2f, 0)) != zh) continue;
+                        float m = dist(o.pos, it->pos);
+                        v = TextFormat("%s %s %.0f m: %s %.1f MIN", ot.name.c_str(), o.name.c_str(), m, m <= kConnectorTunnel ? "WALK TUNNEL" : "TRAIN",
+                                       connectorSecs(m) / 60.0f);
+                        field(n++ == 0 ? "JOINS" : "", v, nullptr);
+                    }
+            }
+            if (!n) wrapInfo("IT JOINS NOTHING YET: PUT AN AIRSIDE CONNECTOR INTO THE OTHER TERMINAL TOO, IN THE SAME KIND OF ZONE.", cWarn);
+            wrapInfo(TextFormat("PASSENGERS WHOSE GATE, CHECK-IN, BELT OR EXIT IS IN THE OTHER TERMINAL RIDE OVER: UNDER %.0f M A TUNNEL WITH MOVING WALKWAYS, "
+                                "FURTHER A PEOPLE-MOVER TRAIN. A SATELLITE NEEDS NO ENTRANCE: ITS PASSENGERS CHECK IN AND PASS SECURITY IN THE MAIN TERMINAL.",
+                                kConnectorTunnel), cDosGray);
+        }
+        if (it->type == ItemType::MovingWalk) {
+            float iw, il;
+            itemSize(*it, iw, il);
+            v = num(il, 0);
+            if (field("LENGTH m", v, "ti.len") && fval(v) > 0) {
+                pushUndo();
+                it->len = clampf(fval(v), 6, 300);
+                say("Moving walkway %s is %.0f m long now: %.0f s on it instead of %.0f s walking.", it->name.c_str(), it->len,
+                    (it->len + 1.8f) / (1.3f + kWalkwaySpeed), (it->len + 1.8f) / 1.3f);
+            }
+            infoLine("BELTS (CLICK):", cDosGray);
+            if (int k = propButtons({"ONE WAY", "BOTH WAYS"}, it->staff == 2 ? 1 : 0); k >= 0 && k + 1 != (it->staff == 2 ? 2 : 1)) {
+                pushUndo();
+                it->staff = k == 1 ? 2 : 1;
+            }
+            wrapInfo(it->staff == 2 ? "TWO BELTS: ONE EACH WAY. PEOPLE STEP ON AT AN END AND WALK ON IT, HALF AGAIN AS FAST."
+                                    : "ONE BELT, THE WAY THE ARROWS POINT: TURN IT ROUND (R TWICE) FOR THE OTHER WAY.", cDosGray);
+        }
         if (it->type == ItemType::CheckIn) {
             if (propButton(TextFormat("AIRLINE: %s", it->airline < 0 ? "ANY (COMMON USE)" : Sim::airline(it->airline).name))) {
                 pushUndo();
-                it->airline = it->airline >= 7 ? -1 : it->airline + 1;
+                it->airline = it->airline >= kAirlineCount - 1 ? -1 : it->airline + 1;
             }
             wrapInfo(it->airline < 0 ? "THE PLANNER GIVES THIS DESK TO THE FLIGHTS THAT OPEN CHECK-IN"
                                      : "ONLY THIS AIRLINE'S FLIGHTS CHECK IN HERE", cDosGray);
@@ -1511,6 +1614,18 @@ void CadEditor::drawTermProps() {
                 setTTool(TTool::Link);
                 jetGate = id;
                 say("Click the stands this gate serves (a linked stand again = unlink). Esc = done.");
+                return;
+            }
+            // its desks now, and what the standard gate for its biggest stand has
+            int desks = 0, agents = 0;
+            for (auto& sv : nav.services)
+                if (sv.floor == fi && sv.kind == SV_GATEDESK && sv.gate == it->id && sv.item != it->id) { desks++; agents++; }
+            char code = 0;
+            for (auto& s : ap->stands) if (s.gateId == it->id || s.gate2Id == it->id) code = std::max(code, standCodeForSize(s.width, s.length));
+            v = desks ? TextFormat("%d AGENT(S)", agents) : "NONE: SCANNED AT THE DOOR";
+            field("GATE DESKS", v, nullptr);
+            if (propButton(TextFormat("STANDARD GATE: %c, %d DESK%s", code ? code : 'C', gateKitDesks(code ? code : 'C'), gateKitDesks(code ? code : 'C') > 1 ? "S" : ""))) {
+                gateKitCmd(false);
                 return;
             }
         }
@@ -1616,6 +1731,8 @@ void CadEditor::drawTermProps() {
         field("ZONES", v, nullptr);
         v = std::to_string(gates);
         field("GATES", v, nullptr);
+        if (gates && propButton("AUTO LINK + NAME GATES")) { autoLinkGates(); return; }
+        if (gates && propButton("STANDARD GATES (ALL)")) { gateKitCmd(true); return; }
         v = std::to_string(f->items.size());
         field("ITEMS", v, nullptr);
         float rent = 0;

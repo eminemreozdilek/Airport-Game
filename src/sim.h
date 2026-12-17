@@ -5,13 +5,20 @@
 #include "aircraft3d.h"
 #include "airport.h"
 #include "raylib.h"
+#include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
 
 // ---------------------------------------------------------------- airlines and contracts
 
-struct Airline { const char* name; const char* code; int livery; };
+// What kind of business an airline runs: it decides the aircraft it flies, the cabin, the stand it
+// asks for and the routes.
+enum CarrierKind { CR_FULL = 0, CR_LOWCOST, CR_REGIONAL, CR_LONGHAUL, CR_LEISURE, CR_KINDS };
+struct Airline { const char* name; const char* code; int livery; int kind; };
+constexpr int kAirlineCount = 48;
+const char* carrierName(int kind);
 
 // A contract an airline offers: so many rotations a day with one aircraft type, each staying a
 // fixed time on the stand, arriving in slots spread between firstMin and lastMin (minutes of day).
@@ -29,7 +36,9 @@ struct Offer {
     int cabin = CAB_STANDARD;   // how the cabin is fitted out (CabinCfg): that many passengers come and go
     int distKm = 800;      // the route flown from here: it sets the runway it needs and the fuel it takes
     const char* dest = ""; // where the route goes
-    std::string key;       // its name in the save file: airline, type and cabin
+    std::string key;       // its name in the save file: airline, type and cabin (and the route, after the first)
+    int num = 100;         // its flight numbers: num, num + 1, ... (one a rotation)
+    float maxTariff = 1.5f;   // the airport's fee level (1 = the list prices) above which the airline will not fly here
 };
 // What an offer needs and whether it can be signed (worked out once, then remembered).
 struct OfferCheck { unsigned ver = 0; std::string prob; int conflicts = 0, downgrades = 0; };
@@ -44,9 +53,14 @@ float runwayWidthNeed(char code);
 enum { OT_GROUNDWAIT = 0, OT_BUFBEFORE, OT_BUFAFTER, OT_CIOPEN, OT_CICLOSE, OT_LATEWAIT, OT_DIVERT, OT_COUNT };
 struct OpTimeDef { const char* name; const char* help; int def, mn, mx, step; };
 
-// The books the CFO keeps. Income first, then costs.
-enum Ledger { L_PAX = 0, L_STAND, L_PARKING, L_GA, L_RENT, L_FUEL, L_VEHSOLD, L_INCOME_END,
-              L_WAGES = L_INCOME_END, L_UPKEEP, L_FUELBUY, L_VEHBUY, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH, L_COUNT };
+// The books the CFO keeps. Income first, then costs. Investments (vehicles, construction, what is
+// sold off) are booked here too; the cash flow statement keeps them apart from the operations.
+enum Ledger { L_PAX = 0, L_STAND, L_PARKING, L_GA, L_RENT, L_FUEL, L_VEHSOLD, L_LANDING, L_HANDLING, L_CONCESSION, L_SALVAGE, L_INCOME_END,
+              L_WAGES = L_INCOME_END, L_UPKEEP, L_FUELBUY, L_VEHBUY, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH, L_BUILD, L_INTEREST,
+              L_FUELSTOCK, L_COUNT };   // fuel into the depot's stock (bought, less what went into the trucks)
+inline bool ledgerInvest(int cat) { return cat == L_VEHSOLD || cat == L_SALVAGE || cat == L_VEHBUY || cat == L_BUILD || cat == L_FUELSTOCK; }
+// The estimated maximum take-off weight (tonnes): landing fees are charged by it.
+float mtowTonnes(const AircraftInfo* ac);
 enum VehKind { V_STAIRS = 0, V_BUS, V_FUEL, V_BAGS, V_TUG, V_KINDS };
 struct DayBook {
     int day = 0;
@@ -57,8 +71,14 @@ struct DayBook {
     int pax = 0;                       // passengers carried (in and out)
     double vehWait[V_KINDS] = {};      // aircraft-minutes spent waiting for a vehicle of that kind
     double teamWait[2] = {};           // ... for a ramp team, for a cleaning team
+    double borrowed = 0, repaid = 0;   // from and to the bank
+    double gaPax = 0;                  // general aviation: visits (counted in flights too)
     double income() const { double s = 0; for (int i = 0; i < L_INCOME_END; i++) s += v[i]; return s; }
     double cost() const { double s = 0; for (int i = L_INCOME_END; i < L_COUNT; i++) s += v[i]; return s; }
+    // the operations alone, without what was bought, built or sold off
+    double opIncome() const { double s = 0; for (int i = 0; i < L_INCOME_END; i++) if (!ledgerInvest(i)) s += v[i]; return s; }
+    double opCost() const { double s = 0; for (int i = L_INCOME_END; i < L_COUNT; i++) if (!ledgerInvest(i)) s += v[i]; return s; }
+    double invest() const { return v[L_BUILD] + v[L_VEHBUY] + v[L_FUELSTOCK] - v[L_VEHSOLD] - v[L_SALVAGE]; }
     void add(const DayBook& o);
 };
 struct AirlineBook { int flights = 0, late = 0, downgrades = 0; double income = 0, penalty = 0, delayMin = 0; };
@@ -96,6 +116,18 @@ enum class Phase {
 const char* phaseName(Phase p);
 
 struct RouteStep { int edge; bool fwd; float sEnd; };
+// Where a taxi route crosses a runway strip: the aircraft holds short of it (its nose at sIn) until
+// the tower clears it across, and the runway is not used for take-offs or landings until its tail is
+// past sOut.
+struct RwyCrossing { int rwy = -1; float sIn = 0, sOut = 0; bool cleared = false, done = false; double since = 0; };
+
+// Wake turbulence categories, from the aircraft's size: 0 light, 1 medium, 2 heavy, 3 super.
+int wakeCat(const AircraftInfo* ac);
+const char* wakeName(int cat);
+// Seconds between two aircraft using the same runway (or two parallel runways closer than 760 m):
+// the leader's category first.
+int arrivalSpacing(int leader, int follower);
+int departureSpacing(int leader, int follower);
 struct NodeEvent { int node; float s; bool locked = false, passed = false; };
 
 struct Flight {
@@ -130,12 +162,15 @@ struct Flight {
 
     // runway
     int rwy = -1, rwyDir = 0;    // runway index, 0 = from a towards b
+    std::vector<RwyCrossing> xings;   // other runways its taxi route crosses
     float x = 0;                 // approach: distance to go to the aiming point
     bool decided = false;
     float rollDecel = 2;
+    float rollTrans = 0;   // metres after touchdown before the wheel brakes go on hard
     // ground path
     std::vector<Vec2> path;
     std::vector<float> cum, vlim, segV;
+    std::vector<int> pmap;       // the points the path was built from -> the rounded path's points (finishPath)
     float s = 0, sStop = 0, sHold = -1, sLine = 0;
     bool reverse = false;
     std::vector<RouteStep> route;
@@ -183,6 +218,9 @@ struct Flight {
     // passengers inside the terminal (sim_pax.cpp)
     int gateTerm = -1, gateItem = -1;   // the gate they use (terminal index, item id); -1 = not followed indoors
     int arrGate = -1;            // the gate arriving passengers come in through (the lower floor of a two-floor bridge)
+    // the terminal its passengers come in and go out through, check in and collect their bags: the
+    // gate's own, or - for a satellite without an entrance - the one an airside connector joins it to
+    int landTerm = -1;
     bool paxInit = false;        // the departing passengers exist
     bool gateOpen = false;       // the gate desks take passengers
     bool ciOpen = false, ciDone = false, cutDone = false, lastCall = false;
@@ -301,8 +339,11 @@ struct PaxCount { int inside = 0, queuing = 0, seated = 0, standing = 0, walking
 class Sim {
 public:
     Sim();
-    // Call whenever operations are shown. Rebuilds the taxi network when the design has changed.
+    // Call whenever operations are shown. When the design was edited it rebuilds what changed and
+    // keeps the aircraft, vehicles and passengers (see refresh()).
     void attach(const Airport* ap, const std::string& savePath);
+    // Another airport is loaded into the same Airport object: the next attach() starts from nothing.
+    void forget() { fresh_ = true; }
     void update(float realDt);
 
     // clock, weather
@@ -313,10 +354,66 @@ public:
     void faster();
     void slower();
     float windDir = 250, windSpd = 5;     // where the wind comes from (compass degrees), m/s
-    int activeRwy = -1, activeDir = 0;
-    std::string runwayName() const;
+    // ---- the runways, run by the tower. Every runway lands and takes off into the wind (parallel
+    // ones the same way); what each one is used for is the COO's choice (AUTO decides by itself).
+    enum { RM_AUTO = 0, RM_MIXED, RM_ARR, RM_DEP, RM_CLOSED, RM_COUNT };
+    static const char* rwyModeName(int m);
+    std::map<int, int> rwyModes;          // runway id -> RM_..., missing = RM_AUTO (saved with the operations)
+    int rwyModeOf(int ri) const;
+    void setRwyMode(int ri, int mode);
+    std::vector<int> rwyUse;              // per runway now: bit 1 = arrivals, bit 2 = departures, 0 = not in use
+    std::vector<int> rwyDirs;             // per runway now: 0 = towards its end b, 1 = towards a
+    std::string runwayName() const;       // the runways in use, e.g. "27L ARR  27R DEP"
+    std::string rwyEndName(int ri, int dir) const;   // "27R"
+    // How two runways depend on each other: 0 not at all, 1 they cross (one at a time), 2 parallel
+    // closer than 760 m (wake turbulence spacing as if one runway), 3 parallel 760 to 1035 m apart
+    // (approaches staggered), 4 parallel 1035 m or more apart (independent).
+    int rwyRelation(int ri, int rj) const;
+    std::string rwyRelationText(int ri, int rj) const;
+    std::string rwyStatus(int ri) const;  // what the runway is doing right now
+    int rwyQueue(int ri, bool arrivals) const;   // aircraft due to use it next
+    int rwyCrossings(int ri) const;       // aircraft crossing it or waiting to
     double money = 250000;
     int handled = 0, goArounds = 0, diverted = 0;
+
+    // ---- money: a new airport, building, the fees, the bank (sim_money.cpp)
+    // A new airport: its start budget, nothing built, signed, hired or bought yet (the books empty).
+    void newGame(double budget, bool sandbox);
+    // Reads the saved operations of the airport at savePath (once): the cash is known in the editor.
+    void bindSave(const std::string& savePath);
+    bool sandbox = false;                 // money never runs out (the books still show it all)
+    double paidValue = -1;                // what the built airport has been paid for (-1 = an airport from before building cost money: taken as paid)
+    double unpaidBuild(const Airport& a) const;   // what the changes since then cost (< 0: something was pulled down)
+    // May the changes be built? Empty = yes, else why not.
+    std::string buildProblem(const Airport& a) const;
+    void payBuild();                      // pays for the changes (attach() does it)
+    float tariff = 1.0f;                  // the airline fees against the list prices (CFO)
+    float gaTariff = 1.0f;                // ... the general-aviation fees
+    void setTariff(float v);
+    void setGaTariff(float v);
+    double loan = 0;                      // owed to the bank
+    double creditLimit() const;           // the most the bank lends (loan and overdraft together)
+    double creditLeft() const;            // what can still be borrowed
+    std::string borrow(double amount);
+    std::string repay(double amount);
+    static double loanRate();             // a year, on the loan
+    static double overdraftRate();        // a year, on cash below zero
+    bool broke() const;                   // the bank lends no more: nothing is bought, nothing is built
+    // Money per day as it goes now: the signed contracts' fees, general aviation, rent and shops
+    // against wages, upkeep and interest.
+    struct Forecast { double airlines = 0, ga = 0, rent = 0, shops = 0, fuel = 0, wages = 0, upkeep = 0, interest = 0;
+                      double in() const { return airlines + ga + rent + shops + fuel; } double out() const { return wages + upkeep + interest; } };
+    Forecast forecastDay() const;
+    // What one turnaround of an aircraft brings, fee by fee (at today's fee level): for the panels.
+    struct Fees { double landing = 0, pax = 0, stand = 0, parking = 0, handling = 0, fuel = 0;
+                  double total() const { return landing + pax + stand + parking + handling + fuel; } };
+    Fees turnFees(const AircraftInfo* ac, int cabin, int paxIn, int paxOut, int standCls, double stayMin, float fuelKg) const;
+    // General aviation: the private aircraft that come, and what they pay.
+    double gaDemand() const;              // visits a day the GA stands would get at today's fees (the fee level scares some away)
+    Fees gaFees(const AircraftInfo* ac, double stayMin, float fuelKg) const;
+    double concessionPerPax() const;      // what a departing passenger leaves in the shops for the airport
+    double shopArea() const;              // square metres of shops, cafes ... that have a tenant (sim_pax.cpp)
+    std::string moneyNote;                // the last thing the money did on its own (contracts ended by the fees ...)
 
     // ---- open or closed. A closed airport gets no aircraft at all. Opening it starts the schedule:
     // the first flights arrive three quarters of an hour later, in the order of their slots.
@@ -347,12 +444,15 @@ public:
     std::string fleetWarning() const;
 
     // ---- fuel (CFO). Bought from outside into the depots, sold into the aircraft by the fuel trucks.
-    double fuelStock = 0;                 // kilograms in the depots
+    double fuelStock = 0;                 // kilograms in the depots ...
+    double fuelStockCost = 0;             // ... what they and the fuel trucks hold was bought for
     bool autoFuel = true;                 // the CFO orders when the depots run low
     double fuelCapacity() const;          // what the depots hold (0 = no depot)
     double fuelPrice() const;             // today's buying price per kilogram
-    static double fuelSellPrice();        // what the airlines pay per kilogram into the aircraft
+    double fuelSellPrice() const;         // what the airlines pay per kilogram into the aircraft: today's price and a fee
+    double fuelSellPriceGA() const;       // ... and private aircraft (a bigger fee)
     std::string buyFuel(double kg);
+    void sellFuel(double kg, bool ga);    // into an aircraft: the sale, and what that fuel cost (the stock is the depot and the trucks)
     std::string fuelWarning() const;
 
     // ---- the COO: operating times, and changes to single flights and contracts
@@ -371,7 +471,7 @@ public:
     std::vector<DayBook> books;           // one per day, the last one is today
     DayBook total;                        // the days that are older than those in 'books'
     DayBook sumDays(int n) const;         // the last n days added up; n <= 0 = all time
-    AirlineBook airlineBook[8];
+    std::vector<AirlineBook> airlineBook = std::vector<AirlineBook>(kAirlineCount);
     static const char* ledgerName(int cat);
     void book(int cat, double amount);    // amount > 0: income is added to the cash, a cost is taken from it
     DayBook& today();
@@ -399,7 +499,7 @@ public:
     // downgrades = flights that only find a stand of a worse class than the airline asks for.
     std::string offerProblem(int i, int* conflicts = nullptr, int* downgrades = nullptr) const;
     void setOffer(int i, bool on);
-    float offerIncome(int i) const;       // per turnaround
+    float offerIncome(int i) const;       // per turnaround, at today's fee level
     int offerByKey(const std::string& key) const;
 
     // state for drawing
@@ -436,6 +536,7 @@ public:
     std::string paxWarning() const;       // the most urgent passenger problem, empty = none
     std::string flightPax(const Flight& f) const;      // where the passengers of a flight are
     std::string paxDump() const;          // counts and line lengths, for the self-test
+    std::string groundDump(int flightId) const;   // a taxiing flight's junctions and who holds them (tests)
     // One passenger (SimPerson::pax + seed): what they are doing, have done and want next.
     // False = that passenger has left the building.
     bool paxInfo(int idx, unsigned seed, std::vector<std::string>& lines, Vec2* pos = nullptr, int* floor = nullptr, float* h = nullptr,
@@ -445,6 +546,7 @@ private:
     friend struct PaxOps;
     std::shared_ptr<PaxWorld> pw;
     void paxReset();
+    void paxRehome();                                  // the terminals were edited: everybody stays (sim_pax.cpp)
     void paxUpdate(float dt);
     void paxGate(Flight& f) const;                     // which gate the flight's passengers use
     void paxPeople(std::vector<SimPerson>& out) const;
@@ -452,13 +554,24 @@ private:
     std::vector<signed char> standServe;  // per stand index: 1 = domestic flights, 2 = international ones, 3 = both (Airport::standServes)
     std::vector<float> standPathW;        // per stand index: the widest aircraft path from a runway to it (its narrowest piece), 0 = none
     mutable std::vector<OfferCheck> offerCache_;
-    mutable unsigned baseVer_ = 0;      // the signed contracts alone: how many of their flights find no stand
+    std::set<std::string> offerKeys_;     // (buildMarket)
+    // one whole day of the signed contracts (basePlan): per stand the times it is taken, how many of
+    // their flights found no stand, per offer how many of its own found none / a worse one
+    mutable unsigned baseVer_ = 0;
     mutable int baseFail_ = 0;
-    int dayFail(int extra, int* own, int* down, int* standsUsed = nullptr) const;   // one day planned with the signed contracts (and offer extra)
+    mutable std::vector<std::vector<std::pair<double, double>>> baseBusy_;
+    mutable std::vector<int> baseOwnFail_, baseOwnDown_;
+    void basePlan() const;
+    int bestFreeStand(int offer, double a, double d, const std::vector<std::vector<std::pair<double, double>>>* extra, int* cls) const;
+    void fitOffer(int i, int* fail, int* down) const;
 public:
     int plannedStands() const;   // airline stands that get flights in a whole day of the signed contracts
 private:
     mutable unsigned planVer_ = 1;        // goes up whenever the contracts, the stands or the times change
+    float clearMax_ = 52;                 // how far short of a junction to wait for the widest aircraft that may cross it
+    bool junctionNode(int n) const;       // where other traffic can come in: a junction, a stand, a runway
+    std::vector<int> pushNodes;           // planDeparture: the junctions a push stands on
+    const Flight* junctionTaken(int n, const Flight& f) const;   // who holds the junction or stands on it (null = free for f)
     bool warm_ = false;                   // the next plan starts with every stand occupied
     bool fleetInit = false, fuelInit = false;
     struct Bay { Vec2 pos; float rot = 0, depth = 16; int park = -1; };
@@ -476,9 +589,10 @@ private:
     double upkeep_ = 0;
     int servicesOpen(int role, int* positions = nullptr) const;   // staffed desks / lanes / booths of a role
     void paxStaffNeed(int need[SR_COUNT]) const;
-    struct DepPlan { std::vector<RouteStep> best; float cost = 1e18f; int entry = -1; bool bt = false; int nk = -1, altEdge = -1, kStep = 0; };
-    bool departPlan(const Flight& f, DepPlan& d) const;
-    int holdStep(const Flight& f, const std::vector<RouteStep>& r, const Flight& holder) const;
+    struct DepPlan { std::vector<RouteStep> best; float cost = 1e18f; int entry = -1; bool bt = false; int nk = -1, altEdge = -1, kStep = 0; int rwy = -1, dir = 0; };
+    // ri < 0: the best runway that is open for departures.
+    bool departPlan(const Flight& f, DepPlan& d, int ri = -1) const;
+    int holdStep(const Flight& f, const std::vector<RouteStep>& r, const Flight& holder, int ri) const;
     double offEst(const Flight& d) const;
     void groundHold(Flight& f, bool tick);
     bool replanFromHold(Flight& f, int standId);
@@ -512,12 +626,31 @@ private:
     };
 
     std::string savePath_;
-    unsigned sig = 0;
+    bool stateLoaded_ = false;            // the saved operations were read (bindSave / attach)
+    void moneyTick(float h, bool tick);   // interest, the bank (sim_money.cpp)
+    int feeDay_ = -1;                     // the day the contracts were last held against the fee level
+    double upkeepFor(const Airport& a) const;   // upkeep a day of what is built, and of the vehicles
+    // what the running operations were built from: the taxi network (runways, taxi paths, stands),
+    // the vehicle parks, where vehicles drive (roads, aprons, taxiways) and the terminals
+    unsigned sigGraph = 0, sigParks = 0, sigDrive = 0, sigTerms = 0;
+    bool fresh_ = true;                   // the next attach() starts from nothing
+    void refresh(bool graph, bool parks, bool drive, bool terms);   // the airport was edited: what is flying, standing and walking stays
     std::vector<Node> nodes;
     std::vector<Edge> edges;
     std::vector<int> standNode;           // per stand index
     std::vector<int> rwyLock;             // flight id per runway
-    std::vector<double> rwyLastRelease;
+    std::vector<double> rwyLastRelease;   // per runway: the last approach clearance (later for a backtrack)
+    std::vector<double> rwyLastDep;       // ... the last take-off roll
+    std::vector<int> rwyLastArrCat, rwyLastDepCat;   // ... and their wake categories
+    std::vector<std::vector<int>> rwyCross;   // ... the flights crossing it now
+    std::vector<signed char> rwyRel_;     // n x n: rwyRelation()
+    void buildRwyRel();
+    bool rwyBusy(int ri, int self, std::string* why) const;   // a landing or take-off is on it, or on a runway that crosses it
+    bool arrivalReady(const Flight& f, int ri, std::string& why) const;
+    bool crossClear(const Flight& f, const RwyCrossing& x, std::string& why) const;
+    void findCrossings(Flight& f, bool arrival);
+    void dropCross(int ri, int flightId);
+    int routeCrossings(const std::vector<RouteStep>& r, int own) const;
     std::vector<Stream> streams;
     double paxAcc = 0;
     int nextFlight = 1;
@@ -535,7 +668,7 @@ private:
     void spawnGA();
     void loadState();
     void step(float h);
-    void chooseRunway();
+    void chooseRunway(bool force = false);
 
     int nodeAt(Vec2 p, float tol, bool create);
     bool findRoute(int from, int to, std::vector<RouteStep>& out, float* len = nullptr, int banEdge = -1, float minWidth = 0) const;
@@ -551,10 +684,15 @@ private:
 
     // holder != nullptr: its stand is still occupied by that flight - it lands and holds short on the
     // ground. noHold is set when there is no place to do that.
-    bool planArrival(Flight& f, bool commit, const Flight* holder = nullptr, bool* noHold = nullptr);
+    // ri < 0: any runway open for arrivals. cost: how long the way to the stand is (metres, with a
+    // charge for every runway it crosses).
+    bool planArrival(Flight& f, bool commit, const Flight* holder = nullptr, bool* noHold = nullptr, int ri = -1, float* cost = nullptr);
     bool planDeparture(Flight& f, bool commit);
     void buildTaxiOut(Flight& f);
-    void finishPath(Flight& f, float w);
+    // Rounds the corners (taxiTurnRadius), then works out the distances and the speed limits. sv: the
+    // speed of each piece as built (else 12 m/s). Afterwards f.pmap turns a point index of the path as
+    // built into one of the rounded path.
+    void finishPath(Flight& f, float w, const std::vector<float>* sv = nullptr);
     Vec2 pathPoint(const Flight& f, float s) const;
     void follow(Flight& f, float h, float vmax, float brake);
     void placeOnPath(Flight& f);
@@ -595,6 +733,9 @@ private:
     double openAt_ = -1e9;                // when the airport was opened (the first arrivals come 45 minutes later)
     bool gaSetup(Flight& f, const Stand& s);
 };
+
+// The radius an aircraft of that code letter turns on while taxiing (metres).
+float taxiTurnRadius(char code);
 
 // How well a stand suits a flight whose airline asks for class 'want' (smaller = better).
 float standScore(const Stand& s, int want);

@@ -9,6 +9,7 @@
 #include "aircraft3d.h"
 #include "render3d.h"
 #include "sim.h"
+#include "economy.h"
 #include "demo.h"
 #include "ui.h"
 #include "mobile.h"
@@ -250,6 +251,9 @@ int main(int argc, char** argv) {
         menu.setScene(s);
     };
     auto startDesign = [&]() {
+        sim.forget();   // a new, loaded or demo airport: its operations start from nothing
+        if (!shot) sim.bindSave(savePath);   // the cash is known in the editor (screenshots touch no save file)
+        cad.setSim(&sim);
         cad.open(&airport, savePath);
         session = true;
         state = State::Design;
@@ -287,8 +291,24 @@ int main(int argc, char** argv) {
             cad.debugView({(x0 + x1) * 0.5f, (float)y0 - 60}, z * 0.01f * U);
             cad.debugStandTool(n >= 0, cl, {(float)mx, (float)my});
         }
+        if (shotMode.rfind("cadjoin_", 0) == 0) {   // a taxi path meeting another one: cadjoin_<x0>_<y0>_<mx>_<my>_<join mode>_<px per m x100>
+            int x0 = 0, y0 = 0, mx = 0, my = 0, j = 0, z = 100;
+            sscanf(shotMode.c_str(), "cadjoin_%d_%d_%d_%d_%d_%d", &x0, &y0, &mx, &my, &j, &z);
+            cad.debugView({(x0 + mx) * 0.5f, (y0 + my) * 0.5f}, z * 0.01f * U);
+            cad.debugPathTool({(float)x0, (float)y0}, {(float)mx, (float)my}, j);
+        }
+        if (shotMode.rfind("cadtool_", 0) == 0) {   // a tool with one click made: cadtool_<Tool number>_<x0>_<y0>_<mx>_<my>_<px per m x100>[_noclick]
+            int t = 0, x0 = 0, y0 = 0, mx = 0, my = 0, z = 100;
+            sscanf(shotMode.c_str(), "cadtool_%d_%d_%d_%d_%d_%d", &t, &x0, &y0, &mx, &my, &z);
+            std::vector<Vec2> cl;
+            if (shotMode.find("_noclick") == std::string::npos) cl.push_back({(float)x0, (float)y0});
+            cad.debugView({(x0 + mx) * 0.5f, (y0 + my) * 0.5f}, z * 0.01f * U);
+            cad.debugTool(t, cl, {(float)mx, (float)my});
+            if (shotMode.find("_rules") != std::string::npos) cad.debugRulesSheet();
+        }
         if (shotMode.rfind("3d", 0) == 0) { view3d.open(&airport); state = State::View3D; }
         if (shotMode.rfind("sim", 0) == 0) {   // operations self-test: no save file is touched
+            sim.money = budgetAmount(BUDGET_STANDARD);   // the cash a standard new airport has left
             view3d.open(&airport, &sim, "");
             view3d.debugSim(shotMode);
             state = State::View3D;
@@ -298,6 +318,7 @@ int main(int argc, char** argv) {
         if (shotMode == "3dplane") view3d.debugView({100, 405}, 0.9f, 0.16f, 46);        // an aircraft, close
         if (shotMode == "3dcut") view3d.debugView({0, 560}, 0.5f, 0.75f, 95, 1);         // check-in hall, cut open
         if (shotMode == "3dgate") view3d.debugView({0, 458}, 0.4f, 0.6f, 42, 1);         // gate lounge, cut open
+        if (shotMode == "3dtower") view3d.debugView({-748, 418}, 2.2f, 0.18f, 150);       // the ATC tower
         if (shotMode == "3dterm") view3d.debugView({0, 620}, 3.4f, 0.22f, 150);          // landside facade
     }
 
@@ -307,6 +328,7 @@ int main(int argc, char** argv) {
         BeginDrawing();
         uiNewFrame();
         mobileFrame();
+        tui::newFrame();   // (after the touch layer: the big buttons see this frame's finger)
 #ifdef __ANDROID__
         {   // Android may close an app in the background without asking: save when it leaves the screen
             static bool wasFocused = true;
@@ -337,23 +359,34 @@ int main(int argc, char** argv) {
                 bool canLoad = std::filesystem::exists(savePath, ec) || std::filesystem::exists(savesDir + "/autosave.apt", ec);
                 switch (menu.frame(session, canLoad)) {
                     case MenuAction::Resume: state = State::Design; break;
-                    case MenuAction::New: airport = Airport(); startDesign(); break;
+                    case MenuAction::New:
+                        airport = Airport();
+                        startDesign();
+                        sim.newGame(budgetAmount(menu.budget), menu.budget == BUDGET_SANDBOX);
+                        break;
                     case MenuAction::Tutorial:
                         airport = Airport();
                         airport.name = "MY_FIRST_AIRPORT";
                         startDesign();
+                        sim.newGame(budgetAmount(BUDGET_STANDARD), false);
                         cad.startTutorial();
                         break;
                     case MenuAction::Tutorial2:
                         airport = Airport();
                         airport.name = "FULL_AIRPORT";
                         startDesign();
+                        sim.newGame(budgetAmount(BUDGET_STANDARD), false);
                         cad.startTutorial(2);
                         break;
                     case MenuAction::Load:
                         if (airport.load(savePath) || airport.load(savesDir + "/autosave.apt")) startDesign();
                         break;
-                    case MenuAction::Demo: airport = Airport::demo(); startDesign(); break;
+                    case MenuAction::Demo:   // a ready-made airport: built and paid for, the standard budget left
+                        airport = Airport::demo();
+                        startDesign();
+                        sim.newGame(budgetAmount(BUDGET_STANDARD), false);
+                        sim.paidValue = airportCost(airport).total();
+                        break;
                     case MenuAction::Quit: quit = true; break;
                     default: break;
                 }
@@ -367,6 +400,7 @@ int main(int argc, char** argv) {
                         state = State::Menu;
                         break;
                     case CadEditor::Result::View3D:
+                        if (cad.reloaded) { sim.forget(); sim.paidValue = -1; cad.reloaded = false; }   // a loaded airport counts as paid for
                         view3d.open(&airport, &sim, savePath);
                         if (cad.tutWants3D()) {   // tutorial 2 goes on in the 3D view: contracts until every stand is used
                             cad.endTutorial();

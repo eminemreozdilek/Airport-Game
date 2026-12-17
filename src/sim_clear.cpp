@@ -79,8 +79,10 @@ void Sim::overlaps(std::vector<GroundOverlap>& out, bool withVehicles) const {
                 if (t.kind == 0) {
                     const Flight& f = flights[t.idx];
                     std::string s = f.call + " (" + phaseName(f.ph);
+                    int si = standIndex(f.stand);
+                    if (si >= 0 && (f.ph == Phase::Parked || f.ph == Phase::PushWait)) s += " " + ap->stands[si].name;
                     if (!f.wait.empty()) s += ": " + f.wait;
-                    return s + ")";
+                    return s + TextFormat(") at %.0f,%.0f", f.pose.pos.x, f.pose.pos.y);
                 }
                 const SimVehicle& v = vehicles[t.idx];
                 static const char* kn[] = {"STAIR TRUCK", "BUS", "FUEL TRUCK", "BAGGAGE TRAIN", "TUG"};

@@ -35,8 +35,7 @@ public:
     bool tutorialOn() const { return tut >= 0; }
     int standsInUse() const;   // airline stands with flights in the day plan of the signed contracts
     int flightStands() const;  // airline stands with a flight today
-    bool frame();  // returns true when the user wants to go back to the design map
-    // Self-test screenshots: put the camera somewhere specific (cutFloorIdx >= 0 opens the cutaway).
+    bool frame();  // returns true when the user wants to go back to the design map    // Self-test screenshots: put the camera somewhere specific (cutFloorIdx >= 0 opens the cutaway).
     void debugView(Vec2 tgt, float yawRad, float pitchRad, float dist, int cutFloorIdx = -1);
     // Self-test: runs the operations forward until the named situation happens and looks at it.
     void debugSim(const std::string& what);
@@ -57,7 +56,7 @@ private:
     int selPax = -1;      // selected passenger (handle for Sim::paxInfo) ...
     unsigned selPaxSeed = 0;     // ... and the seed that tells whether it is still the same person
     bool follow = false;  // camera follows the selected flight or passenger
-    float scroll[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float scroll[12] = {};
     int ofSel = -1;       // COO schedule: the flight being changed
     std::string ofMsg;    // ... and what the last change did
     Vector2 pressAt = {0, 0};
@@ -70,12 +69,27 @@ private:
     void hrPage(Rectangle body, Vector2 mp, bool click);
     void fleetTab(Rectangle body, Vector2 mp);      // COO 6: buy and sell vehicles
     void aircraftTab(Rectangle body, Vector2 mp);   // COO 7: every aircraft type and what it needs
+    void runwaysTab(Rectangle body, Vector2 mp);    // COO 8: what each runway is used for, the tower
     void fuelTab(Rectangle body, Vector2 mp);       // CFO 3: the fuel depot
+    void cashTab(Rectangle body, Vector2 mp);       // CFO 4: cash flow and the forecast
+    void bankTab(Rectangle body, Vector2 mp);       // CFO 5: the fee levels and the bank
+    std::string bankMsg;
     int offerFilter = 0;  // contracts: 0 all, 1 can be signed, 2 signed, 3 cannot come
+    int offerCode = 0;    // ... by size: 0 all, 1 A-B, 2 C, 3 D-E, 4 F
+    int offerKind = -1;   // ... by airline business (CarrierKind), -1 all
+    int offerSort = 0;    // ... 0 by airline, 1 by income a visit, 2 by size
     int acFilter = 0;     // aircraft: 0 in service, 1 can come, 2 cannot come, 3 all
     std::string fleetMsg, fuelMsg;
     void flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam);
     void paxPanel(float W, float H, Vector2 mp, Camera3D cam);
+    // phones and tablets: a bar of big buttons at the top; the offices are drawn larger into a
+    // picture of their own (the lens) that one finger moves about
+    float topY = 0;              // where the panels may start (below the button row / the bar)
+    float lensX = 0, lensY = 0;  // the part of the office picture on the screen
+    RenderTexture2D lens{};
+    bool frameMain();
+    bool phoneBar(float W, float H);   // true = back to the design map
+    void phoneOffice(float W, float H, Vector2 mp, bool click);
     // tutorial (view3d_ui.cpp)
     int tut = -1, tutShown = -1;
     std::vector<TutStep> tutSteps();

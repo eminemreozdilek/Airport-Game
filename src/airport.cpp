@@ -1,7 +1,9 @@
 #include "airport.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 Zone zoneOf(EntType t) {
@@ -11,7 +13,8 @@ Zone zoneOf(EntType t) {
         case EntType::VehiclePark:
         case EntType::Stand: return Zone::Apron;
         case EntType::Terminal: return Zone::Terminal;
-        case EntType::FreeZone: return Zone::Free;
+        case EntType::FreeZone:
+        case EntType::Tower: return Zone::Free;
         default: return Zone::Runway;  // runways, taxiways, taxi paths
     }
 }
@@ -36,6 +39,7 @@ const char* typeName(EntType t) {
         case EntType::FreeZone: return "FREEZONE";
         case EntType::Road: return "SERVICE ROAD";
         case EntType::VehiclePark: return "VEHICLE PARK";
+        case EntType::Tower: return "ATC TOWER";
         default: return "NONE";
     }
 }
@@ -104,14 +108,16 @@ void Stand::corners(Vec2 out[4]) const {
     out[0] = pos - f + s; out[1] = pos + f + s; out[2] = pos + f - s; out[3] = pos - f - s;
 }
 
+// Round figures (5 m steps), each a little more than the biggest aircraft of the code needs.
 void standSizeForCode(char code, float& w, float& l) {
     switch (code) {
-        case 'A': w = 20; l = 18; break;
-        case 'B': w = 30; l = 28; break;
-        case 'D': w = 60; l = 64; break;   // a 767-400 is 61 m long
-        case 'E': w = 72; l = 80; break;   // a 777-9 is 77 m long
-        case 'F': w = 88; l = 82; break;
-        default: w = 42; l = 48; break;    // C: an A321 is 44.5 m long
+        // length: the longest type of the code + 10 m in front of its nose (5 m under 25 m long)
+        case 'A': w = 20; l = 25; break;
+        case 'B': w = 30; l = 35; break;
+        case 'D': w = 60; l = 75; break;   // a 767-400 is 61 m long
+        case 'E': w = 75; l = 90; break;   // a 777-9 is 77 m long
+        case 'F': w = 90; l = 90; break;   // an A380 spans 80 m (+7 m wingtip room); a 747-8 is 76 m long
+        default: w = 45; l = 55; break;    // C: an A321 is 44.5 m long
     }
 }
 
@@ -140,7 +146,7 @@ float TaxiPath::length() const {
 
 bool Airport::empty() const {
     return runways.empty() && taxiways.empty() && aprons.empty() && terminals.empty() &&
-           freezones.empty() && stands.empty() && paths.empty() && roads.empty() && vparks.empty();
+           freezones.empty() && stands.empty() && paths.empty() && roads.empty() && vparks.empty() && towers.empty();
 }
 
 std::vector<PolyArea>& Airport::polys(EntType t) {
@@ -149,6 +155,7 @@ std::vector<PolyArea>& Airport::polys(EntType t) {
         case EntType::Apron: return aprons;
         case EntType::Terminal: return terminals;
         case EntType::VehiclePark: return vparks;
+        case EntType::Tower: return towers;
         default: return freezones;
     }
 }
@@ -185,6 +192,7 @@ bool Airport::nameUsed(const std::string& n) const {
     for (auto& e : paths) if (e.name == n) return true;
     for (auto& e : roads) if (e.name == n) return true;
     for (auto& e : vparks) if (e.name == n) return true;
+    for (auto& e : towers) if (e.name == n) return true;
     return false;
 }
 
@@ -249,6 +257,31 @@ void Airport::resolve() {
         char buf[16];
         snprintf(buf, sizeof buf, "%02d/%02d", n, m);
         r.name = buf;
+    }
+    // Parallel runways with the same number: L, C and R as the pilot sees them on final, looking
+    // along the runway towards that number (the other end swaps L and R).
+    for (size_t i = 0; i < runways.size(); i++) {
+        int ni = atoi(runways[i].name.c_str()), lo = std::min(ni, ni > 18 ? ni - 18 : ni + 18);
+        if (runways[i].name.find_first_of("LCR") != std::string::npos) continue;
+        std::vector<size_t> grp;
+        for (size_t j = 0; j < runways.size(); j++) {
+            int nj = atoi(runways[j].name.c_str());
+            if (std::min(nj, nj > 18 ? nj - 18 : nj + 18) == lo) grp.push_back(j);
+        }
+        if (grp.size() < 2 || grp.size() > 3) continue;
+        Vec2 D = dirOfHeading(lo * 10.0f), left = perp(D);
+        std::sort(grp.begin(), grp.end(), [&](size_t a, size_t b) {
+            return dot((runways[a].a + runways[a].b) * 0.5f, left) > dot((runways[b].a + runways[b].b) * 0.5f, left);
+        });
+        const char* sfx = grp.size() == 2 ? "LR" : "LCR";
+        for (size_t k = 0; k < grp.size(); k++) {
+            Runway& r = runways[grp[k]];
+            char lo1 = sfx[k], hi1 = lo1 == 'L' ? 'R' : lo1 == 'R' ? 'L' : 'C';
+            int a = atoi(r.name.c_str()), b = atoi(r.name.c_str() + r.name.find('/') + 1);
+            char buf[16];
+            snprintf(buf, sizeof buf, "%02d%c/%02d%c", a, a == lo ? lo1 : hi1, b, b == lo ? lo1 : hi1);
+            r.name = buf;
+        }
     }
     // Two kinds of gate: a gate on the ground floor is a ground gate (bus or walk), a jetway gate
     // belongs upstairs. Old files had walk-out gates downstairs: they become ground gates.
@@ -336,6 +369,7 @@ void Airport::erase(EntType t, int id) {
         case EntType::Taxiway:
         case EntType::Terminal:
         case EntType::VehiclePark:
+        case EntType::Tower:
         case EntType::FreeZone: eraseId(polys(t), id); break;
         default: break;
     }
@@ -350,7 +384,7 @@ bool Airport::bounds(Vec2& mn, Vec2& mx) const {
         mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y);
     };
     for (auto& r : runways) { Vec2 c[4]; r.corners(c); for (auto& p : c) add(p); }
-    for (auto t : {EntType::Taxiway, EntType::Apron, EntType::Terminal, EntType::FreeZone, EntType::VehiclePark})
+    for (auto t : {EntType::Taxiway, EntType::Apron, EntType::Terminal, EntType::FreeZone, EntType::VehiclePark, EntType::Tower})
         for (auto& a : polys(t)) for (auto& p : a.pts) add(p);
     for (auto& s : stands) { Vec2 c[4]; s.corners(c); for (auto& p : c) add(p); }
     for (auto& p : paths) for (auto& q : p.pts) add(q);
@@ -385,6 +419,7 @@ bool Airport::save(const std::string& path) const {
     wp("APRON", aprons);
     wp("TERMINAL", terminals);
     wp("FREEZONE", freezones);
+    wp("TOWER", towers);
     for (auto& p : vparks) {
         f << "VPARK " << p.id << ' ' << san(p.name) << ' ' << p.kind << ' ' << p.pts.size();
         for (auto& q : p.pts) f << ' ' << q.x << ' ' << q.y;
@@ -411,7 +446,7 @@ bool Airport::save(const std::string& path) const {
             }
             for (auto& it : fl.items)
                 f << "TITEM " << t.id << ' ' << fi << ' ' << it.id << ' ' << (int)it.type << ' ' << san(it.name) << ' '
-                  << it.pos.x << ' ' << it.pos.y << ' ' << deg(it.rot) << ' ' << it.staff << ' ' << it.airline << "\n";
+                  << it.pos.x << ' ' << it.pos.y << ' ' << deg(it.rot) << ' ' << it.staff << ' ' << it.airline << ' ' << it.len << "\n";
         }
     }
     for (auto& s : stands)
@@ -442,7 +477,7 @@ bool Airport::load(const std::string& path) {
         else if (tag == "RUNWAY") {
             Runway r;
             if (in >> r.id >> r.a.x >> r.a.y >> r.b.x >> r.b.y >> r.width) a.runways.push_back(r);
-        } else if (tag == "TAXIWAY" || tag == "APRON" || tag == "TERMINAL" || tag == "FREEZONE") {
+        } else if (tag == "TAXIWAY" || tag == "APRON" || tag == "TERMINAL" || tag == "FREEZONE" || tag == "TOWER") {
             PolyArea p;
             size_t n = 0;
             if (!(in >> p.id >> p.name >> p.height >> n) || n > 100000) continue;
@@ -451,7 +486,7 @@ bool Airport::load(const std::string& path) {
             for (auto& q : p.pts) if (!(in >> q.x >> q.y)) ok = false;
             if (!ok || n < 3) continue;
             EntType t = tag == "TAXIWAY" ? EntType::Taxiway : tag == "APRON" ? EntType::Apron
-                      : tag == "TERMINAL" ? EntType::Terminal : EntType::FreeZone;
+                      : tag == "TERMINAL" ? EntType::Terminal : tag == "TOWER" ? EntType::Tower : EntType::FreeZone;
             a.polys(t).push_back(p);
         } else if (tag == "STAND") {
             Stand s;
@@ -513,6 +548,8 @@ bool Airport::load(const std::string& path) {
                 it.rot = rad(rd);
                 int st = 1, al = -1;
                 if (in >> st >> al) { it.staff = st == 2 ? 2 : 1; it.airline = al; }  // newer files
+                float ln = 0;
+                if (in >> ln && ln >= 0 && ln <= 1000) it.len = ln;   // newer still: a moving walkway's length
                 fl.items.push_back(it);
             } else {
                 int id = 0, ty = 0;
@@ -556,7 +593,7 @@ bool Airport::load(const std::string& path) {
     // Never hand out an id that is already in use, whatever the file said.
     int maxId = 0;
     for (auto& e : a.runways) maxId = std::max(maxId, e.id);
-    for (auto t : {EntType::Taxiway, EntType::Apron, EntType::Terminal, EntType::FreeZone, EntType::VehiclePark})
+    for (auto t : {EntType::Taxiway, EntType::Apron, EntType::Terminal, EntType::FreeZone, EntType::VehiclePark, EntType::Tower})
         for (auto& e : a.polys(t)) maxId = std::max(maxId, e.id);
     for (auto& e : a.stands) maxId = std::max(maxId, e.id);
     for (auto& e : a.paths) maxId = std::max(maxId, e.id);
@@ -791,7 +828,8 @@ Airport Airport::demo() {
         s.pos = {x, 413};
         s.rot = kPi / 2;
         s.code = 'C';
-        standSizeForCode('C', s.width, s.length);
+        s.width = 45;   // the demo's stands: 50 m long, room for an A321 and 5 m in front of it
+        s.length = 50;
         if (n % 3 != 0) {  // two out of three stands get a jetway, the rest use stair cars and a gate downstairs
             s.boarding = Boarding::Jetway;
             s.gateId = jetGate[n];
@@ -809,7 +847,7 @@ Airport Airport::demo() {
         s.pos = {-530, 290};
         s.rot = kPi;
         s.code = 'C';
-        standSizeForCode('C', s.width, s.length);
+        s.width = 45; s.length = 50;   // the demo's own sizes (older than the standard ones)
         s.boarding = Boarding::Bus;
         s.gateId = busGate;
         ap.stands.push_back(s);
@@ -825,7 +863,7 @@ Airport Airport::demo() {
         s.pos = {760.0f + 70.0f * k, 270};
         s.rot = kPi / 2;
         s.code = 'C';
-        standSizeForCode('C', s.width, s.length);
+        s.width = 45; s.length = 50;   // the demo's own sizes (older than the standard ones)
         s.boarding = Boarding::Bus;
         s.gateId = k == 0 ? busGate : busGate2;
         ap.stands.push_back(s);
@@ -840,7 +878,7 @@ Airport Airport::demo() {
         s.pos = {-530, 250.0f - k * 32.0f};
         s.rot = kPi;
         s.code = 'B';
-        standSizeForCode('B', s.width, s.length);
+        s.width = 30; s.length = 30;
         s.boarding = Boarding::Walk;
         s.use = 1;
         ap.stands.push_back(s);
@@ -867,6 +905,7 @@ Airport Airport::demo() {
     vpark("FD1", VP_DEPOT, rect(500, 220, 560, 268));   // the fuel depot: the trucks fill up at its loading bay
     vpark("VP3", VP_GSE, rect(968, 205, 1026, 247));    // vehicles for the remote apron
     vpark("VP4", VP_GSE, rect(960, 256, 1000, 304));    // against the remote apron: they drive straight out onto it
+    poly(EntType::Tower, "TWR", rect(-765, 400, -730, 435), 45);   // the controllers' eyes 45 m up: every runway end in sight
     ap.normalizeJoins();
     return ap;
 }
@@ -1040,6 +1079,7 @@ const ItemDef kItems[] = {
     {"STORAGE ROOM", "STOR", 6, 5, IC_STAFF, 'r', 140, 130, 120},
     {"DOOR", "DR", 2, 0.6f, IC_ACCESS, 'D', 205, 210, 220},
     {"ONE-WAY EXIT", "EXIT", 3, 0.8f, IC_SECURITY, 'D', 90, 220, 120},
+    {"AIRSIDE CONNECTOR", "CONN", 8, 6, IC_ACCESS, 'l', 230, 140, 60},
 };
 static_assert(sizeof(kItems) / sizeof(kItems[0]) == (size_t)ItemType::Count, "kItems must match ItemType");
 const ItemDef& itemDef(ItemType t) {
@@ -1063,9 +1103,19 @@ void itemRGB(ItemType t, unsigned char& r, unsigned char& g, unsigned char& b) {
     r = d.r; g = d.g; b = d.b;
 }
 
+float connectorSecs(float m) {
+    if (m <= kConnectorTunnel) return m / (1.3f + kWalkwaySpeed) + 15.0f;   // through the tunnel on the walkways
+    return 90.0f + m / 12.0f;   // a minute's wait on average, the doors, then the train at 12 m/s
+}
+
+void itemSize(const TermItem& it, float& w, float& d) {
+    itemSize(it.type, w, d);
+    if (it.type == ItemType::MovingWalk && it.len > 0) d = it.len;
+}
+
 void TermItem::corners(Vec2 out[4]) const {
     float w, d;
-    itemSize(type, w, d);
+    itemSize(*this, w, d);
     Vec2 f = Vec2{std::cos(rot), std::sin(rot)} * (d * 0.5f);
     Vec2 s = Vec2{-std::sin(rot), std::cos(rot)} * (w * 0.5f);
     out[0] = pos - f + s; out[1] = pos + f + s; out[2] = pos + f - s; out[3] = pos - f - s;
@@ -1087,12 +1137,11 @@ const char* bridgeUseName(int u) {
 }
 
 char standCodeForSize(float width, float length) {
+    // the code letter goes by wingspan, so by the width: the biggest code whose widest aircraft fits
+    // (its largest wingspan, 15 / 24 / 36 / 52 / 65 / 80 m, plus the wingtip room of the code)
+    static const float need[6] = {18, 27, 40.5f, 59, 72, 87};
     char best = 'A';
-    for (char c = 'A'; c <= 'F'; c++) {
-        float w, l;
-        standSizeForCode(c, w, l);
-        if (w <= width + 0.01f) best = c;   // the code letter goes by wingspan, so by the width
-    }
+    for (int i = 0; i < 6; i++) if (need[i] <= width + 0.01f) best = (char)('A' + i);
     (void)length;   // whether a type also fits the length is asked of the type (aircraftFitsStand)
     return best;
 }
@@ -1261,6 +1310,7 @@ std::string itemProblem(const PolyArea& term, const Floor& f, const TermItem& it
             break;
         }
         case ItemType::GateDesk:
+        case ItemType::Connector:
             if (z == PaxZone::Free) return "MUST BE IN SECURED OR INTL ZONE";
             break;
         case ItemType::BusGate:
@@ -1492,6 +1542,10 @@ int placeItem(Airport& ap, PolyArea& t, int fi, ItemType type, Vec2 at, float ro
     it.pos = ipos;
     it.rot = irot;
     it.name = freeItemName(t, fi, type);
+    if (type == ItemType::MovingWalk) {
+        it.staff = 2;   // a belt each way
+        note("Moving walkway " + it.name + ": two belts, one each way; people walk on it half again as fast. Select it to set its LENGTH or make it one way.");
+    }
     t.floors[fi].items.push_back(it);
     if (isFloorLink(type)) {
         // a stair, escalator or lift has an end on two floors: the other one comes with it
@@ -1633,6 +1687,274 @@ std::string linkStandToGate(Airport& ap, PolyArea& t, int fi, int gid, int sid, 
     return b;
 }
 
+std::string autoGates(Airport& ap, PolyArea& t, int* linkedOut, int* renamedOut) {
+    int linked = 0, renamed = 0;
+    std::string firstWhy;
+    auto linkedTo = [&](int gid) {
+        for (auto& s : ap.stands) if (s.gateId == gid || s.gate2Id == gid) return true;
+        return false;
+    };
+    // the stand's jetway gate on floor fi of this terminal, if any
+    auto gateOnFloor = [&](const Stand& s, int fi) {
+        for (int gid : {s.gateId, s.gate2Id}) {
+            const PolyArea* gt = nullptr;
+            int gf = -1;
+            const TermItem* g = s.boarding == Boarding::Jetway ? ap.findGate(gid, &gt, &gf) : nullptr;
+            if (g && gt == &t && gf == fi) return true;
+        }
+        return false;
+    };
+    // 1. every free gate with every stand its bridge reaches, the closest pairs first
+    struct Pair { float score; int fi, gid, sid; };
+    std::vector<Pair> pairs;
+    for (int fi = 1; fi <= kJetwayMaxFloor && fi < (int)t.floors.size(); fi++)
+        for (auto& g : t.floors[fi].items) {
+            if (g.type != ItemType::Gate || linkedTo(g.id)) continue;
+            Vec2 out = {cosf(g.rot), sinf(g.rot)};
+            for (auto& s : ap.stands) {
+                if (s.use != 0 || standTerminalGap(s, t) > kJetwayMaxGap) continue;
+                Vec2 c[4];
+                s.corners(c);
+                // the nose edge: the two corners farthest along the stand's nose
+                std::sort(c, c + 4, [&](Vec2 a, Vec2 b) { return dot(a - s.pos, s.nose()) > dot(b - s.pos, s.nose()); });
+                float edge = distPointSeg(g.pos, c[0], c[1]);
+                if (edge > 15 || dot(s.front() - g.pos, out) < -5) continue;   // too far, or behind the gate
+                pairs.push_back({edge + 0.1f * dist(g.pos, s.front()), fi, g.id, s.id});
+            }
+        }
+    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.score < b.score; });
+    std::vector<int> used;
+    for (auto& p : pairs) {
+        if (std::find(used.begin(), used.end(), p.gid) != used.end()) continue;
+        const Stand* s = ap.findStand(p.sid);
+        if (!s || gateOnFloor(*s, p.fi) || (s->gate2Id >= 0 && s->boarding == Boarding::Jetway)) continue;
+        bool ch = false;
+        std::string why = linkStandToGate(ap, t, p.fi, p.gid, p.sid, &ch);
+        if (ch) { linked++; used.push_back(p.gid); }
+        else if (firstWhy.empty()) firstWhy = why;
+    }
+    // 2. every jetway gate takes its stand's name (worked out first, then set: two gates may swap names)
+    std::vector<std::pair<int, std::string>> want;
+    for (auto& s : ap.stands) {
+        if (s.boarding != Boarding::Jetway) continue;
+        const PolyArea* gt = nullptr;
+        if (!ap.findGate(s.gateId, &gt) || gt != &t) continue;
+        if (s.gate2Id < 0 || !ap.findGate(s.gate2Id)) { want.push_back({s.gateId, s.name}); continue; }
+        const TermItem* first = s.bridgeUse == BU_DOM_INTL ? ap.gateOfStand(s, nullptr, nullptr, false, 0) : ap.gateOfStand(s, nullptr, nullptr, false);
+        int mainId = first ? first->id : s.gateId, other = mainId == s.gateId ? s.gate2Id : s.gateId;
+        want.push_back({mainId, s.name});
+        want.push_back({other, s.name + (s.bridgeUse == BU_DOM_INTL ? "I" : "A")});
+    }
+    std::map<int, std::string> before;
+    for (auto& f : t.floors)
+        for (auto& it : f.items)
+            for (auto& w : want)
+                if (it.id == w.first && it.name != w.second) { before[it.id] = it.name; it.name = "" + std::to_string(it.id); }
+    for (auto& w : want) {
+        if (!before.count(w.first)) continue;
+        std::string n = w.second;
+        for (int k = 2;; k++) {   // gate names are unique in the terminal
+            bool clash = false;
+            for (auto& f2 : t.floors) for (auto& o : f2.items) if (o.id != w.first && isGate(o.type) && o.name == n) clash = true;
+            if (!clash) break;
+            n = w.second + "-" + std::to_string(k);
+        }
+        for (auto& f : t.floors)
+            for (auto& it : f.items)
+                if (it.id == w.first) { it.name = n; if (n != before[w.first]) renamed++; }
+    }
+    ap.resolve();
+    if (linkedOut) *linkedOut = linked;
+    if (renamedOut) *renamedOut = renamed;
+    int free = 0;
+    for (int fi = 1; fi <= kJetwayMaxFloor && fi < (int)t.floors.size(); fi++)
+        for (auto& g : t.floors[fi].items) if (g.type == ItemType::Gate && !linkedTo(g.id)) free++;
+    char b[300];
+    snprintf(b, sizeof b, "AUTOGATES: %d jetway gate(s) linked to the stand in front, %d gate(s) renamed after their stand.", linked, renamed);
+    std::string r = b;
+    if (free) r += " " + std::to_string(free) + " gate(s) have no stand within reach.";
+    if (!firstWhy.empty()) r += " " + firstWhy;
+    return r;
+}
+
+// ---------------------------------------------------------------- the standard gate
+
+namespace {
+// Two objects' footprints overlap (separating axes of the two rectangles).
+bool footprintsOverlap(const TermItem& a, const TermItem& b, float margin) {
+    Vec2 ca[4], cb[4];
+    a.corners(ca);
+    b.corners(cb);
+    for (const Vec2* c : {ca, cb})
+        for (int k = 0; k < 2; k++) {
+            Vec2 ax = normalize(c[k + 1] - c[k]);
+            float a0 = 1e9f, a1 = -1e9f, b0 = 1e9f, b1 = -1e9f;
+            for (int i = 0; i < 4; i++) {
+                a0 = std::min(a0, dot(ca[i], ax)); a1 = std::max(a1, dot(ca[i], ax));
+                b0 = std::min(b0, dot(cb[i], ax)); b1 = std::max(b1, dot(cb[i], ax));
+            }
+            if (a1 + margin <= b0 || b1 + margin <= a0) return false;
+        }
+    return true;
+}
+// The desks that serve gate g (termnav.cpp: a gate desk serves the nearest gate on its floor
+// within 25 m).
+bool deskOfGate(const Floor& f, const TermItem& desk, const TermItem& g) {
+    if (desk.type != ItemType::GateDesk) return false;
+    const TermItem* best = nullptr;
+    float bd = 25.0f;
+    for (auto& o : f.items)
+        if (isGate(o.type) && dist(o.pos, desk.pos) < bd) { bd = dist(o.pos, desk.pos); best = &o; }
+    return best && best->id == g.id;
+}
+}  // namespace
+
+int gateKitDesks(char code) { return code >= 'F' ? 3 : code >= 'D' ? 2 : 1; }
+
+std::string gateKit(Airport& ap, PolyArea& t, int fi, int gid, int* desksOut) {
+    if (desksOut) *desksOut = 0;
+    if (fi < 0 || fi >= (int)t.floors.size()) return "No such floor.";
+    Floor& F = t.floors[fi];
+    const TermItem* gp = nullptr;
+    for (auto& it : F.items) if (it.id == gid && isGate(it.type)) gp = &it;
+    if (!gp) return "Select a gate on this floor first (or type GATEKITS for every gate of the floor).";
+    const TermItem g = *gp;
+    // the biggest aircraft it boards: the stands linked to it
+    char code = 0;
+    std::string stands;
+    for (auto& s : ap.stands)
+        if (s.gateId == gid || s.gate2Id == gid) {
+            code = std::max(code, standCodeForSize(s.width, s.length));
+            stands += (stands.empty() ? "" : ", ") + s.name;
+        }
+    char sized = code ? code : 'C';
+    int want = gateKitDesks(sized);
+    Vec2 out = {cosf(g.rot), sinf(g.rot)}, in = out * -1.0f, along = perp(out);
+    // the gate's old desks and their drawn lines go
+    std::vector<Vec2> oldDesks;
+    for (auto& it : F.items) if (deskOfGate(F, it, g)) oldDesks.push_back(it.pos);
+    F.items.erase(std::remove_if(F.items.begin(), F.items.end(), [&](const TermItem& it) { return deskOfGate(F, it, g); }), F.items.end());
+    F.walls.erase(std::remove_if(F.walls.begin(), F.walls.end(), [&](const TermWall& w) {
+        if (w.kind != WK_QUEUE || w.pts.empty()) return false;
+        for (Vec2 p : oldDesks) if (dist(w.pts[0], p) < 4.0f) return true;
+        return false;
+    }), F.walls.end());
+    // does a line from a to b stay inside and clear of the walls and of the other objects?
+    auto lineClear = [&](Vec2 a, Vec2 b) {
+        if (!pointInPoly(a, t.pts) || !pointInPoly(b, t.pts)) return false;
+        for (auto& w : F.walls)
+            for (size_t k = 0; k + 1 < w.pts.size(); k++)
+                if (segSegDist(a, b, w.pts[k], w.pts[k + 1]) < 0.9f) return false;
+        for (auto& o : F.items) {
+            if (o.type == ItemType::GateDesk) continue;
+            Vec2 c[4];
+            o.corners(c);
+            for (int k = 0; k < 4; k++) if (segSegDist(a, b, c[k], c[(k + 1) % 4]) < 0.6f) return false;
+            if (pointInPoly(a, std::vector<Vec2>(c, c + 4))) return false;
+        }
+        return true;
+    };
+    auto fits = [&](const TermItem& it) {
+        if (!itemProblem(t, F, it).empty()) return false;
+        Vec2 c[4];
+        it.corners(c);
+        for (auto& p : c) if (!pointInPoly(p, t.pts)) return false;
+        for (int k = 0; k < 4; k++)
+            for (auto& w : F.walls)
+                for (size_t j = 0; j + 1 < w.pts.size(); j++)
+                    if (segSegDist(c[k], c[(k + 1) % 4], w.pts[j], w.pts[j + 1]) < 0.5f) return false;
+        for (auto& o : F.items) if (o.id != it.id && footprintsOverlap(it, o, 0.6f)) return false;
+        return true;
+    };
+    float dw, dd;
+    itemSize(ItemType::GateDesk, dw, dd);
+    int placed = 0, lines = 0;
+    // desks beside the door, one on each side in turn, every 6 m further out
+    for (int slot = 0; slot < 8 && placed < want; slot++) {
+        float off = (slot % 2 == 0 ? 1.0f : -1.0f) * (5.0f + 6.0f * (float)(slot / 2));
+        TermItem dk;
+        dk.id = ap.newId();
+        dk.type = ItemType::GateDesk;
+        dk.pos = g.pos + in * 4.5f + along * off;
+        dk.rot = atan2f(in.y, in.x);
+        dk.staff = 2;
+        if (!fits(dk)) continue;
+        dk.name = freeItemName(t, fi, ItemType::GateDesk);
+        F.items.push_back(dk);
+        placed++;
+        // a line for each agent, straight into the hall: 12 m, shorter where something stands in the way
+        for (float v : {-1.0f, 1.0f}) {
+            Vec2 head = dk.at(dd * 0.5f + 0.5f, v);
+            float len = 12;
+            while (len >= 4 && !lineClear(head + in * 0.3f, head + in * len)) len -= 1;
+            if (len < 4) continue;
+            TermWall q;
+            q.id = ap.newId();
+            q.kind = WK_QUEUE;
+            q.pts = {head, head + in * len};
+            F.walls.push_back(q);
+            lines++;
+        }
+    }
+    // seats for the waiting passengers: a seating area (about 120 seats) per desk, further into
+    // the hall beside the lines
+    int seats = 0;
+    // seating that is there already: the kit's own (named after the gate: B11-S1) and any other
+    // within 20 m of the door (a seat row is about a sixth of an area)
+    float have = 0;
+    std::string tag = g.name + "-S";
+    for (auto& o : F.items) {
+        bool own = o.name.compare(0, tag.size(), tag) == 0;
+        if (!own && dist(o.pos, g.pos) > 20) continue;
+        if (o.type == ItemType::SeatBlock) have += 1;
+        else if (o.type == ItemType::Seats || o.type == ItemType::Sofa) have += 0.16f;
+    }
+    int seatWant = want - (int)(have + 0.3f);
+    for (int slot = 0; slot < 10 && seats < seatWant; slot++) {
+        float off = (slot % 2 == 0 ? 1.0f : -1.0f) * (7.0f + 11.0f * (float)(slot / 2));
+        TermItem sb;
+        sb.id = ap.newId();
+        sb.type = ItemType::SeatBlock;
+        sb.pos = g.pos + in * 18.0f + along * off;
+        sb.rot = atan2f(along.y, along.x);
+        if (!fits(sb)) continue;
+        for (int k = 1;; k++) {
+            sb.name = tag + std::to_string(k);
+            bool used = false;
+            for (auto& o : F.items) if (o.name == sb.name) used = true;
+            if (!used) break;
+        }
+        F.items.push_back(sb);
+        seats++;
+    }
+    ap.resolve();
+    if (desksOut) *desksOut = placed;
+    char b[320];
+    snprintf(b, sizeof b, "GATE KIT %s: %d gate desk(s) with two agents each, %d queue line(s), %d seating area(s) - sized for code %c%s%s.",
+             g.name.c_str(), placed, lines, seats, sized, stands.empty() ? " (no stand linked: a code C gate)" : " (stand ", stands.empty() ? "" : (stands + ")").c_str());
+    std::string r = b;
+    if (placed < want) r += " " + std::to_string(want - placed) + " desk(s) found no free place beside the door: make room and run it again.";
+    return r;
+}
+
+std::string gateKits(Airport& ap, PolyArea& t, int fi, int* gatesOut) {
+    std::vector<int> ids;
+    if (fi >= 0 && fi < (int)t.floors.size())
+        for (auto& it : t.floors[fi].items) if (isGate(it.type)) ids.push_back(it.id);
+    int desks = 0;
+    std::string first;
+    for (int id : ids) {
+        int d = 0;
+        std::string r = gateKit(ap, t, fi, id, &d);
+        desks += d;
+        if (first.empty() && r.find("found no free place") != std::string::npos) first = r;
+    }
+    if (gatesOut) *gatesOut = (int)ids.size();
+    char b[160];
+    snprintf(b, sizeof b, "GATE KITS: %d gate(s) on this floor got the standard desks, lines and seats (%d desks in all).", (int)ids.size(), desks);
+    return b + (first.empty() ? std::string() : " " + first);
+}
+
 void shiftTerminalContents(PolyArea& term, Vec2 d) {
     for (auto& f : term.floors) {
         for (auto& z : f.zones) for (auto& p : z.pts) p += d;
@@ -1767,4 +2089,59 @@ int Airport::standsOfGate(int gateId, std::string* names) const {
         n++;
     }
     return n;
+}
+
+// ---------------------------------------------------------------- ATC tower
+
+std::string towerSight(const Airport& ap, Vec2 eye, float eyeH, Vec2 target, int selfId) {
+    float d = dist(eye, target);
+    if (d > kTowerMaxRange) {
+        char b[48];
+        snprintf(b, sizeof b, "TOO FAR (%.1f KM)", d / 1000.0f);
+        return b;
+    }
+    const float targetH = 2.0f;   // the controllers must see the runway surface, not just a tail fin
+    // Where the line of sight first enters a building it is at its highest over it.
+    auto blocks = [&](const PolyArea& b, float bh) {
+        if (b.pts.size() < 3 || pointInPoly(eye, b.pts)) return false;   // standing on it: it hides nothing
+        float s0 = 2.0f;
+        if (pointInPoly(target, b.pts)) s0 = 1.0f;
+        size_t n = b.pts.size();
+        Vec2 e = target - eye;
+        for (size_t i = 0; i < n; i++) {
+            Vec2 p = b.pts[i], q = b.pts[(i + 1) % n], f = q - p;
+            float den = cross(e, f);
+            if (fabsf(den) < 1e-6f) continue;
+            float s = cross(p - eye, f) / den, u = cross(p - eye, e) / den;
+            if (s >= 0 && s <= 1 && u >= 0 && u <= 1) s0 = std::min(s0, s);
+        }
+        if (s0 > 1.0f) return false;
+        return eyeH + (targetH - eyeH) * s0 < bh;
+    };
+    for (auto& t : ap.terminals) if (blocks(t, t.height)) return "BEHIND " + t.name;
+    for (auto& t : ap.towers) if (t.id != selfId && blocks(t, 12.0f)) return "BEHIND " + t.name;
+    return "";
+}
+
+std::vector<std::string> towerProblems(const Airport& ap) {
+    std::vector<std::string> out;
+    if (ap.runways.empty()) return out;
+    if (ap.towers.empty()) { out.push_back("NO ATC TOWER: NOBODY CAN CLEAR THE AIRCRAFT"); return out; }
+    for (auto& r : ap.runways) {
+        size_t sl = r.name.find('/');
+        std::string endName[2] = {sl == std::string::npos ? r.name : r.name.substr(0, sl),
+                                  sl == std::string::npos ? r.name : r.name.substr(sl + 1)};
+        Vec2 ends[2] = {r.a, r.b};
+        for (int k = 0; k < 2; k++) {
+            std::string why;
+            bool seen = false;
+            for (auto& t : ap.towers) {
+                std::string w = towerSight(ap, polyCentroid(t.pts), t.height, ends[k], t.id);
+                if (w.empty()) { seen = true; break; }
+                if (why.empty()) why = w;
+            }
+            if (!seen) out.push_back("TOWER CANNOT SEE RUNWAY END " + endName[k] + ": " + why);
+        }
+    }
+    return out;
 }

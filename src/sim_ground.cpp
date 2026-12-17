@@ -347,41 +347,82 @@ double offerSlotMinute(const Offer& o, int offerIdx, int k) {
 
 // ---------------------------------------------------------------- general aviation
 
+// The private aircraft that visit: turboprops and small business jets most, the bigger business
+// jets (built on regional jets) less, and now and then an airliner fitted out as a private jet -
+// each only where its GA stand is big enough. weight = how often, against the others that fit.
+namespace {
+struct GaType { const char* id; const char* name; float weight; };
+const GaType kGaFleet[] = {
+    {"BE20", "KING AIR", 30}, {"C25B", "CITATION", 30}, {"B190", "BEECH 1900", 10}, {"DHC6", "TWIN OTTER", 8},
+    {"LET410", "L-410", 5}, {"EMB110", "BANDEIRANTE", 5}, {"E135", "LEGACY (ERJ 135)", 9}, {"CRJ2", "CHALLENGER 850 (CRJ)", 6},
+    {"A319", "ACJ319 (A319)", 3}, {"B737", "BBJ (737-700)", 3},
+};
+}  // namespace
+
 bool Sim::gaSetup(Flight& f, const Stand& s) {
-    static const char* types[] = {"BE20", "C25B", "DHC6", "LET410"};
-    int start = (int)(rnd() % 4);
-    f.ac = nullptr;
-    for (int k = 0; k < 4 && !f.ac; k++) {
-        const AircraftInfo* ac = aircraftById(types[(start + k) % 4]);
-        if (ac && standFits(s, ac, nullptr)) f.ac = ac;
+    float sum = 0;
+    const int n = (int)(sizeof kGaFleet / sizeof kGaFleet[0]);
+    std::vector<const AircraftInfo*> fit(n, nullptr);
+    for (int k = 0; k < n; k++) {
+        const AircraftInfo* ac = aircraftById(kGaFleet[k].id);
+        if (ac && standFits(s, ac, nullptr)) { fit[k] = ac; sum += kGaFleet[k].weight; }
     }
-    if (!f.ac) return false;
+    f.ac = nullptr;
+    if (sum <= 0) return false;
+    float r = frand() * sum;
+    for (int k = 0; k < n && !f.ac; k++) {
+        if (!fit[k]) continue;
+        r -= kGaFleet[k].weight;
+        if (r <= 0) f.ac = fit[k];
+    }
+    if (!f.ac) for (int k = n - 1; k >= 0 && !f.ac; k--) f.ac = fit[k];
     f.airline = -1;
     f.offer = -1;
-    f.livery = (int)(rnd() % 8);
+    f.livery = (int)(rnd() % 48);
     char b[16];
     snprintf(b, sizeof b, "TC-%c%c%c", 'A' + (int)(rnd() % 26), 'A' + (int)(rnd() % 26), 'A' + (int)(rnd() % 26));
     f.call = b;
     return true;
 }
 
-// Private aircraft call in on their own; they come when a general-aviation stand is free.
+// Private aircraft call in on their own, at the rate gaDemand() gives for the hour of the day,
+// when a general-aviation stand is free. A short visit is an hour or so; a business trip keeps the
+// aircraft half a day.
 void Sim::spawnGA() {
+    std::vector<int> free;
+    double perStand = 0;
+    int gaStands = 0;
     for (size_t si = 0; si < ap->stands.size(); si++) {
         const Stand& s = ap->stands[si];
         if (s.use != 1 || standNode[si] < 0) continue;
+        gaStands++;
         bool taken = false;
-        for (auto& g : flights) if (g.stand == s.id && g.ph < Phase::Pushback) taken = true;
-        if (taken || frand() > 0.45f) continue;
+        for (auto& g : flights) if (g.stand == s.id && g.ph < Phase::Pushback && g.ph != Phase::Cancelled) taken = true;
+        if (!taken) free.push_back((int)si);
+    }
+    if (free.empty() || gaStands == 0) return;
+    perStand = gaDemand() / gaStands;
+    // how many come in an hour of the day, against the average hour: business travellers early and
+    // late, little at night
+    static const double k[24] = {0.1, 0.05, 0.05, 0.05, 0.1, 0.4, 1.2, 2.0, 2.2, 1.8, 1.4, 1.2,
+                                 1.1, 1.2, 1.3, 1.5, 1.8, 2.0, 1.7, 1.2, 0.8, 0.5, 0.3, 0.15};
+    int hour = (int)fmod(now / 3600.0 + 0.2, 24.0);   // arrivals come about ten minutes after the call
+    double pr = perStand * k[hour] / 24.0 * (120.0 / 3600.0);   // this check comes every two minutes
+    for (int si : free) {
+        if (frand() >= pr) continue;
+        const Stand& s = ap->stands[si];
         Flight f;
         if (!gaSetup(f, s)) continue;
         f.id = nextFlight++;
         f.stand = s.id;
         f.sta = now + 460 + frand() * 240;
-        f.sdt = f.sta + 1500 + frand() * 3000;
+        float u = frand();
+        double stay = u < 0.45f ? 1800 + frand() * 3600 : u < 0.85f ? 3 * 3600 + frand() * 3 * 3600 : 8 * 3600 + frand() * 6 * 3600;
+        f.sdt = f.sta + stay;
+        f.sta0 = f.sta;
+        f.sdt0 = f.sdt;
         flightNumbers(f);
         flights.push_back(f);
-        return;
     }
 }
 
@@ -410,9 +451,17 @@ void Sim::buildVehicles() {
             break;
         }
     }
-    // the depots start half full, a present from the supplier
-    if (!fuelInit && !depots_.empty()) { fuelInit = true; fuelStock = fuelCapacity() * 0.5; }
-    fuelStock = std::min(fuelStock, fuelCapacity());
+    // a new depot is filled half full on the first day, and that fuel is paid for like any other
+    if (!fuelInit && !depots_.empty()) {
+        fuelInit = true;
+        fuelStock = fuelCapacity() * 0.5;
+        fuelStockCost = fuelStock * fuelPrice();
+        book(L_FUELSTOCK, fuelStockCost);
+    }
+    if (fuelStock > fuelCapacity()) {   // a depot pulled down: what it held goes with it
+        fuelStockCost *= fuelCapacity() / fuelStock;
+        fuelStock = fuelCapacity();
+    }
     auto addV = [&](int kind, Vec2 home, float rot, int local, float front, float back) {
         SimVehicle v;
         v.kind = kind;
@@ -1377,8 +1426,7 @@ void Sim::updParked(Flight& f, float h) {
             float d = std::min({rate * h, f.fuelKg - f.fuelGot, t.tank});
             t.tank -= d;
             f.fuelGot += d;
-            book(L_FUEL, d * fuelSellPrice());
-            today().fuelKg += d;
+            sellFuel(d, f.airline < 0);
             f.fuel = std::min(0.999f, f.fuelGot / f.fuelKg);
             if (f.fuelGot >= f.fuelKg - 0.5f) { f.fuel = 1; releaseVeh(f.vFuel); }
             else if (t.tank <= 0.5f) releaseVeh(f.vFuel);
@@ -1600,11 +1648,16 @@ const char* const* simRules(int& count) {
         "# 2  ARRIVAL - WHAT AN INBOUND AIRCRAFT WAITS FOR",
         "7 MIN BEFORE ITS SLOT IT ENTERS THE HOLD. IT IS CLEARED FOR THE APPROACH ONLY WHEN ALL ARE TRUE:",
         "  A  IT HAS A STAND TO GO TO (SEE 'STAND STILL OCCUPIED' BELOW)",
-        "  B  75 S HAVE PASSED SINCE THE PREVIOUS APPROACH CLEARANCE (165 S IF THAT ONE MUST BACKTRACK)",
-        "  C  EVERYBODY WHO USES THE RUNWAY BEFORE IT (LANDING, LINING UP, TAKING OFF) WILL HAVE LEFT IT",
-        "     15 S BEFORE IT REACHES THE DECISION HEIGHT",
-        "  D  AN AIRCRAFT HOLDING SHORT FOR TAKE-OFF GETS ITS GAP FIRST (NO DEPARTURE IS STARVED)",
+        "  B  WAKE TURBULENCE SPACING SINCE THE PREVIOUS APPROACH CLEARANCE ON THAT RUNWAY (AND ON A PARALLEL",
+        "     ONE CLOSER THAN 760 M): 75 S, 120 S BEHIND A HEAVY, 150-180 S FOR A SMALLER ONE BEHIND A HEAVY",
+        "     OR AN A380 (SEE 6). +90 S IF THAT ONE MUST BACKTRACK. A PARALLEL 760-1035 M AWAY: 30 S STAGGER.",
+        "  C  EVERYBODY WHO USES THE RUNWAY (OR ONE THAT CROSSES IT) BEFORE IT - LANDING, LINING UP, TAKING",
+        "     OFF - WILL HAVE LEFT IT 15 S BEFORE IT REACHES THE DECISION HEIGHT",
+        "  D  AN AIRCRAFT HOLDING SHORT FOR TAKE-OFF, OR WAITING TO CROSS THE RUNWAY, GETS ITS GAP FIRST",
         "  E  A TAXI ROUTE FROM A RUNWAY EXIT TO THE STAND CAN BE RESERVED (SEE 3)",
+        "WHICH RUNWAY: OF THOSE OPEN FOR ARRIVALS (SEE 6) THE ONE WITH THE SHORTEST WAY TO THE STAND - EVERY",
+        "  RUNWAY TO CROSS ON THE WAY COUNTS AS 700 M MORE - THAT CAN TAKE IT NOW; ONE MORE THAN 2.5 KM",
+        "  FARTHER IS NOT WORTH IT, THEN IT WAITS FOR THE NEAR ONE.",
         "STAND STILL OCCUPIED WHEN THE AIRCRAFT CALLS IN? THEN, IN THIS ORDER:",
         "  1  ANOTHER STAND THAT IS FREE AND NO WORSE FOR THE AIRLINE: IT GOES THERE.",
         "  2  THE STAND WILL BE FREE WITHIN THE 'GROUND WAIT' TIME (10 MIN, COO > TIMES): IT LANDS AND HOLDS",
@@ -1617,10 +1670,14 @@ const char* const* simRules(int& count) {
         "AFTER 25 MIN IN THE HOLD (COO > TIMES) IT DIVERTS TO ANOTHER AIRPORT (PENALTY 1500).",
         "FINAL: 9 KM OUT ON A 3 DEGREE GLIDE PATH, GEAR DOWN, FULL FLAPS, AT THE APPROACH SPEED OF THE TYPE.",
         "  IN A CROSSWIND THE NOSE POINTS INTO THE WIND (CRAB) AND IS KICKED STRAIGHT IN THE FLARE.",
-        "AT 55 M HEIGHT THE RUNWAY MUST BE EMPTY. IF ANY AIRCRAFT IS ON IT: GO-AROUND - FULL THRUST, GEAR UP,",
+        "AT 55 M HEIGHT THE RUNWAY MUST BE EMPTY (NOBODY ON IT, CROSSING IT, OR ON A RUNWAY THAT CROSSES IT).",
+        "  IF NOT: GO-AROUND - FULL THRUST, GEAR UP,",
         "  STRAIGHT AHEAD OVER THE RUNWAY, ONE CIRCUIT (ABOUT 5 MIN) AND BACK TO THE HOLD FOR A NEW CLEARANCE.",
-        "TOUCHDOWN: SPOILERS UP, REVERSE THRUST DOWN TO 60 KT, WHEEL BRAKES. IT LEAVES AT THE FIRST EXIT THAT",
-        "  NORMAL BRAKING REACHES, ELSE BRAKES HARDER, ELSE STOPS, TURNS ROUND ON THE RUNWAY AND TAXIES BACK.",
+        "TOUCHDOWN (ICAO THREE SEGMENTS): 450 M PAST THE THRESHOLD (OVER 120 KT), ELSE 250 M. THEN 10 S OF",
+        "  TRANSITION: SPOILERS UP, REVERSE THRUST, 10 KT LOST. THEN WHEEL BRAKES DOWN TO THE TURN-OFF SPEED",
+        "  OF THE EXIT (ITS BENDS AND ITS TAXI SPEED). IT LEAVES AT THE FIRST EXIT THAT NORMAL BRAKING",
+        "  (1.5-2.2 M/S2) REACHES, ELSE FIRM BRAKING (UP TO 3 M/S2), ELSE STOPS, TURNS ROUND AND TAXIES BACK.",
+        "  FIRST RAPID EXIT, NORMAL BRAKING: ATR 72 1310 M, A320 1840, A330 2120, 777 2230 (FIRM: 1170, 1640, 1860, 1950).",
         "THE RUNWAY IS GIVEN FREE WHEN THE AIRCRAFT IS 30 M CLEAR OF ITS EDGE.",
         "# 3  TAXI - HOW IT FINDS ITS WAY AND WHO GIVES WAY",
         "ROUTE: THE SHORTEST WAY OVER THE TAXI PATHS (DIJKSTRA). ONE-WAY PATHS ARE OBEYED, RUNWAYS ARE",
@@ -1629,6 +1686,10 @@ const char* const* simRules(int& count) {
         "  THE OPPOSITE DIRECTION. PATHS ARE GIVEN BACK ONE BY ONE AS THE AIRCRAFT PASSES THEM.",
         "JUNCTIONS: FIRST COME, FIRST SERVED. THE OTHER AIRCRAFT STOPS 24 M BEFORE THE JUNCTION.",
         "QUEUES: AN AIRCRAFT STOPS 18 M BEHIND THE ONE IN FRONT. THIS FORMS THE LINE AT THE RUNWAY.",
+        "RUNWAY CROSSINGS: WHERE A TAXI ROUTE GOES ACROSS ANOTHER RUNWAY (ITS STRIP: HALF ITS WIDTH + 40 M FROM",
+        "  THE CENTRELINE) THE AIRCRAFT HOLDS SHORT UNTIL THE TOWER CLEARS IT: NOBODY LANDING OR TAKING OFF",
+        "  THERE, AND NO LANDING AIRCRAFT DUE BEFORE IT IS ACROSS (+25 S). WHILE IT CROSSES NOBODY TAKES OFF",
+        "  OR LANDS THERE. AFTER 45 S OF WAITING THE DEPARTURES THERE LET IT GO FIRST.",
         "SPEED: 23 KT ON STRAIGHTS (19 KT WIDE-BODIES), 14 KT ON NARROW PATHS AND STAND LEAD-INS, 8 KT ONTO",
         "  THE STAND, SLOWER IN BENDS ACCORDING TO THEIR RADIUS. A MARSHALLER GUIDES IT ONTO THE STAND.",
         "THE APRON ITSELF IS ONE OPEN SURFACE: ONLY THE YELLOW TAXI LINES SAY WHERE AIRCRAFT MOVE.",
@@ -1661,18 +1722,31 @@ const char* const* simRules(int& count) {
         "PUSHBACK NEEDS: A TUG COUPLED TO THE NOSE GEAR, AND A TAXI ROUTE TO THE RUNWAY THAT CAN BE RESERVED",
         "  (NOBODY COMING THE OTHER WAY, NOBODY ROUTED OVER THE TAXI PATH THE TAIL IS PUSHED INTO).",
         "  AN AIRLINER THAT HAS BEEN READY FOR 6 MIN GETS ITS TURN: NO NEW ARRIVAL IS ROUTED AGAINST IT.",
+        "  ONE PUSH AT A TIME WHERE TWO MEET: WHILE ANOTHER AIRCRAFT IS PUSHED BACK (OR STARTS ITS ENGINES)",
+        "  ON OR BESIDE THE WAY THIS ONE WILL BE PUSHED, IT WAITS UNTIL THAT ONE HAS TAXIED AWAY.",
         "THE TUG PUSHES IT BACK TAIL FIRST TO THE FIRST JUNCTION AND TURNS THE TAIL INTO THE OTHER PATH, SO",
         "  THE NOSE POINTS THE WAY OUT. WITHOUT A JUNCTION THE TUG TURNS IT ROUND ON THE SPOT.",
         "ENGINE START TAKES 60 S, THE TUG DRIVES HOME, WING WALKERS LEAVE.",
         "RUNWAY ENTRY: THE NEAREST ONE THAT LEAVES ENOUGH RUNWAY FOR THE TYPE (INTERSECTION TAKE-OFF),",
         "  OTHERWISE IT BACKTRACKS ON THE RUNWAY TO THE END AND TURNS ROUND.",
-        "IT HOLDS SHORT OF THE RUNWAY UNTIL: THE RUNWAY IS EMPTY, AND NO LANDING AIRCRAFT WOULD ARRIVE",
-        "  WITHIN THE TIME IT NEEDS TO LINE UP AND TAKE OFF (PLUS A MARGIN).",
+        "WHICH RUNWAY: OF THOSE OPEN FOR DEPARTURES (SEE 6) THE CHEAPEST WAY OUT: THE TAXI ROUTE, 700 M FOR",
+        "  EVERY RUNWAY TO CROSS, 400 M FOR EVERY AIRCRAFT ALREADY IN THE LINE FOR IT; A RUNWAY TOO SHORT FOR",
+        "  THE FLIGHT ONLY IF THERE IS NO OTHER.",
+        "IT HOLDS SHORT OF THE RUNWAY UNTIL: THE RUNWAY (AND ANY RUNWAY THAT CROSSES IT) IS EMPTY, NOBODY",
+        "  CROSSES IT, NO LANDING AIRCRAFT WOULD ARRIVE WITHIN THE TIME IT NEEDS TO LINE UP AND TAKE OFF (PLUS",
+        "  A MARGIN), AND THE WAKE TURBULENCE OF THE PREVIOUS TAKE-OFF HAS GONE: 60 S, 120 S BEHIND A HEAVY.",
         "NOBODY WAITS ON THE RUNWAY: LINE UP, 4 S, FULL THRUST, ROTATE AT 1.05 X APPROACH SPEED, GEAR UP.",
         "THE RUNWAY IS GIVEN FREE WHEN THE AIRCRAFT IS 45 M HIGH.",
-        "# 6  RUNWAY IN USE",
-        "TAKE-OFFS AND LANDINGS ARE INTO THE WIND. THE DIRECTION CHANGES ONLY WHEN ANOTHER ONE IS CLEARLY",
-        "  BETTER (5 KT MORE HEADWIND) AND NO AIRCRAFT IS ON FINAL, ON THE RUNWAY OR TAXIING OUT.",
+        "# 6  RUNWAYS IN USE (THE TOWER, COO > 8 RUNWAYS)",
+        "TAKE-OFFS AND LANDINGS ARE INTO THE WIND, PARALLEL RUNWAYS THE SAME WAY. A RUNWAY TURNS ROUND ONLY",
+        "  WITH 5 KT OF TAILWIND AND WHEN NO AIRCRAFT IS ON FINAL, ON IT OR TAXIING OUT TO IT.",
+        "WHAT EACH RUNWAY IS FOR: ARRIVALS, DEPARTURES, BOTH (MIXED), CLOSED - OR AUTO: THE GROUP OF PARALLEL",
+        "  RUNWAYS THAT SUITS THE WIND BEST IS USED. ONE RUNWAY DOES BOTH; OF TWO OR MORE THE ONE NEAREST THE",
+        "  STANDS TAKES THE DEPARTURES, THE OTHERS THE ARRIVALS, WHO CROSS IT BETWEEN TWO TAKE-OFFS.",
+        "TWO RUNWAYS THAT CROSS: ONE LANDING OR TAKE-OFF AT A TIME ON BOTH. PARALLEL RUNWAYS: CLOSER THAN",
+        "  760 M = WAKE SPACING AS IF ONE RUNWAY; 760-1035 M = APPROACHES STAGGERED 30 S; FARTHER = INDEPENDENT.",
+        "WAKE CATEGORIES: LIGHT = CODE A-B AND PRIVATE AIRCRAFT, MEDIUM = CODE C, HEAVY = WIDE-BODIES AND",
+        "  CODE D-E, SUPER = A380.",
         "# 7  PASSENGERS IN THE TERMINAL",
         "EVERY PASSENGER IS ONE PERSON WHO WALKS THE SHORTEST WAY ROUND WALLS AND FURNITURE. WALLS STOP PEOPLE,",
         "  ZONES DO NOT: WHERE THE WALL ROUND THE SECURED ZONE HAS A GAP THEY WALK STRAIGHT THROUGH, UNCHECKED.",

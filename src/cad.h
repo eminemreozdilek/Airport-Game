@@ -2,11 +2,12 @@
 #pragma once
 #include "airport.h"
 #include "raylib.h"
+#include "touchui.h"
 #include "tutorial.h"
 #include <string>
 #include <vector>
 
-enum class Tool { Select, Runway, Taxiway, TaxiPath, Apron, Stand, Terminal, FreeZone, Road, VehiclePark };
+enum class Tool { Select, Runway, Taxiway, TaxiPath, Apron, Stand, Terminal, FreeZone, Road, VehiclePark, Tower };
 
 struct Sel {
     EntType type = EntType::None;
@@ -28,7 +29,13 @@ struct Snap {
     Vec2 p;
     int kind = 0;  // 0 none, 1 grid, 2 vertex, 3 runway centreline, 4 stand entry, 5 path node, 6 on path, 7 angle, 8 extension
     Anchor anchor; // filled when the point attaches to something a taxi path can anchor to
+    // a taxi path from point A meeting the middle of another path: where each kind of join
+    // would meet it (1 square, 2 middle, 3 at 45 deg, 4 at 30 deg) and which one was taken
+    int join = 0;
+    Vec2 jc[5];
+    bool jcOk[5] = {false, false, false, false, false};
 };
+const char* joinName(int j);
 
 enum GripKind { G_VERTEX, G_MID, G_MOVE, G_WIDTH, G_LENGTH, G_ROTATE };
 
@@ -38,15 +45,19 @@ struct Grip {
     int index = 0;
 };
 
+class Sim;
 class CadEditor {
 public:
     friend class DemoPlayer;
     enum class Result { Stay, Menu, View3D };
 
     void open(Airport* airport, const std::string& savePath);
+    // The operations: the cash the editor shows, and what may be built with it (nullptr = no money).
+    void setSim(const Sim* s) { sim = s; }
     Result frame();  // update + draw, call between BeginDrawing/EndDrawing
 
     bool dirty = false;
+    bool reloaded = false;   // LOAD put another airport in: its operations start from nothing (main.cpp clears it)
 
     // Starts a click-by-click tutorial: 1 builds a small airport (cad_tutorial.cpp), 2 a full one
     // with two runways, a three-floor terminal and remote stands (cad_tutorial2.cpp).
@@ -59,8 +70,10 @@ public:
     void debugSelect(EntType t, int index);
     void debugView(Vec2 centre, float pxPerMetre);
 
+    bool touchDragAt(Vector2 px) const;   // touch: does a finger there grab something to drag?
 private:
     Airport* ap = nullptr;
+    const Sim* sim = nullptr;
     std::string savePath;
 
     // view
@@ -77,6 +90,7 @@ private:
     int angleStep = 0;     // 0 = free, 90 or 45 = lock new segments to global angles
     bool trackOn = true;   // snap to the extension / perpendicular of the previous segment
     std::vector<Vec2> trackDirs;
+    int joinMode = 0;      // taxi path meeting the middle of another: 0 free (the choices pull), 1 square, 2 middle, 3 45 deg, 4 30 deg
 
     // terminal-interior mode (termId >= 0 while a terminal's floors are being edited)
     int termId = -1;
@@ -93,6 +107,21 @@ private:
     TZoneType roomType = TZoneType::Office;  // use given by the ROOM tool
     bool guideOn = true;     // step-by-step design guide panel (F2)
     void drawGuide();
+    // HINTS (cad_hints.cpp, F10): the rules of what is being built - the tool in hand or the selected
+    // thing - in a panel over the map (phones: the RULES sheet, and the first live line under the
+    // prompt). Live lines are worked out for what is being drawn now (this width takes code E, the
+    // runway beside is 400 m away ...); the others are the rules the game plays by.
+    struct Hint {
+        std::string text;
+        Color c;
+        bool live;
+    };
+    bool hintsOn = true;
+    Rectangle hintRect{};    // where the panel was drawn (it takes the mouse clicks there)
+    std::vector<Hint> hints(std::string* title = nullptr) const;
+    void drawHints();
+    void drawWingCorridor(); // the wing room beside a taxi path being drawn or selected
+    void phoneHintsPage();
     float snapOuter = 5;     // airport-map snap step, restored when leaving the terminal interior
     int palCat = IC_CHECKIN; // open group of the terminal OBJECTS palette
     Rectangle palRect{}, tutRect{};  // floating panels over the canvas (they swallow mouse clicks)
@@ -150,6 +179,57 @@ private:
     Snap curSnap;
     Result result = Result::Stay;
 
+    // Phones and tablets (cad_touch.cpp): a screen of big buttons - a bar of commands at the top, a bar
+    // of what can be done now at the bottom, sheets that slide in at the right (tools, options, the
+    // selection's properties, terminal objects, help) - and an AIM in the middle of the map: the map
+    // is dragged under it, and PLACE puts the next point there; a selection or one of its points
+    // follows it while the map is dragged (MOVE / POINTS), until OK or CANCEL.
+    enum { SH_NONE, SH_TOOLS, SH_OPTIONS, SH_PROPS, SH_OBJECTS, SH_HELP, SH_HINTS, SH_COUNT };
+    int sheet = SH_NONE;
+    tui::Sheet sheets[SH_COUNT];
+    bool carrying = false;       // the selection, or one of its points, follows the aim
+    int carryGrip = -1;          // which point (its index in grips); -1 = the whole thing
+    bool gliding = false;        // the view slides to put glideTo under the aim
+    Vec2 glideTo{};
+    bool carryGlide = false;     // the view slides to the point to carry: it follows the aim after that
+    float infoBottom = 0;        // the lower edge of the instructions band over the map
+    bool tapInCanvas = false;    // this frame's finger is on the map, not on a button
+    bool escTaken = false;       // the Back button closed a sheet: it cancels nothing else
+    bool kbForEdit = false, kbCmd = false;   // the keyboard is up for a value / for a command
+    std::string editLabel;
+    bool tutOpen = true;         // the tutorial card shows its text
+    int sayCount = 0;            // messages so far, and when the last one came
+    double sayTime = -100;
+    bool phone() const;
+    Result phoneFrame();
+    void phoneLayout();
+    void phoneInput();
+    void phoneTap(Vector2 m);
+    void phoneTopBar();
+    void phoneBottomBar();
+    void phoneInfo();
+    void phoneSheet();
+    void phoneToolsPage();
+    void phoneObjectsPage();
+    void phoneHelpPage();
+    void phoneOptionsExtra();
+    void phoneAim();
+    void phoneZoom();
+    void phoneTutorial();
+    void phoneEditBar();
+    void openSheet(int page);
+    void carryStart(int grip);
+    void carryEnd(bool keep);
+    Vec2 selCentre() const;
+    bool canFinish() const;
+    std::string phonePrompt() const;
+    bool phoneField(const char* label, std::string& val, const char* key);
+    void phoneInfoLine(const char* text, Color c);
+    bool phonePropButton(const char* label);
+    int phonePropButtons(const std::vector<std::string>& labels, int active);
+    bool phoneSideItem(float& y, const char* label, bool active, Color tc);
+    void updateSnap();   // curSnap for the cursor (the aim on a phone) and the tracking directions
+
     // helpers
     void layout();
     Vector2 w2s(Vec2 w) const;
@@ -166,6 +246,7 @@ private:
 
     Snap snapPoint(Vec2 raw, bool pathMode, const Vec2* orthoBase, Sel exclude) const;
     Sel pick(Vec2 w) const;
+    std::vector<Sel> pickAll(Vec2 w) const;
     void buildGrips();
     int gripAt(Vector2 px) const;
     void applyDrag(Vec2 w);
@@ -221,6 +302,7 @@ private:
     void infoLine(const char* text, Color c);
     bool propButton(const char* label);
     int propButtons(const std::vector<std::string>& labels, int active = -1);   // a row of small buttons: the one clicked, or -1
+    void pathCodeLines(float width, int pathId);   // the size codes a taxi path's width takes, and what its stands need
     void drawSnapMarker(const std::string& readout);
     void drawJetways();
     void drawSettingsItems(float& y);
@@ -247,6 +329,9 @@ private:
     void termLinkStand(int gateId, int standId);  // gate of this floor <-> stand: bridge, walk or bus
     void termMoveLinkEnds(const TermItem& before, const TermItem& now);   // the other ends of a stair follow it
     void linkFloors();                           // LINKFLOORS: every stair / escalator / lift gets its missing other end
+    void longerStands(float m, bool all = false);   // STANDS+ [m]: the selected stand, else all, m metres longer at the tail
+    void autoLinkGates();                        // AUTOGATES: free jetway gates to the stand in front, gates named after their stands
+    void gateKitCmd(bool all);                   // GATEKIT / GATEKITS: the standard desks, queue lines and seats of a gate
     bool termRotate(float step);                 // turns the armed / selected object; false = nothing to turn
     // Puts a door / checkpoint into the nearest interior wall. autoFace: security faces the secured side.
     bool termSnapOpening(TermItem& it, bool autoFace) const;
@@ -264,6 +349,26 @@ public:
         dbgMouse = true;
         dbgMouseAt = mouse;
     }
+    void debugPathTool(Vec2 from, Vec2 mouse, int join) {
+        setTool(Tool::TaxiPath);
+        pend = {from};
+        pendStart = {};
+        joinMode = join;
+        dbgMouse = true;
+        dbgMouseAt = mouse;
+    }
+    // Any airport-map tool (Tool as a number) with the clicks so far and a fixed cursor.
+    void debugTool(int t, std::vector<Vec2> clicked, Vec2 mouse) {
+        setTool((Tool)t);
+        pend = clicked;
+        pendStart = {};
+        dbgMouse = true;
+        dbgMouseAt = mouse;
+    }
+    void debugRulesSheet() { sheet = SH_HINTS; }   // phones: the RULES sheet open
+    // tests: a typed command, and what it said
+    std::string debugCommand(const std::string& c) { execCommand(c); return log.empty() ? std::string() : log.back(); }
+    float debugPathWidth() const { return pathWidth; }   // the width the next taxi path gets
     bool dbgMouse = false;   // screenshots: the cursor is taken to stand at dbgMouseAt
     Vec2 dbgMouseAt{0, 0};
 private:
