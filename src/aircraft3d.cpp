@@ -38,7 +38,7 @@ const Livery kLiveryBase[] = {
 };
 // One livery per airline: the first eight drawn by hand, the others mixed from a palette - a tail
 // colour, a second colour that stands out against it, the scheme and the engines.
-const int kLiveryCount = 48;
+const int kLiveryCount = 240;
 const Livery* liveryTable() {
     static Livery t[kLiveryCount];
     static bool made = false;
@@ -505,7 +505,9 @@ struct PartSrc { int kind; MB mb; Vector3 pivot, axis, slide; float maxAng; };
 struct Built {
     Mesh mesh{};
     bool ok = false;
+    unsigned long long used = 0;    // when it was last asked for
     float doorFwd = 0, doorSide = 2, sill = 3;
+    std::vector<AcDoor> doors;
     AcPaint paint{};
     std::vector<Part> parts;
     float gearX = 0;                                   // main gear position: the aircraft pitches about it
@@ -514,6 +516,12 @@ struct Built {
 };
 
 std::map<std::string, Built> g_cache;
+unsigned long long g_uses = 0;
+void drop(Built& b) {
+    if (!b.ok || !IsWindowReady()) return;
+    UnloadMesh(b.mesh);
+    for (auto& q : b.parts) if (q.owns) UnloadMesh(q.mesh);
+}
 
 // One aircraft, after build() in plane3d.js: the same outline from the same figures. What moves
 // in the game (landing gear, propellers, reverser sleeves, flaps, spoilers) is built apart.
@@ -1204,19 +1212,31 @@ Built build(const AircraftInfo& A, int livery) {
     rgb(P.belly, cBelly);
     P.scheme = liv.scheme;
 
-    // the jetway / stairs dock at the first door on the left side: where its sill meets the skin
+    // the jetway / stairs dock at the doors on the left side: where their sills meet the skin
     {
-        prof(dx[0]);
-        float hs = zf >= pM ? pT - pM : pM - pB, u = hs > .01f ? (zf - pM) / hs : 0;
-        float side = pW * sqrtf(fmaxf(0.0f, 1 - u * u)), fwd = L / 2 - dx[0], sill = zf - zg;
-        if (out.sit > 0) {   // standing nose up, the door is lower and a little further back
-            float sr = out.sit * D2R, rx = fwd - xmg;
-            fwd = xmg + rx * cosf(sr) - sill * sinf(sr);
-            sill = rx * sinf(sr) + sill * cosf(sr);
-        }
-        out.doorFwd = fwd;
-        out.doorSide = fmaxf(side, .6f * R);
-        out.sill = sill;
+        auto sillAt = [&](float x, bool ahead) {
+            prof(x);
+            float hs = zf >= pM ? pT - pM : pM - pB, u = hs > .01f ? (zf - pM) / hs : 0;
+            float side = pW * sqrtf(fmaxf(0.0f, 1 - u * u)), fwd = L / 2 - x, sill = zf - zg;
+            if (out.sit > 0) {   // standing nose up, a door ahead of the wheels is higher, one behind them lower
+                float sr = out.sit * D2R, rx = fwd - xmg;
+                fwd = xmg + rx * cosf(sr) - sill * sinf(sr);
+                sill = rx * sinf(sr) + sill * cosf(sr);
+            }
+            AcDoor d;
+            d.fwd = fwd;
+            d.side = fmaxf(side, .6f * R);
+            d.sill = sill;
+            d.ahead = ahead;
+            return d;
+        };
+        out.doors.push_back(sillAt(dx[0], dx[0] < xle));
+        if (nd >= 2) out.doors.push_back(sillAt(dN, false));            // front and rear
+        if (nd >= 4) out.doors.push_back(sillAt(dx[1], true));          // the second one, ahead of the wing
+        if (nd == 5) out.doors.push_back(sillAt(dx[3], false));         // between the wing and the rear door
+        out.doorFwd = out.doors[0].fwd;
+        out.doorSide = out.doors[0].side;
+        out.sill = out.doors[0].sill;
     }
     return out;
 }
@@ -1225,8 +1245,17 @@ Built& get(const AircraftInfo* ac, int livery) {
     int lv = ((livery % kLiveryCount) + kLiveryCount) % kLiveryCount;
     std::string key = std::string(ac->id) + "#" + std::to_string(lv);
     auto it = g_cache.find(key);
-    if (it != g_cache.end()) return it->second;
-    return g_cache[key] = build(*ac, lv);
+    if (it != g_cache.end()) { it->second.used = ++g_uses; return it->second; }
+    // hundreds of airlines times a hundred types: the ones nobody has looked at for the longest time go
+    if (g_cache.size() >= 260) {
+        std::vector<std::pair<unsigned long long, std::string>> old;
+        for (auto& kv : g_cache) old.push_back({kv.second.used, kv.first});
+        std::sort(old.begin(), old.end());
+        for (size_t i = 0; i < 60; i++) { drop(g_cache[old[i].second]); g_cache.erase(old[i].second); }
+    }
+    Built& b = g_cache[key] = build(*ac, lv);
+    b.used = ++g_uses;
+    return b;
 }
 
 }  // namespace
@@ -1279,17 +1308,21 @@ bool ownStairs(const AircraftInfo* ac) {
     return ac->L < 30.5f && ac->seats <= 80;   // commuter props and the small regional jets carry their own steps
 }
 
+std::string aircraftNiceName(const AircraftInfo* ac) {
+    if (!ac) return "?";
+    const char* mk = ac->maker;
+    // the maker's name is part of some type names already ("Tu-104", "Il-18", "Fokker 100")
+    if (strncmp(ac->name, mk, strlen(mk)) == 0 || !strcmp(mk, "Tupolev") || !strcmp(mk, "Ilyushin") || !strcmp(mk, "Antonov") ||
+        !strcmp(mk, "Yakovlev") || !strcmp(mk, "ATR") || !strcmp(mk, "Let") || !strcmp(mk, "NAMC") || !strcmp(mk, "COMAC"))
+        return ac->name;
+    return std::string(mk) + " " + ac->name;
+}
+
 const char* aircraftFullName(const AircraftInfo* ac) {
     static char b[4][96];
     static int k = 0;
-    if (!ac) return "?";
     char* o = b[k = (k + 1) & 3];
-    const char* mk = ac->maker;
-    // the maker's name is part of some type names already ("Tu-104", "Il-18", "Fokker 100")
-    snprintf(o, 96, "%s %s", mk, ac->name);
-    if (strncmp(ac->name, mk, strlen(mk)) == 0 || !strcmp(mk, "Tupolev") || !strcmp(mk, "Ilyushin") || !strcmp(mk, "Antonov") ||
-        !strcmp(mk, "Yakovlev") || !strcmp(mk, "ATR") || !strcmp(mk, "Let") || !strcmp(mk, "NAMC") || !strcmp(mk, "COMAC"))
-        snprintf(o, 96, "%s", ac->name);
+    snprintf(o, 96, "%s", aircraftNiceName(ac).c_str());
     for (char* c = o; *c; c++) *c = (char)toupper((unsigned char)*c);
     return o;
 }
@@ -1321,6 +1354,12 @@ const AircraftInfo* aircraftForStand(char code, float standW, float standL, int 
         if (!fit.empty()) return fit[(size_t)(seed < 0 ? -seed : seed) % fit.size()];
     }
     return nullptr;
+}
+
+void liveryColours(int livery, Color& tail, Color& second) {
+    const Livery& l = liveryTable()[((livery % kLiveryCount) + kLiveryCount) % kLiveryCount];
+    tail = l.tail;
+    second = l.stripe;
 }
 
 void drawAircraftPose(const AircraftInfo* ac, const AircraftPose& p, int livery) {
@@ -1395,16 +1434,22 @@ void drawAircraftModel(const AircraftInfo* ac, Vec2 pos2, float altitude, float 
 void aircraftDoor(const AircraftInfo* ac, float& fwd, float& side, float& sill) {
     fwd = 8; side = 2; sill = 3.4f;
     if (!ac) return;
+    const AcDoor& d = aircraftDoors(ac)[0];
+    fwd = d.fwd; side = d.side; sill = d.sill;
+}
+
+const std::vector<AcDoor>& aircraftDoors(const AircraftInfo* ac) {
+    static const std::vector<AcDoor> none(1);
+    static std::map<const AircraftInfo*, std::vector<AcDoor>> known;   // (the models themselves come and go)
+    if (!ac) return none;
+    auto it = known.find(ac);
+    if (it != known.end()) return it->second;
     Built& b = get(ac, 0);
-    if (!b.ok) return;
-    fwd = b.doorFwd; side = b.doorSide; sill = b.sill;
+    if (!b.ok) return none;
+    return known[ac] = b.doors.empty() ? none : b.doors;
 }
 
 void unloadAircraftModels() {
-    for (auto& kv : g_cache) {
-        if (!kv.second.ok) continue;
-        UnloadMesh(kv.second.mesh);
-        for (auto& q : kv.second.parts) if (q.owns) UnloadMesh(q.mesh);
-    }
+    for (auto& kv : g_cache) drop(kv.second);
     g_cache.clear();
 }

@@ -22,11 +22,9 @@ struct Have2 {
     int item[3][(int)ItemType::Count] = {};
     int passIn = 0, passOut = 0, egIn = 0, egOut = 0;   // on F2: front east (into the international zone) / west
     int jetF1 = 0, jetF2 = 0;                           // stands with a bridge from F1 / F2
-    int remoteLinked = 0;                               // remote stands that use the ground gate
     int dualStands = 0;                                 // stands whose bridge serves a domestic and an international gate
     int parks[2] = {0, 0};                              // [0] vehicle parks, [1] fuel depots
     int roads = 0;
-    int groundGate = -1;
     std::vector<const Stand*> sa, sb;                   // the stands of the two aprons, west to east
     std::vector<const TermItem*> gates1, gates2;        // the jetway gates of F1 and F2, west to east
     const TermItem* gg = nullptr;                       // the ground gate
@@ -96,7 +94,6 @@ Have2 look(const Airport& ap) {
         auto gx = [](const TermItem* a, const TermItem* b) { return a->pos.x < b->pos.x; };
         std::sort(h.gates1.begin(), h.gates1.end(), gx);
         std::sort(h.gates2.begin(), h.gates2.end(), gx);
-        if (h.gg) h.groundGate = h.gg->id;
     }
     for (auto& s : ap.stands) {
         if (s.boarding == Boarding::Jetway) {
@@ -105,7 +102,6 @@ Have2 look(const Airport& ap) {
             if (f == 1) h.jetF1++;
             if (f == 2) h.jetF2++;
         }
-        if (s.boarding == Boarding::Bus && h.groundGate >= 0 && s.gateId == h.groundGate) h.remoteLinked++;
         if (s.gate2Id >= 0 && s.bridgeUse == BU_DOM_INTL && ap.standServes(s) == 3) h.dualStands++;
     }
     for (auto& v : ap.vparks) h.parks[isDepot(v.kind) ? 1 : 0]++;
@@ -418,16 +414,6 @@ std::vector<TutStep> CadEditor::tutSteps2() {
              "make it ARRIVALS / DEPARTURES instead.)"},
             {gd ? gd->pos : kGateDual, standAt(hv.sa, 2, kJetX[2], kJetY)}, {-180, 230}, {180, 370}, [hv]() { return hv.dualStands >= 1; },
             termSetup(TTool::Jetway, 1), inside(1, TTool::Jetway), {"  JETWAY:"});
-    }
-    {
-        std::vector<Vec2> m = {hv.gg ? hv.gg->pos : kGroundGate};
-        for (int i = 0; i < 4; i++) m.push_back(standAt(hv.sb, i, kRemX[i], kRemY));
-        add("GROUND GATE > REMOTE STANDS",
-            {"GATE > STANDS: click the ground gate", "(mark 1), then the four remote stands.", "They are far from the terminal, so the",
-             "passengers go by apron bus."},
-            m, {90, 190}, {700, 330}, [hv]() { return hv.remoteLinked >= 4; }, termSetup(TTool::Link, 0), inside(0, TTool::Link),
-            {floorRow(0), "  GATE > STANDS:"})
-            .progress = [this, hv]() { return jetGate >= 0 ? std::min(4, hv.remoteLinked) : 0; };
     }
     add("BACK TO THE AIRPORT MAP",
         {"Click < BACK TO AIRPORT at the top of", "the menu on the right."},

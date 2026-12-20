@@ -2,8 +2,10 @@
 // side screen-menu, command line, crosshair cursor, grips on every corner).
 #include "cad.h"
 #include "economy.h"
+#include "gfx.h"
+#include "landside.h"
+#include "navbar.h"
 #include "sim.h"
-int parkBayCount(const PolyArea& vp);   // sim_ground.cpp
 #include "aircraft3d.h"
 #include "ui.h"
 #include "mobile.h"
@@ -36,6 +38,11 @@ static EntType toolEnt(Tool t) {
     }
 }
 
+static gfx::Ico freeIcon(int kind) {
+    static const gfx::Ico i[FK_KINDS] = {gfx::Ico::Walk, gfx::Ico::Car, gfx::Ico::Garage, gfx::Ico::Bus, gfx::Ico::Metro, gfx::Ico::Train, gfx::Ico::Taxi};
+    return i[kind >= 0 && kind < FK_KINDS ? kind : 0];
+}
+
 static const char* toolName(Tool t) { return t == Tool::Select ? "SELECT" : typeName(toolEnt(t)); }
 const char* joinName(int j) { return j == 1 ? "SQUARE" : j == 2 ? "MIDDLE" : j == 3 ? "45 DEG" : j == 4 ? "30 DEG" : "FREE"; }
 
@@ -65,9 +72,8 @@ static void centredText(const char* s, float cx, float cy, Color c) {
 
 // ---------------------------------------------------------------- basics
 
-void CadEditor::open(Airport* airport, const std::string& path) {
+void CadEditor::open(Airport* airport) {
     ap = airport;
-    savePath = path;
     sel = {};
     pend.clear();
     undoStack.clear();
@@ -108,8 +114,8 @@ void CadEditor::debugView(Vec2 centre, float pxPerMetre) {
 
 void CadEditor::layout() {
     float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
-    float top = 16.0f * U, sideW = 190.0f * U, cmdH = 54.0f * U;
-    topbar = {0, 0, W, top};
+    float bar = navH(), top = bar + 16.0f * U, sideW = 190.0f * U, cmdH = 54.0f * U;   // under the bar that leads to the other screens
+    topbar = {0, bar, W, top - bar};
     side = {W - sideW, top, sideW, H - top};
     cmdbar = {0, H - cmdH, W - sideW, cmdH};
     canvas = {0, top, W - sideW, H - top - cmdH};
@@ -201,7 +207,7 @@ std::string CadEditor::newName(EntType t) const {
             if (!ap->nameUsed(n)) return n;
         }
     }
-    const char* prefix = t == EntType::Taxiway ? "TWY" : t == EntType::Terminal ? "T" : t == EntType::TaxiPath ? "TP"
+    const char* prefix = t == EntType::FreeZone ? freeKind(freeType).prefix : t == EntType::Taxiway ? "TWY" : t == EntType::Terminal ? "T" : t == EntType::TaxiPath ? "TP"
                        : t == EntType::Apron ? "AP" : t == EntType::Stand ? "S" : t == EntType::Road ? "RD"
                        : t == EntType::VehiclePark ? "VP" : t == EntType::Tower ? "TWR" : "FZ";
     for (int i = 1;; i++) {
@@ -210,27 +216,21 @@ std::string CadEditor::newName(EntType t) const {
     }
 }
 
-void CadEditor::doSave() {
-    if (ap->save(savePath)) { dirty = false; say("Saved: %s", savePath.c_str()); }
-    else say("ERROR: could not write %s", savePath.c_str());
-}
+void CadEditor::say1(const std::string& s) { say("%s", s.c_str()); }
 
-void CadEditor::doLoad() {
-    Airport tmp;
-    std::string from = savePath;
-    if (!tmp.load(from)) {   // nothing saved yet: what was autosaved when the design map was left
-        size_t slash = savePath.find_last_of("/\\");
-        from = (slash == std::string::npos ? std::string() : savePath.substr(0, slash + 1)) + "autosave.apt";
-        if (!tmp.load(from)) { say("No saved airport found at %s", savePath.c_str()); return; }
-    }
+// A taxi path for every stand that has none: straight back to the path behind it.
+void CadEditor::joinStands() {
+    if (termId >= 0) leaveTerminal();
     pushUndo();
-    *ap = tmp;
-    sel = {};
-    pend.clear();
-    dirty = false;
-    reloaded = true;
-    zoomExtents();
-    say("Loaded: %s", from.c_str());
+    std::vector<std::string> left;
+    int n = linkStands(*ap, &left);
+    if (!n) undoStack.pop_back();
+    else dirty = true;
+    std::string l;
+    for (size_t i = 0; i < left.size() && i < 8; i++) l += (i ? ", " : "") + left[i];
+    if (n) say("%d stand(s) joined to the taxi path behind them.%s%s  (Ctrl+Z takes it back)", n, left.empty() ? "" : " No path within 160 m behind: ", l.c_str());
+    else if (!left.empty()) say("No stand joined: there is no taxi path within 160 m straight behind %s - draw one along the apron first.", l.c_str());
+    else say("Every stand has a taxi path.");
 }
 
 // ---------------------------------------------------------------- snapping / picking
@@ -405,6 +405,7 @@ Snap CadEditor::snapPoint(Vec2 raw, bool pathMode, const Vec2* orthoBase, Sel ex
             if (skip(EntType::TaxiPath, p.id)) continue;
             for (auto& q : p.pts) cand(q);
         }
+        for (auto& t : ap->terminals) for (auto& f : t.floors) if (!(ex.type == EntType::None && t.id == termId && tsel.kind == 4)) for (auto& p : f.outline) cand(p);
         if (const Floor* fl = curFloor()) {  // terminal-interior mode: zone and wall corners
             for (auto& z : fl->zones) {
                 if (ex.type == EntType::None && ex.id == z.id) continue;
@@ -627,7 +628,16 @@ Vec2 CadEditor::rowEnd(Vec2 a, Vec2 raw) const {
 bool CadEditor::standClash(const Stand& s, int ignoreId) const {
     for (auto& o : ap->stands)
         if (o.id != ignoreId && standsOverlap(s, o)) return true;
-    return false;
+    Vec2 c[4];
+    s.corners(c);
+    return !underUpperFloor(*ap, std::vector<Vec2>(c, c + 4)).empty();
+}
+
+bool CadEditor::refuseUnder(const std::string& what, const std::string& floor) {
+    if (floor.empty()) return false;
+    say("NOT POSSIBLE: %s cannot lie under %s, which reaches out over the apron here. Only an apron and service roads can.", what.c_str(), floor.c_str());
+    pend.clear();
+    return true;
 }
 
 // A stand of a row or a copy goes only where its middle and its rear corners lie on an apron.
@@ -842,6 +852,14 @@ void CadEditor::applyDrag(Vec2 w) {
         }
     }
     ap->normalizeJoins();  // a path end dropped onto the middle of another path splits it
+    // not under an upper floor that reaches out over the apron (nor such a floor over a stand)
+    bool own = false;
+    for (auto& t : ap->terminals) for (auto& f : t.floors) if (!f.outline.empty()) own = true;
+    if (!own) return;
+    std::vector<std::string> bad = overhangProblems(*ap);
+    if (bad.size() <= overhangProblems(dragBase).size()) return;
+    *ap = dragBase;
+    if (!dragRefused) { dragRefused = true; say("NOT POSSIBLE: %s", bad[0].c_str()); }
 }
 
 // ---------------------------------------------------------------- creating things
@@ -849,6 +867,7 @@ void CadEditor::applyDrag(Vec2 w) {
 void CadEditor::createArea(std::vector<Vec2> pts) {
     EntType t = toolEnt(tool);
     if (pts.size() < 3 || fabsf(polyArea(pts)) < 1.0f) { say("Shape is too small - ignored."); pend.clear(); return; }
+    if ((t == EntType::VehiclePark || t == EntType::Tower || t == EntType::Terminal) && refuseUnder(std::string("A ") + typeName(t), underUpperFloor(*ap, pts))) return;
     pushUndo();
     PolyArea a;
     a.id = ap->newId();
@@ -856,6 +875,7 @@ void CadEditor::createArea(std::vector<Vec2> pts) {
     a.pts = std::move(pts);
     a.height = 15;
     if (t == EntType::VehiclePark) a.kind = vparkKind;
+    if (t == EntType::FreeZone) a.kind = freeType;
     if (t == EntType::Tower) a.height = 45;
     float area = fabsf(polyArea(a.pts));
     ap->polys(t).push_back(a);
@@ -864,6 +884,14 @@ void CadEditor::createArea(std::vector<Vec2> pts) {
     if (t == EntType::VehiclePark) {
         if (isDepot(a.kind)) say("FUEL DEPOT: %d tank(s), holds %.0f t of jet fuel. Fuel trucks refill here; buy fuel in the CFO office (FUEL tab).", depotTanks(a.pts), depotTanks(a.pts) * kTankKg / 1000);
         else say("VEHICLE PARK: every kind of vehicle (buses, fuel trucks, tugs, stairs, baggage) parks here. KIND in the properties panel turns it into a FUEL DEPOT.");
+    }
+    if (t == EntType::FreeZone && a.kind != FK_PLAIN) {
+        const LandPlan& pl = landPlan(*ap);
+        for (auto& k : pl.places) if (k.id == a.id) {
+            if (!k.problem.empty()) say("%s: %s.", freeKind(a.kind).name, k.problem.c_str());
+            else if (landCars(a.kind)) say("%s: room for %d cars, %.0f m on foot to the nearest door. Cost %s.", freeKind(a.kind).name, k.lay->cars, k.nearest(), moneyText(landsidePrice(a)).c_str());
+            else say("%s: %.0f people an hour each way, %.0f m on foot to the nearest door. Cost %s.", freeKind(a.kind).name, k.lay->perHour, k.nearest(), moneyText(landsidePrice(a)).c_str());
+        }
     }
     if (t == EntType::Terminal) say("This is the outside boundary. Select it and click EDIT FLOORS / INTERIOR to design the inside.");
     if (t == EntType::Tower) {
@@ -877,13 +905,18 @@ void CadEditor::createArea(std::vector<Vec2> pts) {
 void CadEditor::createStand(Vec2 centre, float rot) {
     int apron = ap->apronAt(centre);
     if (apron < 0) { say("A stand (parking area) must be placed inside an apron."); pend.clear(); return; }
-    pushUndo();
     Stand s;
-    s.id = ap->newId();
     s.pos = centre;
     s.rot = rot;
     s.code = standCode;
     standSizeForCode(standCode, s.width, s.length);
+    {
+        Vec2 c[4];
+        s.corners(c);
+        if (refuseUnder("A STAND", underUpperFloor(*ap, std::vector<Vec2>(c, c + 4)))) return;
+    }
+    pushUndo();
+    s.id = ap->newId();
     if (standClash(s, -1)) say("Note: this stand overlaps another stand (shown in red). Move or resize one of them.");
     addStandNamed(s);
     s = ap->stands.back();
@@ -896,7 +929,10 @@ void CadEditor::createStand(Vec2 centre, float rot) {
 
 void CadEditor::finishPath(const Anchor& endAnchor) {
     if (pend.size() < 2) { say("A taxi path needs at least 2 points."); pend.clear(); return; }
+    if (refuseUnder("A TAXI PATH", underUpperFloor(*ap, pend, pathWidth))) { pendStart = Anchor{}; return; }
     pushUndo();
+    float m2 = 0;
+    int laid = paveUnderPath(*ap, pend, pathWidth, &m2);   // where it runs over grass it gets its taxiway
     TaxiPath p;
     p.id = ap->newId();
     p.name = newName(EntType::TaxiPath);
@@ -910,9 +946,27 @@ void CadEditor::finishPath(const Anchor& endAnchor) {
     if (const TaxiPath* np = ap->findPath(p.id))
         say("TAXIPATH %s created: %.0f m, width %.0f m.  START: %s   END: %s", np->name.c_str(), np->length(), np->width,
             ap->endDesc(*np, true).c_str(), ap->endDesc(*np, false).c_str());
+    if (laid) say("TAXIWAY laid under it where there was no pavement: %d piece(s), %.0f m2.", laid, m2);
     if (ap->paths.size() > before + 1) say("Existing path split at the junction (%d new section(s)).", (int)(ap->paths.size() - before - 1));
     pend.clear();
     pendStart = Anchor{};
+}
+
+void CadEditor::pavePaths(int pathId) {
+    std::vector<int> ids;
+    for (auto& p : ap->paths) if ((pathId < 0 || p.id == pathId) && pathOnGrass(*ap, p.pts, p.width)) ids.push_back(p.id);
+    if (ids.empty()) { say(pathId < 0 ? "PAVE: every taxi path lies on pavement already." : "PAVE: this taxi path lies on pavement already."); return; }
+    pushUndo();
+    int n = 0;
+    float m2 = 0;
+    for (int id : ids) {
+        const TaxiPath p = *ap->findPath(id);
+        float a = 0;
+        n += paveUnderPath(*ap, p.pts, p.width, &a);
+        m2 += a;
+    }
+    ap->resolve();
+    say("PAVE: %d taxiway piece(s), %.0f m2, laid under %d taxi path(s). UNDO takes them back.", n, m2, (int)ids.size());
 }
 
 void CadEditor::onCanvasClick(const Snap& s) {
@@ -920,6 +974,7 @@ void CadEditor::onCanvasClick(const Snap& s) {
         case Tool::Runway: {
             if (pend.empty()) { pend.push_back(s.p); break; }
             if (dist(pend[0], s.p) < 20) { say("Runway is too short (min 20 m)."); break; }
+            if (refuseUnder("A RUNWAY", underUpperFloor(*ap, {pend[0], s.p}, rwyWidth))) break;
             pushUndo();
             Runway r;
             r.id = ap->newId();
@@ -1125,6 +1180,7 @@ void CadEditor::execCommand(std::string s) {
     else if (is({"TAXIWAY", "TW"})) setTool(Tool::Taxiway);
     else if (is({"TAXIPATH", "TP"})) setTool(Tool::TaxiPath);
     else if (is({"APRON", "AP"})) setTool(Tool::Apron);
+    else if (is({"PAVE", "PAVEPATHS"})) pavePaths(tool == Tool::Select && sel.type == EntType::TaxiPath ? sel.id : -1);
     else if (is({"STAND", "ST"})) { setTool(Tool::Stand); standRow = false; }
     else if (is({"ROW", "STANDROW", "SR"})) {
         setTool(Tool::Stand);
@@ -1137,7 +1193,13 @@ void CadEditor::execCommand(std::string s) {
         else say("Usage: STANDANGLE <1..90>   (now %d deg)", standAngle);
     }
     else if (is({"TERMINAL", "TE"})) setTool(Tool::Terminal);
-    else if (is({"FREEZONE", "FZ"})) setTool(Tool::FreeZone);
+    else if (is({"FREEZONE", "FZ"})) pickFreeKind(FK_PLAIN);
+    else if (is({"CARPARK", "CP"})) pickFreeKind(FK_CARPARK);
+    else if (is({"GARAGE", "GA"})) pickFreeKind(FK_GARAGE);
+    else if (is({"BUSSTATION", "BUSSTOP", "BUS"})) pickFreeKind(FK_BUS);
+    else if (is({"METRO", "SUBWAY"})) pickFreeKind(FK_METRO);
+    else if (is({"TRAIN", "RAIL", "RAILWAY"})) pickFreeKind(FK_TRAIN);
+    else if (is({"TAXI", "TAXIRANK"})) pickFreeKind(FK_TAXI);
     else if (is({"TOWER", "TWR", "ATC"})) {
         setTool(Tool::Tower);
         say("ATC TOWER: draw its base (about 30 x 30 m). The controllers sit %s up in the cab and must see every runway end, within %.1f km and over the buildings.",
@@ -1220,8 +1282,31 @@ void CadEditor::execCommand(std::string s) {
         else if (sp) { pushUndo(); sp->width = taxiWidthNeed(c); ap->resolve(); dirty = true; say("TAXIPATH %s: %.4g m wide, code %c", sp->name.c_str(), sp->width, c); }
         else { standCode = c; say("Stand code = %c", c); }
     } else if (is({"ZOOM", "Z", "ZE"})) zoomExtents();
-    else if (is({"SAVE"})) doSave();
-    else if (is({"LOAD", "OPEN"})) doLoad();
+    else if (is({"SAVE"})) result = Result::Save;
+    else if (is({"LOAD", "OPEN"})) result = Result::Load;
+    else if (is({"LINKSTANDS", "JOINSTANDS", "AUTOPATH"})) joinStands();
+    else if (is({"DOUBLEJET", "DOUBLEBRIDGE", "DOUBLEJETWAY"})) {   // every bridge of a big stand gets its second tunnel
+        int n = 0, big = 0;
+        double price = 0;
+        for (auto& s : ap->stands) if (canDoubleBridge(s)) { big++; n += s.bridges != 2; }
+        if (!big) say("DOUBLEJET: no stand of code D, E or F has a jetway.");
+        else if (!n) say("DOUBLEJET: all %d big jetway stands have a double bridge already.", big);
+        else {
+            pushUndo();
+            for (auto& s : ap->stands) {
+                if (!canDoubleBridge(s) || s.bridges == 2) continue;
+                double was = bridgePrice(s);
+                s.bridges = 2;
+                price += bridgePrice(s) - was;
+            }
+            ap->resolve();
+            dirty = true;
+            say("DOUBLEJET: %d stand(s) have a double bridge now, for %s in all. UNDO takes it back.", n, moneyText(price).c_str());
+        }
+    }
+    else if (is({"OPERATIONS", "COO"})) result = Result::Operations;
+    else if (is({"FINANCE", "CFO"})) result = Result::Finance;
+    else if (is({"STAFF", "HR"})) result = Result::Staff;
     else if (is({"NEW"})) { pushUndo(); std::string n = ap->name; *ap = Airport(); ap->name = n; sel = {}; pend.clear(); say("Drawing cleared (UNDO restores it)."); }
     else if (is({"3D", "VIEW3D", "VIEW"})) result = Result::View3D;
     else if (is({"GA", "GASTAND", "PRIVATE"})) {
@@ -1255,7 +1340,7 @@ std::string CadEditor::promptText() const {
         case Tool::VehiclePark:
         case Tool::Tower:
         case Tool::FreeZone: {
-            const char* n = toolName(tool);
+            const char* n = tool == Tool::FreeZone ? freeKind(freeType).name : toolName(tool);
             if (rectMode) {
                 if (pend.empty()) return TextFormat("%s (RECT)  First corner  [type POLY for polygon]:", n);
                 if (pend.size() == 1) return TextFormat("%s (RECT)  Second corner (sets edge direction):", n);
@@ -1340,7 +1425,7 @@ void CadEditor::handleKeyboard() {
     if (ctrl) {
         if (IsKeyPressed(KEY_Z)) undo();
         if (IsKeyPressed(KEY_Y)) redo();
-        if (IsKeyPressed(KEY_S)) doSave();
+        if (IsKeyPressed(KEY_S)) result = Result::Save;
     }
     float sp = 500.0f * U * GetFrameTime() / zoom;
     if (IsKeyDown(KEY_LEFT)) cam.x -= sp;
@@ -1363,6 +1448,7 @@ void CadEditor::beginSelectPress() {
     dragStart = mouseWorld;
     dragStartPx = m;
     dragMoved = false;
+    dragRefused = false;
     dragging = true;
     if (g >= 0) dragGrip = grips[g];
     else dragGrip = {mouseWorld, G_MOVE, -1};
@@ -1431,7 +1517,7 @@ void CadEditor::handleCanvasMouse() {
 
 void CadEditor::updateSnap() {
     bool inTerm = termId >= 0;
-    bool zoneTool = inTerm && (ttool == TTool::Secured || ttool == TTool::Intl);
+    bool zoneTool = inTerm && (ttool == TTool::Secured || ttool == TTool::Intl || ttool == TTool::Plan);
     bool area3rd = ((!inTerm && isAreaTool(tool)) || zoneTool) && rectMode && pend.size() == 2;
     bool noBase = pend.empty() || area3rd || (!inTerm && tool == Tool::Stand) || (inTerm && ttool == TTool::Jetway);
     const Vec2* base = noBase ? nullptr : &pend.back();
@@ -1534,6 +1620,35 @@ void CadEditor::drawPoly(const PolyArea& p, EntType t) {
     std::vector<int> tris = triangulate(p.pts);
     for (size_t k = 0; k + 2 < tris.size(); k += 3) DrawTriangle(sp[tris[k]], sp[tris[k + 1]], sp[tris[k + 2]], f);
     for (int i = 0; i < n; i++) neonLine(sp[i], sp[(i + 1) % n], c, selected ? 1.8f : 1.0f);
+    if (t == EntType::VehiclePark && !isDepot(p.kind)) {   // the bays, and where the vehicles drive in and out
+        const ParkLayout& l = parkLayout(*ap, p);
+        for (auto& e : l.exits) DrawLineEx(w2s(e.first), w2s(e.second), 3.0f * U, Fade(cOk, 0.85f));
+        if (kBayWidth * zoom > 2.5f * U)
+            for (auto& b : l.bays) {
+                Vec2 nn = Vec2{cosf(b.rot), sinf(b.rot)} * (b.depth * 0.5f), ss = perp(normalize(nn)) * (kBayWidth * 0.5f);
+                Color lc = Fade(c, 0.45f);
+                DrawLineV(w2s(b.pos - nn - ss), w2s(b.pos + nn - ss), lc);
+                DrawLineV(w2s(b.pos - nn + ss), w2s(b.pos + nn + ss), lc);
+                DrawLineV(w2s(b.pos - nn - ss), w2s(b.pos - nn + ss), lc);
+            }
+    }
+    if (t == EntType::FreeZone && p.kind != FK_PLAIN) {   // what is on it, and the way on foot to the doors
+        const LandLayout& l = landLayout(p);
+        auto outline = [&](Vec2 c, float rot, float len, float wid, Color lc) {
+            Vec2 a = Vec2{cosf(rot), sinf(rot)} * (len * 0.5f), s = perp(normalize(a)) * (wid * 0.5f);
+            Vector2 q[4] = {w2s(c - a - s), w2s(c + a - s), w2s(c + a + s), w2s(c - a + s)};
+            for (int i = 0; i < 4; i++) DrawLineV(q[i], q[(i + 1) % 4], lc);
+        };
+        Color lc = Fade(c, 0.5f);
+        const bool car = landCars(p.kind);
+        if (2.5f * zoom > 2.5f * U) for (auto& b : l.bays) outline(b.pos, b.rot, car ? 5.0f : p.kind == FK_BUS ? 12.0f : 4.6f, car ? 2.5f : p.kind == FK_BUS ? 2.6f : 2.0f, lc);
+        for (auto& k : l.tracks) outline(k.pos, k.rot, l.L - 2, 3.0f, Fade(c, 0.8f));
+        if (selected && !dragging)
+            for (auto& k : landPlan(*ap).places)
+                if (k.id == p.id)
+                    for (auto& w : k.ways)
+                        for (size_t i = 0; i + 1 < w.pts.size(); i++) dashLine(w2s(w.pts[i]), w2s(w.pts[i + 1]), 5.0f * U, 4.0f * U, Fade(cOk, 0.8f), (float)U);
+    }
     // corners are always highlighted so they are easy to grab
     float h = 2.5f * U;
     for (int i = 0; i < n; i++) DrawRectangleLinesEx({sp[i].x - h, sp[i].y - h, 2 * h, 2 * h}, (float)U, c);
@@ -1545,7 +1660,13 @@ void CadEditor::drawPoly(const PolyArea& p, EntType t) {
         const char* label = t == EntType::Apron ? TextFormat("APRON %s", p.name.c_str())
                           : t == EntType::VehiclePark ? TextFormat("P  %s", vparkName(p.kind))
                           : t == EntType::Tower ? TextFormat("TWR %s  %.0f m", p.name.c_str(), p.height) : p.name.c_str();
-        if (t == EntType::Apron) centredText(label, cc.x, cc.y - 26.0f * U * fminf(1.0f, zoom), Fade(c, 0.9f));
+        if (t == EntType::FreeZone && p.kind != FK_PLAIN) {   // its sign, like the ones on the road
+            float s = 13.0f * U;
+            DrawRectangleRounded({cc.x - s, cc.y - s, 2 * s, 2 * s}, 0.25f, 6, p.kind == FK_TAXI ? Color{236, 178, 30, 255} : Color{30, 96, 200, 255});
+            gfx::icon(freeIcon(p.kind), cc.x - 9.0f * U, cc.y - 9.0f * U, 18, p.kind == FK_TAXI ? BLACK : WHITE);
+            const LandLayout& l = landLayout(p);
+            centredText(!l.ok ? "TOO SMALL" : landCars(p.kind) ? TextFormat("%d CARS", l.cars) : TextFormat("%.0f / HOUR", l.perHour), cc.x, cc.y + s + 3.0f * U, l.ok ? c : cWarn);
+        } else if (t == EntType::Apron) centredText(label, cc.x, cc.y - 26.0f * U * fminf(1.0f, zoom), Fade(c, 0.9f));
         else centredText(label, cc.x, cc.y, c);
     }
 }
@@ -1691,6 +1812,18 @@ void CadEditor::drawEntities() {
         if (!visible(t)) continue;
         for (auto& p : ap->polys(t)) drawPoly(p, t);
     }
+    if (visible(EntType::Terminal))
+        for (auto& t : ap->terminals)   // upper floors that reach out further than the ground floor: no stands or paths there
+            for (size_t fi = 1; fi < t.floors.size(); fi++) {
+                const std::vector<Vec2>& o = t.floors[fi].outline;
+                if (!hasOverhang(t, (int)fi)) continue;
+                Vec2 mn = o[0];
+                for (size_t i = 0; i < o.size(); i++) {
+                    dashLine(w2s(o[i]), w2s(o[(i + 1) % o.size()]), 6.0f * U, 4.0f * U, Fade(typeColor(EntType::Terminal), 0.8f), (float)U);
+                    if (o[i].y < mn.y) mn = o[i];
+                }
+                if (zoom > 0.5f) { Vector2 lp = w2s(mn); txt(TextFormat("F%d ABOVE", (int)fi), lp.x + 5.0f * U, lp.y + 4.0f * U, Fade(typeColor(EntType::Terminal), 0.9f)); }
+            }
     if (visible(EntType::Tower))
         for (auto& t : ap->towers) {   // the cab on top; selected: what the controllers see of each runway end
             Vec2 c = polyCentroid(t.pts);
@@ -1755,7 +1888,10 @@ void CadEditor::drawEntities() {
             drawStandShape(s, noApron || clash ? cWarn : cStand, isSel(EntType::Stand, s.id), true);
             if (noApron || clash) {
                 Vector2 q = w2s(s.pos);
-                centredText(noApron ? "NO APRON" : "OVERLAPS A STAND", q.x, q.y + 24.0f * U, cWarn);
+                Vec2 sc[4];
+                s.corners(sc);
+                std::string fl = noApron ? "" : underUpperFloor(*ap, std::vector<Vec2>(sc, sc + 4));
+                centredText(noApron ? "NO APRON" : fl.empty() ? "OVERLAPS A STAND" : ("UNDER " + fl).c_str(), q.x, q.y + 24.0f * U, cWarn);
             }
         }
     drawJetways();
@@ -1778,10 +1914,10 @@ void CadEditor::drawJetways() {
             int fi = std::max(0, std::min(floorIdx, (int)t->floors.size() - 1));
             if (t->id != termId || (gfi != fi && f2 != fi)) continue;
         }
-        bool tooFar = standTerminalGap(s, *t) > kJetwayMaxGap + 0.01f;
+        bool tooFar = standTerminalGap(s, *t, gfi) > kJetwayMaxGap + 0.01f;
         Color c = tooFar ? cWarn : WHITE;
         Vec2 gp = g->pos, out = normalize(s.pos - g->pos);
-        nearestWall(*t, g->pos, gp, out);
+        nearestWall(*t, g->pos, gp, out, gfi);
         float sg = jetSide(s, g->pos);   // the bridge docks on the side its gate is on
         Vec2 door = s.pos + s.nose() * (s.length * 0.24f) + s.side() * (sg * (s.width * 0.05f + 1.8f)), rotunda, cab;
         jetwayLayout(gp, out, door, s.side() * sg, rotunda, cab);
@@ -1793,6 +1929,11 @@ void CadEditor::drawJetways() {
         };
         corridor(gp, rotunda, 1.5f);       // fixed corridor into the stand area
         corridor(rotunda, cab, 1.3f);      // telescopic corridor to the aircraft
+        if (s.bridges == 2) {              // a double bridge: the second one, to the second door
+            JetGeom two = jetGeom(*ap, s, nullptr, true);
+            corridor(two.rotunda, two.cab, 1.3f);
+            DrawCircleLines((int)w2s(two.rotunda).x, (int)w2s(two.rotunda).y, fmaxf(2.4f * zoom, 2.0f * U), c);
+        }
         Vector2 rs = w2s(rotunda), cs2 = w2s(cab);
         DrawCircleV(rs, 2.4f * zoom, BLACK);
         DrawCircleLines((int)rs.x, (int)rs.y, fmaxf(2.4f * zoom, 2.0f * U), c);
@@ -1801,7 +1942,7 @@ void CadEditor::drawJetways() {
         DrawCircleLines((int)cs2.x, (int)cs2.y, 3.0f * U, c);
         if (zoom > 1.0f) {
             Vector2 m = w2s((rotunda + cab) * 0.5f);
-            txt(tooFar ? "JETWAY: STAND TOO FAR" : s.gate2Id >= 0 ? "JETWAY, 2 FLOORS" : "JETWAY", m.x + 6.0f * U, m.y - 12.0f * U, c);
+            txt(tooFar ? "JETWAY: STAND TOO FAR" : s.bridges == 2 ? (s.gate2Id >= 0 ? "DOUBLE JETWAY, 2 FLOORS" : "DOUBLE JETWAY") : s.gate2Id >= 0 ? "JETWAY, 2 FLOORS" : "JETWAY", m.x + 6.0f * U, m.y - 12.0f * U, c);
         }
     }
 }
@@ -2258,7 +2399,7 @@ void CadEditor::pathCodeLines(float width, int pathId) {
     }
     infoLine(TextFormat(pathId >= 0 ? "ITS STANDS: UP TO CODE %c" : "BIGGEST STAND: CODE %c", need), cDosCyan);
     if (code < need) infoLine(TextFormat("TOO NARROW: CLICK %c (%.4g m)", need, taxiWidthNeed(need)), cWarn);
-    else if (pathId >= 0 && code > need) infoLine(TextFormat("CODE %c WOULD BE ENOUGH", need), cDosGray);
+    else if (pathId >= 0 && taxiWidthNeed(code) > taxiWidthNeed(need)) infoLine(TextFormat("CODE %c WOULD BE ENOUGH", need), cDosGray);
 }
 
 // One row of the side screen-menu. Returns true when clicked.
@@ -2292,7 +2433,7 @@ void CadEditor::drawSettingsItems(float& y) {
     if (sideItem(y, "REDO", false, WHITE)) redo();
     if (sideItem(y, "ERASE", false, WHITE)) deleteSelection();
     y += 4.0f * U;
-    if (sideItem(y, "SAVE:", false, WHITE)) doSave();
+    if (sideItem(y, "SAVE:", false, WHITE)) result = Result::Save;
     if (sideItem(y, "3D VIEW", false, cDosYel)) result = Result::View3D;
     if (sideItem(y, TextFormat("GUIDE: %s", guideOn ? "ON" : "OFF"), false, cOk)) guideOn = !guideOn;
     if (sideItem(y, TextFormat("HINTS: %s", hintsOn ? "ON" : "OFF"), false, cOk)) hintsOn = !hintsOn;
@@ -2338,7 +2479,8 @@ void CadEditor::drawProps() {
         infoLine("NEW TAXI PATH", cDosYel);
         infoLine("WIDTH FOR CODE (CLICK):", cDosCyan);
         char cur = codeForTaxiWidth(pathWidth);
-        if (int k = propButtons({"A", "B", "C", "D", "E", "F"}, cur ? cur - 'A' : -1); k >= 0) {
+        if (int k = propButtons({"A", "B", "C", "D", "E + F"}, cur ? std::min(4, cur - 'A') : -1); k >= 0) {   // (E and F need the same width)
+            if (k == 4) k = 5;
             pathWidth = taxiWidthNeed((char)('A' + k));
             say("Taxi path width = %.4g m: the wheels of code %c aircraft and smaller.", pathWidth, 'A' + k);
         }
@@ -2477,16 +2619,14 @@ void CadEditor::drawProps() {
         v = boardingName(s->boarding);
         if (field("BOARDING", v, "s.board") && !v.empty()) {
             char c = (char)toupper(v[0]);
-            if (c == 'J') say("Jetways are built in the terminal editor: select the terminal, EDIT FLOORS, GATE > STANDS, click a jetway gate (floor 1 or 2), then this stand.");
+            if (c == 'J') say("Jetways are built in the terminal editor: select the terminal, EDIT FLOORS, JETWAY, click a jetway gate (floor 1 or 2), then this stand.");
             else if ((c == 'W' || c == 'S') && !nearT && s->use == 0)
                 say("Stand %s is %.0f m from the terminal: passengers walk only from a stand within %.0f m of it. This is a remote stand - they go by apron bus.",
                     s->name.c_str(), gap, kJetwayMaxGap);
             else if (c == 'W' || c == 'S' || c == 'B') {
                 pushUndo();
                 s->boarding = c == 'W' ? Boarding::Walk : c == 'B' ? Boarding::Bus : Boarding::StairCar;
-                const TermItem* g0 = ap->findGate(s->gateId);
-                if (g0 && g0->type == ItemType::Gate) s->gateId = -1;   // no bridge any more
-                s->gate2Id = -1;
+                s->gateId = s->gate2Id = -1;   // no bridge any more
                 changed();
                 if (ap->busGateCount() == 0) say("Add a GROUND GATE on the ground floor of a terminal: that is where these passengers go in and out.");
             }
@@ -2495,7 +2635,7 @@ void CadEditor::drawProps() {
         v = s->use == 1 ? "-" : standClassName(s->cls());
         field("CLASS", v, nullptr);
         if (s->use == 0 && s->boarding != Boarding::Jetway && ap->busGateCount() == 0) infoLine("NO GROUND GATE IN ANY TERMINAL", cWarn);
-        {
+        if (s->boarding == Boarding::Jetway || s->use == 1) {
             const TermItem* g = ap->gateOfStand(*s);
             v = g ? g->name : s->use == 1 ? "-" : "NONE !";
             if (g && s->gate2Id >= 0) {
@@ -2503,18 +2643,25 @@ void CadEditor::drawProps() {
                 if (g2 && g2 != g) v += " + " + g2->name;
             }
             field("GATE", v, nullptr);
+        } else {   // no gate of its own: whichever ground gate is free
+            int nd = (int)ap->groundGates(*s, 0).size(), ni = (int)ap->groundGates(*s, 1).size();
+            v = nd + ni ? TextFormat("ANY OF %d GROUND", nd + ni) : "NONE !";
+            field("GATE", v, nullptr);
+            if (nd + ni) infoLine(nd && ni ? TextFormat("%d DOMESTIC, %d INTERNATIONAL", nd, ni) : ni ? "INTERNATIONAL FLIGHTS ONLY" : "DOMESTIC FLIGHTS ONLY", cDosGray);
         }
-        if (s->boarding != Boarding::Jetway && s->gate2Id >= 0) {   // two ground gates: domestic and international
-            const PolyArea* ta = nullptr;
-            int fd = 0, fa = 0;
-            const TermItem* gd = ap->gateOfStand(*s, &ta, &fd, false, 0);
-            const TermItem* gi = ap->gateOfStand(*s, &ta, &fa, false, 1);
-            v = gd ? gd->name : "-";
-            field("DOMESTIC", v, nullptr);
-            v = gi ? gi->name : "-";
-            field("INTERNATIONAL", v, nullptr);
-            std::string bp = ap->bridgeProblem(*s);
-            if (!bp.empty()) infoLine(bp.c_str(), cWarn);
+        if (canDoubleBridge(*s)) {   // a big stand: a second tunnel to the second door
+            infoLine("PASSENGER BRIDGE (CLICK):", cDosGray);
+            Stand one = *s, two = *s;
+            one.bridges = 1;
+            two.bridges = 2;
+            std::string price = moneyText(bridgePrice(two) - bridgePrice(one));
+            if (int k = propButtons({"SINGLE", TextFormat("DOUBLE  +%s", price.c_str())}, s->bridges == 2 ? 1 : 0); k >= 0 && k + 1 != s->bridges) {
+                pushUndo();
+                s->bridges = k + 1;
+                changed();
+                if (k) say("Stand %s: DOUBLE BRIDGE - wide-body aircraft board and leave through two doors at once, and their airlines pay a quarter more for the stand. DOUBLEJET doubles every bridge of a code D, E or F stand.", s->name.c_str());
+                else say("Stand %s: a single bridge again.", s->name.c_str());
+            }
         }
         if (s->boarding == Boarding::Jetway && s->gate2Id >= 0) {
             // a bridge to jetway gates on two floors: what each is for
@@ -2568,7 +2715,7 @@ void CadEditor::drawProps() {
             say(k ? "Stand %s: GENERAL AVIATION - private aircraft park here (King Air to business jets, the bigger the stand the bigger the jet); they pay landing, parking by the hour and handling."
                   : "Stand %s: AIRLINE flights (contracts).", s->name.c_str());
         }
-        infoLine(s->use ? "PRIVATE AIRCRAFT: CFO SETS THEIR FEES" : "AIRLINE CONTRACTS (COO)", cDosGray);
+        infoLine(s->use ? "PRIVATE AIRCRAFT: FEES IN FINANCE" : "AIRLINE CONTRACTS (OPERATIONS)", cDosGray);
     } else if (sel.type == EntType::Road && ap->findRoad(sel.id)) {
         TaxiPath* p = ap->findRoad(sel.id);
         infoLine(TextFormat("SERVICE ROAD %s", p->name.c_str()), cDosYel);
@@ -2586,7 +2733,8 @@ void CadEditor::drawProps() {
         if (field("NAME", v, "p.name") && !v.empty()) { pushUndo(); p->name = v; changed(); }
         infoLine("WIDTH FOR CODE (CLICK):", cDosCyan);
         char cur = codeForTaxiWidth(p->width);
-        if (int k = propButtons({"A", "B", "C", "D", "E", "F"}, cur ? cur - 'A' : -1); k >= 0) {
+        if (int k = propButtons({"A", "B", "C", "D", "E + F"}, cur ? std::min(4, cur - 'A') : -1); k >= 0) {
+            if (k == 4) k = 5;
             pushUndo();
             p->width = taxiWidthNeed((char)('A' + k));
             changed();
@@ -2601,6 +2749,10 @@ void CadEditor::drawProps() {
         field("POINTS", v, nullptr);
         v = p->dir == 0 ? "BOTH WAYS" : p->dir == 1 ? "START -> END" : "END -> START";
         field("DIRECTION", v, nullptr);
+        if (pathOnGrass(*ap, p->pts, p->width)) {
+            infoLine("PART OF IT RUNS OVER GRASS", cWarn);
+            if (propButton("LAY A TAXIWAY UNDER IT")) { pavePaths(p->id); return; }
+        }
         if (propButton("CHANGE DIRECTION")) {
             pushUndo();
             p->dir = (p->dir + 1) % 3;
@@ -2653,10 +2805,49 @@ void CadEditor::drawProps() {
                 field("HOLDS", v, nullptr);
                 infoLine("FUEL TRUCKS REFILL HERE", cDosGray);
             } else {
-                int nb = parkBayCount(*a);
-                v = std::to_string(nb);
+                const ParkLayout& pl = parkLayout(*ap, *a);
+                v = std::to_string(pl.bays.size());
                 field("BAYS", v, nullptr);
+                v = std::to_string(pl.exits.size());
+                field("EXIT SIDES", v, nullptr);
+                if (pl.exits.empty()) infoLine("NO APRON OR ROAD TOUCHES IT !", cWarn);
+                else infoLine("GREEN = VEHICLES LEAVE HERE", cOk);
                 infoLine("ALL KINDS OF VEHICLE PARK HERE", cDosGray);
+            }
+        }
+        if (sel.type == EntType::FreeZone) {
+            infoLine("WHAT IT IS (CLICK):", cDosGray);
+            int k = -1;
+            if (freeKindTiles(propY, a->kind, &k) && k != a->kind) {
+                pushUndo();
+                a->kind = freeType = k;
+                if (k == FK_GARAGE && a->height < 6) a->height = 15;
+                changed();
+            }
+            infoLine(freeKind(a->kind).name, cDosYel);
+            if (a->kind == FK_GARAGE) {
+                infoLine("LEVELS:", cDosGray);
+                int lv = garageLevels(*a);
+                if (int d = propButtons({"-", std::to_string(lv), "+"}, 1); d == 0 || d == 2) {
+                    int n = std::max(2, std::min(kGarageMax, lv + d - 1));
+                    if (n != lv) { pushUndo(); a->height = n * kGarageLevel; changed(); }
+                }
+            }
+            if (a->kind != FK_PLAIN && !dragging) {
+                const LandLayout& l = landLayout(*a);
+                if (landCars(a->kind)) { v = std::to_string(l.cars); field("CARS", v, nullptr); }
+                else if (l.ok) { v = num(l.perHour, 0); field("PEOPLE / HOUR", v, nullptr); }
+                for (auto& q : landPlan(*ap).places) {
+                    if (q.id != a->id) continue;
+                    if (!q.problem.empty()) infoLine(q.lay->ok ? "NO WAY TO A DOOR - SEE HINTS" : "TOO SMALL - SEE HINTS", cWarn);
+                    else { v = num(q.nearest(), 0) + " m"; field("WALK TO DOOR", v, nullptr); }
+                }
+                if (sim) {
+                    LandUse u = sim->landUse(a->id);
+                    if (landCars(a->kind)) { v = std::to_string((int)u.cars); field("PARKED NOW", v, nullptr); }
+                    v = std::to_string(u.people + u.peopleY);
+                    field("USED BY (2 DAYS)", v, nullptr);
+                }
             }
         }
         if (sel.type == EntType::Tower) {
@@ -2668,7 +2859,7 @@ void CadEditor::drawProps() {
                 for (Vec2 e : {rw.a, rw.b}) { ends++; seen += towerSight(*ap, c, a->height, e, a->id).empty(); }
             infoLine(TextFormat("SEES %d OF %d RUNWAY ENDS", seen, ends), seen == ends ? cOk : cWarn);
             infoLine("GREEN = IN SIGHT, RED = HIDDEN", cDosGray);
-            infoLine("RUNWAY USE: COO > RUNWAYS", cDosGray);
+            infoLine("RUNWAY USE: OPERATIONS > RUNWAYS", cDosGray);
         }
         if (sel.type == EntType::Apron) {
             int n = 0;
@@ -2722,6 +2913,45 @@ void CadEditor::drawProps() {
     if (editCommit) { editCommit = false; editKey.clear(); }  // field vanished before it could commit
 }
 
+void CadEditor::pickFreeKind(int kind) {
+    setTool(Tool::FreeZone);
+    freeType = kind;
+    const FreeKindDef& k = freeKind(kind);
+    if (kind == FK_PLAIN) say("FREE ZONE: plain ground in front of the terminal. Car parks and stations: the pictures below it.");
+    else say("%s: draw its place near an entrance, about %.0f x %.0f m. %s.", k.name, k.l0, k.w0, k.help);
+}
+
+// Six pictures in two rows: car park, garage, taxis; bus, metro, railway.
+bool CadEditor::freeKindTiles(float& y, int active, int* picked) {
+    static const int order[6] = {FK_CARPARK, FK_GARAGE, FK_TAXI, FK_BUS, FK_METRO, FK_TRAIN};
+    const bool ph = phone();
+    const float g = ph ? tui::pad() : 3.0f * U, x0 = ph ? side.x : side.x + 6.0f * U, W = ph ? side.width : side.width - 12.0f * U;
+    const float w = (W - 2 * g) / 3, h = ph ? tui::unit() * 1.3f : 26.0f * U, ic = (ph ? h * 0.5f : 15.0f * U);
+    bool hit = false;
+    y += 2.0f * U;
+    for (int i = 0; i < 6; i++) {
+        int k = order[i];
+        Rectangle r = {x0 + (i % 3) * (w + g), y + (i / 3) * (h + g), w, h};
+        bool on = active == k, hov = false;
+        const Color sign = k == FK_TAXI ? Color{236, 178, 30, 255} : Color{70, 140, 255, 255};
+        if (ph) {
+            if (tui::button(r, "", on ? tui::On : tui::Normal)) { hit = true; *picked = k; }
+        } else {
+            uiNote(freeKind(k).name, r);
+            hov = !helpOn && CheckCollisionPointRec(GetMousePosition(), r);
+            DrawRectangleRec(r, on ? cDosYel : hov ? cDosCyan : Color{0, 0, 90, 255});
+            DrawRectangleLinesEx(r, (float)U, cDosCyan);
+            if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { hit = true; *picked = k; }
+        }
+        gfx::icon(freeIcon(k), r.x + (w - ic) * 0.5f, r.y + 2.0f * U, ic / U, on || hov ? BLACK : sign);
+        static const char* const nm[6] = {"CARS", "GARAGE", "TAXI", "BUS", "METRO", "TRAIN"};
+        if (ph) tui::textCentred(nm[i], {r.x, r.y + h * 0.58f, w, h * 0.4f}, tui::smallPx(), on ? BLACK : WHITE);
+        else txt(nm[i], r.x + (w - txtW(nm[i])) * 0.5f, r.y + h - 10.0f * U, on || hov ? BLACK : WHITE);
+    }
+    y += 2 * (h + g) + 2.0f * U;
+    return hit;
+}
+
 void CadEditor::drawSide() {
     DrawRectangleRec(side, cDosBlue);
     DrawLineEx({side.x, side.y}, {side.x, side.y + side.height}, (float)U, cDosCyan);
@@ -2768,10 +2998,14 @@ void CadEditor::drawSide() {
     zoneHeader(Zone::Terminal);
     toolItem("  TERMINAL:", Tool::Terminal);
     zoneHeader(Zone::Free);
-    toolItem("  FREEZONE:", Tool::FreeZone);
+    if (item("  FREEZONE:", tool == Tool::FreeZone && freeType == FK_PLAIN)) pickFreeKind(FK_PLAIN);
+    {
+        int k = -1;   // car parks, stations: their pictures
+        if (freeKindTiles(y, tool == Tool::FreeZone ? freeType : -1, &k)) pickFreeKind(k);
+    }
     toolItem("  ATC TOWER:", Tool::Tower);
     drawSettingsItems(y);
-    if (item("LOAD:", false)) doLoad();
+    if (item("LOAD:", false)) result = Result::Load;
     if (item("MAIN MENU", false)) result = Result::Menu;
 
     propY = y + 6.0f * U;
@@ -2833,7 +3067,9 @@ void CadEditor::drawHelp() {
         "  each gate is for - ARRIVALS / DEPARTURES (swap) or DOMESTIC / INTERNATIONAL.",
         "  QUEUE LINE: draw from where the first person waits back to where people join.",
         "  JETWAY GATE (floor 1-2) + JETWAY tool = bridge to a stand within 10 m.",
-        "  GROUND GATE (floor 0) + GATE > STANDS = its stands: near on foot, far by bus.",
+        "  GROUND GATE (floor 0): belongs to no stand. A flight on a stand without a bridge",
+        "  gets the one that is free; gates with 2 - 3 desks get the big aircraft.",
+        "  DOUBLE BRIDGE: select a code D, E or F stand with a jetway (or DOUBLEJET).",
         "  R = turn the object being placed or selected by 90 deg, Shift+R by 15 deg.",
         "  STAIRS / ESCALATOR / LIFT: one end on each floor at the same spot - placing",
         "  one adds its other end on the next floor. LINKFLOORS adds any missing ends.",
@@ -2856,8 +3092,8 @@ void CadEditor::drawHelp() {
         "GROUND SERVICE",
         "  SERVICE ROAD (RD) polyline for buses, fuel trucks and GSE; VEHICLE PARK (VP)",
         "  polygon for every kind of vehicle; KIND = FUEL DEPOT (or DEPOT) makes it",
-        "  the fuel farm. Stand BOARDING: W S B J. A stand may have 2 ground gates",
-        "  (domestic + international).",
+        "  the fuel farm. Stand BOARDING: W S B J. The vehicles leave a park on every",
+        "  side where it touches an apron or a service road.",
         "  Vehicles drive on aprons, in their parks and on service roads only.",
         "  STAND SIZE: select it, drag the arrow grips (sides = width, rear = length) or",
         "  click a CODE / WIDTH +5 / LENGTH +5 (5 m steps). The front edge stays. The outline in the",
@@ -2913,6 +3149,7 @@ CadEditor::Result CadEditor::frame() {
     if (termId >= 0 && CheckCollisionPointRec(m, palRect)) mouseInCanvas = false;
     if (tutStep >= 0 && CheckCollisionPointRec(m, tutRect)) mouseInCanvas = false;
     if (CheckCollisionPointRec(m, hintRect)) mouseInCanvas = false;   // (where the HINTS panel was last frame)
+    if (CheckCollisionPointRec(m, linkBtn)) mouseInCanvas = false;
     if (dbgMouse) { m = w2s(dbgMouseAt); mouseInCanvas = true; }   // screenshots: the cursor stands still here
     mouseWorld = s2w(m);
 
@@ -2930,6 +3167,7 @@ CadEditor::Result CadEditor::frame() {
     else { drawWingCorridor(); drawPending(); }
     drawGrips();
     drawOverlays();
+    linkBtn = {};
     if (tutStep >= 0) drawTutorialMarks();
     else if (guideOn) drawGuide();
     drawHints();
@@ -2944,9 +3182,19 @@ CadEditor::Result CadEditor::frame() {
     drawSide();
     drawTopBar();
     if (helpOn) drawHelp();
+    switch (navBar(navSim, ap, Nav::Design, dirty, !helpOn)) {
+        case Nav::Menu: result = Result::Menu; break;
+        case Nav::View3D: result = Result::View3D; break;
+        case Nav::Operations: result = Result::Operations; break;
+        case Nav::Finance: result = Result::Finance; break;
+        case Nav::Staff: result = Result::Staff; break;
+        case Nav::Save: result = Result::Save; break;
+        case Nav::Load: result = Result::Load; break;
+        default: break;
+    }
 
     // the operations pay for what was built: not more than the cash and what the bank still lends
-    if (result == Result::View3D && sim && tutStep < 0) {
+    if ((result == Result::View3D || result == Result::Operations || result == Result::Finance || result == Result::Staff) && sim && tutStep < 0) {
         std::string bp = sim->buildProblem(*ap);
         if (!bp.empty()) { say("%s", bp.c_str()); result = Result::Stay; }
     }

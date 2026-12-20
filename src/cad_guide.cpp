@@ -51,7 +51,7 @@ void CadEditor::drawGuide() {
             for (auto& it : f.items) {
                 count[(int)it.type]++;
                 if (!itemProblem(t, f, it).empty()) problems++;
-                if ((it.type == ItemType::Gate || it.type == ItemType::BusGate) && ap->standsOfGate(it.id) == 0) gatesNoStand++;
+                if (it.type == ItemType::Gate && ap->standsOfGate(it.id) == 0) gatesNoStand++;
             }
             for (auto& w : f.walls) {
                 if (w.kind == WK_CONVEYOR) belts++;
@@ -74,6 +74,10 @@ void CadEditor::drawGuide() {
                 if (floorIssue.empty()) floorIssue = is.text;
             }
         }
+    }
+    for (auto& p : overhangProblems(*ap)) {   // what lies under an upper floor and cannot
+        problems++;
+        if (firstIssue.empty()) firstIssue = p;
     }
     // a long text cut into lines that fit the panel
     auto wrap = [](const std::string& s, std::vector<std::string>& out) {
@@ -110,7 +114,7 @@ void CadEditor::drawGuide() {
                       TextFormat("Now: %d stand(s) unlinked, %d open end(s)", standsNoPath, openEnds),
                       runwayLinks ? "" : "No path reaches a runway yet."}});
     steps.push_back({"TAXIWAY SURFACES", !ap->taxiways.empty(), true,
-                     {"Pick TAXIWAY and draw the pavement", "around the taxi paths (rect or polygon)."}});
+                     {"A TAXI PATH over grass gets its own", "pavement. TAXIWAY draws more of it:", "wider bends, holding areas."}});
     steps.push_back({"TERMINAL OUTSIDE BOUNDARY", !ap->terminals.empty(), false,
                      {"Pick TERMINAL and draw the building", "outline beside the apron. Stands within",
                       "10 m of it can get a jetway."}});
@@ -146,12 +150,13 @@ void CadEditor::drawGuide() {
                       "lets arrivals out to the free zone and", "nobody back in. PASSPORT BOOTH for intl",
                       "arrivals, an ENTRANCE to leave through."}});
     steps.push_back({"BOARDING: JETWAY / BUS / STAIRS", !ap->stands.empty() && (jetways > 0 || busGates > 0) && !(busStands > 0 && busGates == 0) && gatesNoStand == 0 && standsNoGate == 0 && bridgeBad == 0, false,
-                     {"Every gate serves at least one stand.", "JETWAY GATE (floor 1 or 2): tool JETWAY,",
+                     {"JETWAY GATE (floor 1 or 2): tool JETWAY,",
                       "click the gate, then a stand within 10 m.", "A gate on another floor may share that",
-                      "bridge: board upstairs, arrive below.", "GROUND GATE (floor 0): GATE > STANDS,",
-                      "click the gate, then its stands - near", "ones on foot, far ones by apron bus.",
+                      "bridge: board upstairs, arrive below.", "GROUND GATE (floor 0): just place it. The",
+                      "flights on stands without a bridge take", "the one that is free: near stands on",
+                      "foot, far ones by apron bus.",
                       "International flights need a gate", "inside the INTL zone.",
-                      gatesNoStand ? TextFormat("Now: %d gate(s) serve no stand", gatesNoStand) : "",
+                      gatesNoStand ? TextFormat("Now: %d jetway gate(s) have no bridge", gatesNoStand) : "",
                       standsNoGate ? TextFormat("Now: %d stand(s) have no gate: a remote", standsNoGate) : "",
                       standsNoGate ? "stand needs a GROUND GATE on floor 0." : "",
                       bridgeBad ? TextFormat("Now: %d bridge(s) set DOMESTIC / INTL", bridgeBad) : "",
@@ -207,6 +212,7 @@ void CadEditor::drawGuide() {
     const char* f2 = "F2 = hide";
     txt(f2, x + w - txtW(f2) - 6.0f * U, ty, cDosGray);
     ty += lh + 2.0f * U;
+    bool linkable = current == 3 && !ap->paths.empty() && !ap->stands.empty();   // TAXI PATHS: stands without one
     for (int i = 0; i < (int)steps.size(); i++) {
         const Step& s = steps[i];
         Color c = s.done ? cOk : i == current ? cDosYel : s.optional ? cDosGray : WHITE;
@@ -216,6 +222,15 @@ void CadEditor::drawGuide() {
         if (i == current)
             for (auto& l : s.how) {
                 if (!l.empty()) txt(l.c_str(), tx + 22.0f * U, ty, cDosCyan);
+                else if (linkable) {   // (the empty line at the foot of the step takes a button)
+                    linkBtn = {tx + 22.0f * U, ty - 1.0f * U, txtW("JOIN THEM TO THE PATH BEHIND") + 10.0f * U, lh + 1.0f * U};
+                    bool hov = CheckCollisionPointRec(GetMousePosition(), linkBtn);
+                    DrawRectangleRec(linkBtn, hov ? WHITE : cDosCyan);
+                    txt("JOIN THEM TO THE PATH BEHIND", linkBtn.x + 5.0f * U, ty, BLACK);
+                    uiNote("LINK STANDS", linkBtn);
+                    if (hov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) joinStands();
+                    linkable = false;
+                }
                 ty += lh;
             }
     }

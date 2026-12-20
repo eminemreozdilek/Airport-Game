@@ -231,13 +231,12 @@ Tut2 tutorial2() {
     item(ap, k.term, 2, ItemType::EGate, kEgateOut, 180);
     for (Vec2 p : kGate2) k.gatesF2.push_back(item(ap, k.term, 2, ItemType::Gate, p));
     for (Vec2 p : kSeat2) item(ap, k.term, 2, ItemType::SeatBlock, p, 90);
-    // the bridges, and the ground gate for the remote stands
+    // the bridges (the remote stands need nothing: their flights get whichever ground gate is free)
     for (int i = 0; i < 2; i++) link(ap, k.term, 1, k.gatesF1[i], k.jetStands[i]);
     for (int i = 0; i < 2; i++) link(ap, k.term, 2, k.gatesF2[i], k.jetStands[2 + i]);
     // one bridge, two floors: stand 3 also gets a domestic gate right below its international one
     k.gateDual = item(ap, k.term, 1, ItemType::Gate, kGateDual);
     link(ap, k.term, 1, k.gateDual, k.jetStands[2]);
-    for (int sid : k.remoteStands) link(ap, k.term, 0, k.groundGate, sid);
     // ground service
     area(ap, EntType::VehiclePark, rect3(kParkBus[0], kParkBus[1], kParkBus[2]), VP_GSE);
     area(ap, EntType::VehiclePark, rect3(kParkFuel[0], kParkFuel[1], kParkFuel[2]), VP_DEPOT);

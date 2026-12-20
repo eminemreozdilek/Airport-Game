@@ -14,6 +14,8 @@ namespace {
 const int DX[8] = {1, -1, 0, 0, 1, 1, -1, -1}, DY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
 }
 
+static void markBays(DriveGrid& g, const Airport& ap);
+
 void DriveGrid::build(const Airport& ap) {
     w = h = 0;
     flag.clear();
@@ -35,6 +37,9 @@ void DriveGrid::build(const Airport& ap) {
     if ((long long)w * h > 4000000) { w = h = 0; return; }   // far too big: vehicles drive straight
     flag.assign((size_t)w * h, 0);
     stand.assign((size_t)w * h, -1);
+    // they drive under an upper floor that reaches out over the apron, but not through its columns
+    std::vector<Vec2> columns;
+    for (auto& t : ap.terminals) for (Vec2 q : overhangColumns(ap, t)) columns.push_back(q);
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++) {
             int c = y * w + x;
@@ -57,6 +62,7 @@ void DriveGrid::build(const Airport& ap) {
                 for (auto& rw : ap.runways) if (distPointSeg(p, rw.a, rw.b) <= rw.width * 0.5f + 8.0f) drive = false;
             if (drive)
                 for (auto& t : ap.terminals) if (t.pts.size() >= 3 && pointInPoly(p, t.pts)) drive = false;
+            if (drive && !road) for (Vec2 q : columns) if (dist(p, q) < cell * 0.7f) drive = false;
             if (drive) flag[c] = 1;
             for (size_t si = 0; si < ap.stands.size(); si++) {
                 const Stand& s = ap.stands[si];
@@ -64,6 +70,25 @@ void DriveGrid::build(const Airport& ap) {
                 if (fabsf(dot(d, s.nose())) <= s.length * 0.5f + 1.5f && fabsf(dot(d, s.side())) <= s.width * 0.5f + 1.5f) { stand[c] = (short)si; break; }
             }
         }
+    markBays(*this, ap);
+}
+
+// The parking bays: nobody drives across them while there is an aisle (route() charges for it).
+static void markBays(DriveGrid& g, const Airport& ap) {
+    for (auto& v : ap.vparks) {
+        if (isDepot(v.kind)) continue;
+        for (auto& b : parkLayout(ap, v).bays) {
+            Vec2 n = {cosf(b.rot), sinf(b.rot)}, s = perp(n);
+            float R = b.depth * 0.5f + 3;
+            int x0 = std::max(0, (int)((b.pos.x - R - g.org.x) / g.cell)), x1 = std::min(g.w - 1, (int)((b.pos.x + R - g.org.x) / g.cell));
+            int y0 = std::max(0, (int)((b.pos.y - R - g.org.y) / g.cell)), y1 = std::min(g.h - 1, (int)((b.pos.y + R - g.org.y) / g.cell));
+            for (int y = y0; y <= y1; y++)
+                for (int x = x0; x <= x1; x++) {
+                    Vec2 d = g.centre(y * g.w + x) - b.pos;
+                    if (fabsf(dot(d, n)) < b.depth * 0.5f + 0.6f && fabsf(dot(d, s)) < kBayWidth * 0.5f + 0.6f) g.flag[y * g.w + x] |= 2;
+                }
+        }
+    }
 }
 
 int DriveGrid::cellAt(Vec2 p) const {
@@ -155,7 +180,7 @@ bool DriveGrid::route(Vec2 from, Vec2 to, int sa, int sb, const std::vector<Grou
             int nc = ny * w + nx;
             if (closed[nc] || !open(nc, sa, sb, bl)) continue;
             if (k >= 4 && (!open(y * w + nx, sa, sb, bl) || !open(ny * w + x, sa, sb, bl))) continue;   // no cutting corners
-            float ng = g[c] + (k < 4 ? cell : cell * 1.4142f);
+            float ng = g[c] + (k < 4 ? cell : cell * 1.4142f) * (flag[nc] & 2 ? 4.0f : 1.0f);
             if (ng < g[nc]) { g[nc] = ng; par[nc] = c; q.push({ng + hOf(nc), nc}); }
         }
     }
@@ -167,7 +192,10 @@ bool DriveGrid::route(Vec2 from, Vec2 to, int sa, int sb, const std::vector<Grou
     auto los = [&](Vec2 a, Vec2 b) {
         int n = std::max(1, (int)ceilf(dist(a, b) / (cell * 0.4f)));
         for (int i = 0; i <= n; i++)
-            if (!open(cellAt(lerp(a, b, (float)i / n)), sa, sb, bl)) return false;
+            {
+                int c = cellAt(lerp(a, b, (float)i / n));
+                if (!open(c, sa, sb, bl) || (flag[c] & 2)) return false;   // (not across the bays: those only cell by cell)
+            }
         return true;
     };
     std::vector<Vec2> raw;
@@ -237,9 +265,9 @@ std::string vehicleReachProblem(const Airport& ap) {
         depotBay(v.pts, p, r);
         depots.push_back(p);
     }
-    // every airline stand: reached from a vehicle park
+    // every stand: reached from a vehicle park (private aircraft need the fuel truck and the tug too)
     for (auto& s : ap.stands) {
-        if (s.use != 0 || parks.empty()) continue;
+        if (parks.empty()) continue;
         bool ok = false;
         for (Vec2 from : parks) if (!ok && standReached(from, s)) ok = true;
         if (!ok && nBad++ < 4) bad += (bad.empty() ? "" : ", ") + std::string("STAND ") + s.name;

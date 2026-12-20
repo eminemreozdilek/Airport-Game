@@ -2,6 +2,7 @@
 // of the rows of small ones and the keys), a line of figures under it, and the offices drawn
 // larger into a picture of their own - the lens - that one finger moves about.
 #include "view3d.h"
+#include "gfx.h"
 #include "mobile.h"
 #include "sim.h"
 #include "touchui.h"
@@ -16,13 +17,13 @@ namespace {
 float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 }
 
-bool View3D::phoneBar(float W, float H) {
+Nav View3D::phoneBar(float W, float H) {
     (void)H;
     float T = tui::unit(), g = tui::pad();
     Rectangle bar = {0, 0, W, T + 2 * g};
     DrawRectangleRec(bar, cDosBlue);
     DrawLineEx({0, bar.height}, {W, bar.height}, 2, cDosCyan);
-    enum { MAP, OPEN, CLOSE, OPS, FIN, STAFF, BOARD, PAUSE, SLOWER, FASTER, CUT, FLOORDN, FLOORUP, NAMES, FOLLOW, BACK3D };
+    enum { MAP, OPEN, CLOSE, OPS, FIN, STAFF, BOARD, PAUSE, SLOWER, FASTER, SAVE, CUT, FLOORDN, FLOORUP, NAMES, FOLLOW, BACK3D };
     struct B { std::string label, sub; int id; bool on; float w; int style; };
     std::vector<B> bs;
     const Flight* sf = sim ? sim->flightById(sel) : nullptr;
@@ -38,6 +39,7 @@ bool View3D::phoneBar(float W, float H) {
             bs.push_back({sim->paused ? "RESUME" : "PAUSE", TextFormat("SPEED x%d", (int)sim->speed()), PAUSE, sim->paused, 1.2f, tui::Normal});
             bs.push_back({"-", "SLOWER", SLOWER, false, 0.8f, tui::Normal});
             bs.push_back({"+", "FASTER", FASTER, false, 0.8f, tui::Normal});
+            bs.push_back({"SAVE", unsaved ? "NOT SAVED" : "THE GAME", SAVE, false, 1, tui::Normal});
         }
         bs.push_back({"CUTAWAY", cut ? "ON" : "OFF", CUT, cut, 1.2f, tui::Normal});
         if (cut) {
@@ -55,19 +57,19 @@ bool View3D::phoneBar(float W, float H) {
     float sum = 0;
     for (auto& b : bs) sum += b.w;
     // the offices' tabs take the rest of the bar
-    static const char* const cooTabs[] = {"CONTRACTS", "SCHEDULE", "RESULTS", "TIMES", "RULES", "FLEET", "AIRCRAFT", "RUNWAYS"};
-    static const char* const cfoTabs[] = {"PROFIT", "AIRLINES", "FUEL", "CASH", "BANK"};
-    int nTabs = page == 1 ? 8 : page == 2 ? 5 : 0;
-    float tabsW = nTabs ? W * 0.5f : 0;
+    const std::vector<int> tabs = page == 1 || page == 2 ? Office::order(page) : std::vector<int>();
+    int nTabs = (int)tabs.size();
+    float tabsW = nTabs ? W * 0.56f : 0;
     float uw = std::min(T * 1.6f, (W - tabsW - g * (bs.size() + 2)) / sum);
     float x = g;
-    bool toMap = false;
+    Nav go = Nav::None;
     for (auto& b : bs) {
         Rectangle r = {x, g, uw * b.w, T};
         x += r.width + g;
         if (!tui::button(r, b.label.c_str(), b.on ? tui::On : b.style, b.sub.c_str())) continue;
         switch (b.id) {
-            case MAP: toMap = true; break;
+            case MAP: go = Nav::Design; break;
+            case SAVE: go = Nav::Save; break;
             case OPEN: if (sim->openProblem().empty()) sim->setOpen(true); break;
             case CLOSE: sim->setOpen(false); break;
             case OPS: page = 1; break;
@@ -97,10 +99,20 @@ bool View3D::phoneBar(float W, float H) {
         }
     }
     if (nTabs) {
-        std::vector<std::string> labs(cooTabs, cooTabs + 8);
-        if (page == 2) labs.assign(cfoTabs, cfoTabs + 5);
-        int k = tui::segments({W - tabsW - g, g, tabsW, T}, labs, tab[page]);
-        if (k >= 0) tab[page] = k;
+        // an icon for every page, its name small under it
+        float bw = (tabsW - g * (nTabs - 1)) / nTabs, x0 = W - tabsW - g, saveU = U;
+        for (int i = 0; i < nTabs; i++) {
+            Rectangle r = {x0 + i * (bw + g), g, bw, T};
+            bool on = tabs[i] == office.tab[page];
+            if (tui::button(r, "", on ? tui::On : tui::Normal)) office.tab[page] = tabs[i];
+            float ic = std::min(bw * 0.62f, T * 0.5f);
+            U = 1;   // (the icon's size is in pixels here)
+            gfx::icon((gfx::Ico)Office::tabIcon(page, tabs[i]), r.x + (bw - ic) / 2, r.y + T * 0.10f, ic, on ? BLACK : cDosYel);
+            U = saveU;
+            const char* nm = Office::tabName(page, tabs[i]);
+            float np = tui::fitPx(nm, T * 0.2f, bw - 4);
+            tui::text(nm, r.x + (bw - txtPxW(nm, np)) / 2, r.y + T * 0.70f, np, on ? BLACK : WHITE);
+        }
     }
     // the figures, in a line under the bar
     Rectangle fig = {0, bar.height, W, topY - bar.height};
@@ -115,10 +127,10 @@ bool View3D::phoneBar(float W, float H) {
     if (page) f += "      ONE FINGER MOVES THE PAGE";
     else f += "      DRAG = TURN   PINCH = ZOOM   2 FINGERS = MOVE   TAP AN AIRCRAFT / A PERSON = WHAT IT DOES";
     tui::text(f.c_str(), 2 * g, fig.y + (fig.height - px) * 0.5f, tui::fitPx(f.c_str(), px, W - 4 * g), WHITE);
-    return toMap;
+    return go;
 }
 
-void View3D::phoneOffice(float W, float H, Vector2 mp, bool click) {
+void View3D::phoneOffice(float W, float H, Vector2 mp) {
     Rectangle area = {0, topY, W, H - topY};
     // the offices were made for 1280 x 720 at U = 1: drawn that large with readable lettering, they are
     // bigger than a phone's screen - the picture is moved about with a finger
@@ -150,7 +162,7 @@ void View3D::phoneOffice(float W, float H, Vector2 mp, bool click) {
     uiMute(true);
     BeginTextureMode(lens);
     ClearBackground(BLACK);
-    officePage(vw, vh, mv, click && on);
+    officePage(vw, vh, mv);
     EndTextureMode();
     uiMute(false);
     U = saveU;

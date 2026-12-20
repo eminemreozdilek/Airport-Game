@@ -16,17 +16,22 @@ TEST(wing_room_table) {
         char c = (char)('A' + i);
         float a = wingClearNeed(c, true), o = wingClearNeed(c, false);
         CHECK(a >= icaoApron[i] && a < icaoApron[i] + 5 && fmodf(a, 5) == 0);
-        CHECK(o >= icaoOff[i] && o < icaoOff[i] + 5 && fmodf(o, 5) == 0);
+        CHECK((o >= icaoOff[i] || c == 'F') && o < icaoOff[i] + 5 && fmodf(o, 5) == 0);   // (F: just below)
         CHECK(o >= a);
     }
     CHECK_EQ(wingClearNeed('C', true), 25.0f);
     CHECK_EQ(wingClearNeed('E', false), 45.0f);
+    // code F: the dashed lines beside a taxi path are 100 m apart, on an apron and off it
+    CHECK_EQ(2 * wingClearNeed('F', true), 100.0f);
+    CHECK_EQ(2 * wingClearNeed('F', false), 100.0f);
     CHECK_EQ(wingCodeFor(30, true), 'C');
     CHECK_EQ(wingCodeFor(40, true), 'E');
     CHECK_EQ(wingCodeFor(40, false), 'D');
     CHECK_EQ(wingCodeFor(10, false), 0);
     // the paved width is for the wheels
-    CHECK_EQ(codeForTaxiWidth(23), 'E');
+    CHECK_EQ(codeForTaxiWidth(23), 'F');   // E and F need the same: a path made for a 777 takes an A380
+    CHECK_EQ(taxiWidthNeed('F'), taxiWidthNeed('E'));
+    CHECK_EQ(codeForTaxiWidth(22), 'D');
     CHECK_EQ(codeForTaxiWidth(18), 'D');
     CHECK_EQ(codeForTaxiWidth(15), 'C');
     CHECK_EQ(codeForTaxiWidth(5), 0);
@@ -137,6 +142,25 @@ TEST(wing_room_is_planned_for_the_stands_a_path_serves) {
     CHECK(pid >= 0);
 }
 
+TEST(taxi_path_width_of_code_e_takes_an_a380) {
+    // the same path width for E and F (23 m): an airport with F stands, every taxi path made for a 777
+    Airport ap;
+    CHECK(ap.load("tests/data/user_pier.apt"));
+    const AircraftInfo* a380 = aircraftById("A388");
+    CHECK(a380 && a380->code == 'F');
+    auto problem = [&](float width) {
+        for (auto& p : ap.paths) p.width = width;
+        ap.resolve();
+        Sim sim;
+        sim.attach(&ap, "");
+        return sim.typeProblem(a380, 800);
+    };
+    std::string at23 = problem(taxiWidthNeed('E')), at22 = problem(22);
+    CHECK_MSG(at23.empty(), "23 m: " + at23);
+    CHECK_MSG(!at22.empty(), "22 m is too narrow");
+    printf("\n        22 m: %s", at22.c_str());
+}
+
 TEST(taxi_path_width_set_by_code) {
     // the player picks a size code, not metres: CODE D with the taxi path tool in hand makes the next
     // path 18 m wide; with a path selected it widens that path, and the wheels of that code fit it
@@ -144,7 +168,7 @@ TEST(taxi_path_width_set_by_code) {
     CHECK(!ap.paths.empty());
     if (ap.paths.empty()) return;
     CadEditor cad;
-    cad.open(&ap, "");
+    cad.open(&ap);
     cad.debugTool(3, {}, {0, 0});   // Tool::TaxiPath
     cad.debugCommand("CODE B");
     CHECK(fabsf(cad.debugPathWidth() - 10.5f) < 0.01f);
@@ -153,6 +177,5 @@ TEST(taxi_path_width_set_by_code) {
     cad.debugSelect(EntType::TaxiPath, 0);
     std::string said = cad.debugCommand("CODE e");
     CHECK_MSG(fabsf(ap.paths[0].width - 23) < 0.01f, said);
-    CHECK_EQ(codeForTaxiWidth(ap.paths[0].width), 'E');
-    for (char c = 'A'; c <= 'F'; c++) CHECK_EQ(codeForTaxiWidth(taxiWidthNeed(c)), c);   // the two tables agree
+    for (char c = 'A'; c <= 'F'; c++) CHECK_EQ(codeForTaxiWidth(taxiWidthNeed(c)), c == 'E' ? 'F' : c);   // the two tables agree
 }

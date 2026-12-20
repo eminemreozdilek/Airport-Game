@@ -1,5 +1,6 @@
 // test_airport.cpp - the data model: saving and loading, the rules resolve() keeps, and what the
 // editor does when an object is placed or a stand is linked (placeItem, linkStandToGate).
+#include "economy.h"
 #include "kit.h"
 #include "test.h"
 #include "tut2.h"
@@ -167,7 +168,8 @@ TEST(stands_overlap_only_when_they_share_ground) {
     CHECK(!standsOverlap(a, b));
 }
 
-TEST(link_ground_gate_far_stand_goes_by_bus) {
+// A ground gate belongs to no stand: nothing is linked, every stand without a bridge uses any of them.
+TEST(ground_gates_belong_to_no_stand) {
     Airport ap;
     area(ap, EntType::Apron, box(-100, -300, 300, 0));
     int t = area(ap, EntType::Terminal, box(0, 0, 100, 30));
@@ -175,14 +177,20 @@ TEST(link_ground_gate_far_stand_goes_by_bus) {
     int far = stand(ap, {200, -200}, 90);
     int near = stand(ap, {60, -30}, 90);
     int g = item(ap, t, 0, ItemType::BusGate, {20, 0});
-    CHECK(link(ap, t, 0, g, far));
-    CHECK(link(ap, t, 0, g, near));
     CHECK(ap.findStand(far)->boarding == Boarding::Bus);
     CHECK(ap.findStand(near)->boarding != Boarding::Bus);
     CHECK_EQ(ap.standsOfGate(g), 2);
+    bool changed = true;
+    std::string msg = linkStandToGate(ap, term(ap, t), 0, g, far, &changed);
+    CHECK_MSG(!changed && has(msg, "belongs to no stand"), msg);
+    // an older file that had it linked: the link is dropped, the gate still serves the stand
+    ap.findStand(far)->gateId = g;
+    ap.resolve();
+    CHECK_EQ(ap.findStand(far)->gateId, -1);
+    CHECK_EQ((int)ap.groundGates(*ap.findStand(far)).size(), 1);
 }
 
-TEST(remote_stand_with_a_domestic_and_an_international_ground_gate) {
+TEST(remote_stand_takes_both_kinds_of_flight_with_a_ground_gate_in_each_zone) {
     Airport ap;
     area(ap, EntType::Apron, box(-100, -300, 300, 0));
     int t = area(ap, EntType::Terminal, box(0, 0, 100, 30));
@@ -191,25 +199,56 @@ TEST(remote_stand_with_a_domestic_and_an_international_ground_gate) {
     zone(ap, t, 0, TZoneType::Intl, box(50, 0, 100, 15));
     int far = stand(ap, {200, -200}, 90);
     int gDom = item(ap, t, 0, ItemType::BusGate, {20, 0});
+    CHECK_EQ(ap.standServes(*ap.findStand(far)), 1);
     int gInt = item(ap, t, 0, ItemType::BusGate, {80, 0});
-    CHECK(link(ap, t, 0, gDom, far));
-    CHECK(link(ap, t, 0, gInt, far));   // the second one joins it, it does not replace the first
     const Stand& s = *ap.findStand(far);
-    CHECK(s.boarding == Boarding::Bus);
-    CHECK_EQ(s.gate2Id, gInt);
     CHECK_EQ(ap.standServes(s), 3);      // domestic and international flights
     const TermItem* d = ap.gateOfStand(s, nullptr, nullptr, false, 0);
     const TermItem* i = ap.gateOfStand(s, nullptr, nullptr, false, 1);
     CHECK(d && d->id == gDom);
     CHECK(i && i->id == gInt);
-    CHECK_EQ(ap.standsOfGate(gDom), 1);
-    CHECK_EQ(ap.standsOfGate(gInt), 1);
-    // a second gate in the same zone replaces the first, as before
-    int gDom2 = item(ap, t, 0, ItemType::BusGate, {30, 0});
-    CHECK(link(ap, t, 0, gInt, far));    // unlink the international one
-    CHECK(link(ap, t, 0, gDom2, far));
-    CHECK_EQ(ap.findStand(far)->gateId, gDom2);
-    CHECK_EQ(ap.findStand(far)->gate2Id, -1);
+}
+
+// Desks make a ground gate small or big: the kit sets one, two or three.
+TEST(ground_gate_desks_as_asked) {
+    Airport ap;
+    area(ap, EntType::Apron, box(-100, -300, 300, 0));
+    int t = area(ap, EntType::Terminal, box(0, 0, 100, 60));
+    floors(ap, t, 1);
+    zone(ap, t, 0, TZoneType::Secured, box(0, 0, 100, 40));
+    int g = item(ap, t, 0, ItemType::BusGate, {50, 0});
+    for (int want : {2, 3, 1}) {
+        int d = 0;
+        gateKit(ap, term(ap, t), 0, g, &d, want);
+        CHECK_EQ(d, want);
+        int agents = 0;
+        for (auto& v : nav(ap, t).services) if (v.kind == SV_GATEDESK && v.gate == g) agents++;
+        CHECK_EQ(agents, 2 * want);
+    }
+}
+
+// A double bridge: only on big stands with a bridge, saved with the design, and it costs.
+TEST(double_bridge_on_big_stands_only) {
+    Airport ap;
+    area(ap, EntType::Apron, box(-100, -300, 300, 0));
+    int t = area(ap, EntType::Terminal, box(0, 0, 200, 40));
+    floors(ap, t, 2);
+    int big = stand(ap, {50, -50}, 90, 'E'), small = stand(ap, {150, -32}, 90);
+    int g1 = item(ap, t, 1, ItemType::Gate, {38, 0}), g2 = item(ap, t, 1, ItemType::Gate, {138, 0});
+    CHECK(link(ap, t, 1, g1, big));
+    CHECK(link(ap, t, 1, g2, small));
+    double was = bridgePrice(*ap.findStand(big));
+    ap.findStand(big)->bridges = ap.findStand(small)->bridges = 2;
+    ap.resolve();
+    CHECK_EQ(ap.findStand(big)->bridges, 2);
+    CHECK_EQ(ap.findStand(small)->bridges, 1);   // code C: one is enough
+    CHECK(bridgePrice(*ap.findStand(big)) > was * 1.5);
+    CHECK(ap.save("build/double.apt"));
+    Airport b;
+    CHECK(b.load("build/double.apt"));
+    CHECK_EQ(b.findStand(big)->bridges, 2);
+    link(ap, t, 1, g1, big);   // the bridge goes: so does its second tunnel
+    CHECK_EQ(ap.findStand(big)->bridges, 1);
 }
 
 TEST(taxi_paths_split_where_joined) {

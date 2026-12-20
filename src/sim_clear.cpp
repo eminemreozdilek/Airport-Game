@@ -102,7 +102,7 @@ std::string Sim::separationWarning() const {
     overlaps(ov, false);
     if (!ov.empty()) return "SEPARATION LOST: " + ov[0].text;
     if (offroad > 0)
-        return "VEHICLES FIND NO WAY ON APRONS AND ROADS (" + std::to_string(offroad) + " TRIPS OVER THE GRASS, LAST FROM " + offroadWhy +
+        return "VEHICLES FIND NO WAY ON APRONS AND ROADS (" + std::to_string(offroad) + " TRIPS OVER THE GRASS, LAST: " + offroadWhy +
                "). DO THIS: JOIN THE VEHICLE PARKS AND THE APRONS WITH SERVICE ROADS";
     return "";
 }

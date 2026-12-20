@@ -2,8 +2,10 @@
 // each type is built from its real dimensions (length, wingspan, fuselage width) and layout.
 #pragma once
 #include "raylib.h"
+#include <vector>
 #include "geom.h"
 #include <cmath>
+#include <string>
 
 // The outline of one type, resolved from the Airliner project's shapes.js the way plane3d.js's
 // params() does (see tools_dev/gen_aircraft.py). NAN = not given, the builder works it out.
@@ -83,6 +85,7 @@ float fuelUplift(const AircraftInfo* ac, float distKm);
 bool ownStairs(const AircraftInfo* ac);
 // "BOEING 777-300ER"
 const char* aircraftFullName(const AircraftInfo* ac);
+std::string aircraftNiceName(const AircraftInfo* ac);   // "Boeing 777-300ER"
 // In service in that year: sold by then, and not older than 25 years after the last one was sold.
 bool aircraftInService(const AircraftInfo* ac, int year);
 
@@ -96,6 +99,7 @@ struct AircraftPose {
     bool lights = false, beacon = false, strobe = false, landing = false;
 };
 void drawAircraftPose(const AircraftInfo* ac, const AircraftPose& p, int livery);
+void liveryColours(int livery, Color& tail, Color& second);   // the paint of an airline
 int aircraftTypeCount();
 const AircraftInfo* aircraftType(int i);
 
@@ -116,5 +120,10 @@ void drawAircraftModel(const AircraftInfo* ac, Vec2 pos2, float altitude, float 
 
 // Front-left passenger door: distance ahead of the fuselage middle, sideways offset, sill height above ground.
 void aircraftDoor(const AircraftInfo* ac, float& fwd, float& side, float& sill);
+// The doors on the left side that stairs can use at the same time, in the order they are taken: the
+// front one, the rear one, the second one ahead of the wing, one more behind it (long wide-bodies).
+// Never empty. ahead = it lies ahead of the wing (a second bridge can reach it).
+struct AcDoor { float fwd = 8, side = 2, sill = 3.4f; bool ahead = true; };
+const std::vector<AcDoor>& aircraftDoors(const AircraftInfo* ac);
 
 void unloadAircraftModels();

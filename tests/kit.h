@@ -27,7 +27,7 @@ int zone(Airport& ap, int termId, int floor, TZoneType type, const std::vector<V
 int wall(Airport& ap, int termId, int floor, const std::vector<Vec2>& pts, int kind = WK_WALL);
 // Places an object like the OBJECTS palette; fails the running test when it is refused.
 int item(Airport& ap, int termId, int floor, ItemType type, Vec2 at, float rotDeg = 0);
-// GATE > STANDS / JETWAY: links a stand to a gate of that floor.
+// JETWAY: links a stand to a jetway gate of that floor.
 bool link(Airport& ap, int termId, int floor, int gateId, int standId);
 
 const TermItem* findItem(const Airport& ap, int itemId, int* floor = nullptr);

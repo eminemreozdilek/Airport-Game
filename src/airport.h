@@ -2,6 +2,7 @@
 // design map; the 3D view is generated from this same data.
 #pragma once
 #include "geom.h"
+#include <iosfwd>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -24,6 +25,7 @@ constexpr double kTankKg = 400000.0;
 void depotBay(const std::vector<Vec2>& outline, Vec2& pos, float& rot);
 // The part of a depot where vehicles drive: the lane along the longest edge, past the loading bay.
 bool depotLane(const std::vector<Vec2>& outline, Vec2 p);
+// (what a vehicle park looks like inside: parkLayout, further down)
 
 // The four main structure zones. Every entity type belongs to exactly one.
 enum class Zone { Runway = 0, Apron = 1, Terminal = 2, Free = 3 };
@@ -71,6 +73,8 @@ enum WallKind { WK_WALL = 0, WK_CONVEYOR = 1, WK_QUEUE = 2 };
 struct TermWall {
     int id = 0;
     int kind = 0;           // WallKind. A queue line starts at its head (first point, at the desk).
+    int svc = -1;           // queue lines: the kind of desk (SvcKind, termnav.h) it was drawn for. It keeps it when
+                            // another kind of desk is put nearer to its head. -1 = the nearest kind.
     std::vector<Vec2> pts;  // polyline
 };
 
@@ -132,6 +136,9 @@ bool itemOpening(ItemType t);
 struct Floor {
     std::string label = "GROUND";
     float height = 5;
+    // The outline of this floor when it is not the one of the ground floor (PolyArea::pts): an upper
+    // floor may reach out over the apron. Empty = the same as the ground floor. Never set for floor 0.
+    std::vector<Vec2> outline;
     std::vector<TermZone> zones;
     std::vector<TermWall> walls;
     std::vector<TermItem> items;
@@ -144,9 +151,14 @@ struct PolyArea {
     std::string name;
     std::vector<Vec2> pts;
     float height = 15;          // terminals: total building height (sum of floors)
-    int kind = 0;               // vehicle parks: VParkKind
+    int kind = 0;               // vehicle parks: VParkKind; free zones: FreeKind (landside.h)
     std::vector<Floor> floors;  // terminals only
 };
+
+// The outline of one floor of a terminal: its own, or the ground floor's.
+inline const std::vector<Vec2>& floorPts(const PolyArea& t, int fi) {
+    return fi > 0 && fi < (int)t.floors.size() && t.floors[fi].outline.size() >= 3 ? t.floors[fi].outline : t.pts;
+}
 
 bool insideOrOn(Vec2 p, const std::vector<Vec2>& poly, float tol = 0.5f);
 // Doors and gates (entrance, jetway gate, ground gate) sit in the outer wall of the terminal.
@@ -155,8 +167,10 @@ inline bool isGate(ItemType t) { return t == ItemType::Gate || t == ItemType::Bu
 constexpr int kJetwayMaxFloor = 2;      // a jetway gate is on floor 1 or 2
 // Closest point on an interior wall of the floor and the direction of that wall.
 bool nearestInnerWall(const Floor& f, Vec2 p, Vec2& onWall, Vec2& along);
-// Closest point on the terminal's outer wall and the outward normal there.
-bool nearestWall(const PolyArea& term, Vec2 p, Vec2& onWall, Vec2& outward);
+// Closest point on the outer wall of one floor of the terminal and the outward normal there.
+bool nearestWall(const PolyArea& term, Vec2 p, Vec2& onWall, Vec2& outward, int floor = 0);
+// Which floor of the terminal f is (0 when it is none of them).
+int floorIndexOf(const PolyArea& term, const Floor& f);
 // Jetway layout (shared by the 2D map and the 3D view): a fixed corridor runs from the gate out
 // into the stand area to the rotunda, a second telescopic corridor reaches from there to the
 // aircraft door. door = point on the fuselage skin, doorOut = unit vector pointing away from it.
@@ -166,6 +180,8 @@ const char* paxZoneName(PaxZone z);
 // Empty string = valid, otherwise a short reason.
 std::string zoneProblem(const PolyArea& term, const Floor& f, const TermZone& z);
 std::string itemProblem(const PolyArea& term, const Floor& f, const TermItem& it);
+// A desk or checkpoint where the passengers, or the object itself, would be outside the walls.
+bool itemSticksOut(const PolyArea& term, int floor, const TermItem& it);
 void shiftTerminalContents(PolyArea& term, Vec2 d);
 
 // ---------------------------------------------------------------- stands
@@ -206,9 +222,10 @@ struct Stand {
     char code = 'C';       // ICAO aerodrome code letter the stand is sized for
     int apronId = -1;      // apron that contains it (-1 = none, invalid)
     Boarding boarding = Boarding::StairCar;
-    int gateId = -1;       // the gate its passengers use: the bridge's jetway gate or a ground gate (-1 = nearest ground gate)
+    int gateId = -1;       // jetway stands: the jetway gate its bridge leads to. Ground gates belong to no stand (groundGates)
     int gate2Id = -1;      // jetway stands: a second jetway gate on another floor that the same bridge serves
     int bridgeUse = BU_DEP_UP;   // ... and what the two gates are for (BridgeUse)
+    int bridges = 1;       // jetway stands of code D, E, F: 2 = a double bridge, to the first and the second door
     int use = 0;           // 0 = airline flights (contracts), 1 = general aviation parking
 
     Vec2 nose() const { return {std::cos(rot), std::sin(rot)}; }
@@ -232,10 +249,11 @@ struct Stand {
 };
 // The side of the aircraft its boarding bridge docks on: +1 = the left (front-left door, side()),
 // -1 = the right, when the gate stands clearly on the right of the stand.
+bool canDoubleBridge(const Stand& s);   // code D, E or F with a bridge: it may be doubled
 inline float jetSide(const Stand& s, Vec2 gatePos) { return dot(gatePos - s.pos, s.side()) < -s.width * 0.15f ? -1.0f : 1.0f; }
 
 void standSizeForCode(char code, float& width, float& length);
-float standTerminalGap(const Stand& s, const PolyArea& term);
+float standTerminalGap(const Stand& s, const PolyArea& term, int floor = 0);   // to the outer wall of that floor
 // Two stands cover the same ground (touching edges do not count).
 bool standsOverlap(const Stand& a, const Stand& b);
 
@@ -298,7 +316,8 @@ struct Airport {
     const PolyArea* findPoly(EntType t, int id) const;
     // Looks a gate (or bus gate) up in every terminal / floor.
     const TermItem* findGate(int gateId, const PolyArea** term = nullptr, int* floorIdx = nullptr) const;
-    // The gate the passengers of a stand use: the linked one, else the nearest ground gate.
+    // The gate the passengers of a stand use: its bridge's jetway gate. Without a bridge any ground gate
+    // does (groundGates); then this is the nearest one.
     // A bridge that serves two floors (see BridgeUse): which of its gates depends on whether the
     // passengers arrive or depart, and - for BU_DOM_INTL - on intl (1 international, 0 domestic,
     // -1 not known: the domestic gate).
@@ -310,8 +329,16 @@ struct Airport {
     std::string bridgeProblem(const Stand& s) const;
     // Smallest gap between a stand and any terminal (1e9 = no terminal).
     float standGap(const Stand& s) const;
+    // The ground gates the passengers of a stand without a bridge may use. They belong to nobody, and
+    // nobody assigns them: the operations give every flight the one that suits it (Sim::groundGate).
+    // A remote stand (apron bus): every ground gate. At the terminal (on foot): those within 120 m of
+    // the same terminal, else the nearest one.
+    // intl: 1 only gates in an international zone, 0 only the others, -1 all.
+    struct GroundGate { const PolyArea* term = nullptr; const TermItem* gate = nullptr; float d = 0; bool intl = false; };
+    std::vector<GroundGate> groundGates(const Stand& s, int intl = -1) const;
     // Passenger zone a stand belongs to (the zone its gate opens into).
     PaxZone standZone(const Stand& s) const;
+    // The stands a gate serves: a jetway gate those its bridge reaches, a ground gate every one it may be given.
     int standsOfGate(int gateId, std::string* names = nullptr) const;
 
     int apronAt(Vec2 p) const;           // id of the apron containing p, or -1
@@ -337,6 +364,8 @@ struct Airport {
 
     bool save(const std::string& path) const;
     bool load(const std::string& path);
+    void write(std::ostream& out) const;   // the same text, to anywhere
+    bool read(std::istream& in);
 
     static Airport demo();
 };
@@ -365,12 +394,12 @@ const char* runwayRelationName(int rel);
 // its centre line: half the largest wingspan of the code letter plus a margin - 4.5 m (codes A-C)
 // or 7.5 m (D-F) on an apron, where aircraft taxi slowly to and from the stands, 8 m or 11 m
 // elsewhere (ICAO's taxilane / taxiway "centre line to object" distances), rounded up to 5 m:
-// on an apron C 25, D 35, E 40, F 50 m; elsewhere C 30, D 40, E 45, F 55 m. Buildings, the tower,
+// on an apron C 25, D 35, E 40, F 50 m; elsewhere C 30, D 40, E 45, F 50 m. Buildings, the tower,
 // vehicle parks and parked aircraft (stands) count as objects; the stands a path leads into do not.
 float codeMaxSpan(char code);                 // A 15, B 24, C 36, D 52, E 65, F 80 m
 float wingClearNeed(char code, bool apron);   // the distance from the centre line to the nearest object
 char codeForTaxiWidth(float width);           // the biggest code whose wheels the paved width takes (0 = none)
-float taxiWidthNeed(char code);               // the paved width a code needs: A 7.5, B 10.5, C 15, D 18, E 23, F 25 m
+float taxiWidthNeed(char code);               // the paved width a code needs: A 7.5, B 10.5, C 15, D 18, E and F 23 m
 // The code a taxi path is planned for: what its width takes, but no bigger than the biggest stand
 // whose aircraft taxi on it (the shortest way from a runway to the stand runs over it). pathId < 0:
 // a path being drawn, planned for the stands at its ends (standA / standB) or, without one, for the
@@ -409,6 +438,33 @@ LandingRoll landingRoll(float vapp, float runwayLen);
 // The margin covers the nose-to-centre distance of the aircraft (a quarter of its length) and 20 m.
 float landingExitDist(float vapp, float runwayLen, float decel, float vex, float acLength);
 
+// ---------------------------------------------------------------- upper floors over the apron
+// An upper floor may have an outline of its own (Floor::outline) and reach out over the apron, on
+// columns. Under it there may be an apron and service roads: vehicles and people pass. A parking area,
+// a vehicle park, a taxi path, a runway or a tower cannot lie there: an aircraft's tail is higher.
+constexpr float kOverhangClear = 4.5f;   // how high it must be for a bus or a fuel truck to pass
+// Joins polygon b to a (add) or cuts it out of a; out = the biggest piece. False = nothing changed.
+bool polyCombine(const std::vector<Vec2>& a, const std::vector<Vec2>& b, bool add, std::vector<Vec2>& out);
+// The upper floor with its own outline that an area / a strip `width` wide along a line would lie under
+// ("T1 F1 DEPARTURES"), "" = none.
+std::string underUpperFloor(const Airport& ap, const std::vector<Vec2>& area);
+std::string underUpperFloor(const Airport& ap, const std::vector<Vec2>& line, float width);
+std::vector<std::string> overhangProblems(const Airport& ap);   // what lies where it cannot, one line each
+bool hasOverhang(const PolyArea& t, int floor);                 // it reaches out further than the ground floor
+// Gives an upper floor its outline (empty = the ground floor's). The gates and doors in its walls move
+// with them. Returns why it cannot be, "" = done.
+std::string setFloorOutline(Airport& ap, PolyArea& t, int floor, std::vector<Vec2> outline);
+float floorArea(const PolyArea& t, int floor);
+std::vector<Vec2> overhangColumns(const Airport& ap, const PolyArea& t);   // what holds it up
+// Draws a taxi path from every stand that has none straight back to the taxi path behind it (within
+// 160 m, with nothing in between). Returns how many stands were joined; `left` gets the names of those
+// that could not be.
+int linkStands(Airport& ap, std::vector<std::string>* left = nullptr);
+// Lays taxiways under the stretches of a taxi path that run over grass (not over an apron, a taxiway
+// or a runway). Returns how many pieces; area = their square metres.
+int paveUnderPath(Airport& ap, const std::vector<Vec2>& pts, float width, float* area = nullptr);
+bool pathOnGrass(const Airport& ap, const std::vector<Vec2>& pts, float width);   // does any stretch need that?
+
 // ---------------------------------------------------------------- floor links
 // Stairs, escalators and lifts join two floors. In the data each floor holds its own end: an object
 // on one floor and one of these on the next floor up, within kFloorLinkReach of each other, are the
@@ -441,14 +497,32 @@ std::string floorTitle(const PolyArea& t, int floor);
 // Puts a door or checkpoint into the nearest interior wall (within 4 m), square to it. autoFace: a
 // security lane turns its front into the secured zone, a one-way exit out of it.
 bool snapOpening(const Floor& f, TermItem& it, bool autoFace);
+// ---------------------------------------------------------------- the vehicle park (parking.cpp)
+
+// A car park: rows of bays fill the whole area, with aisles between them. On every edge that touches an
+// apron or a service road the vehicles drive in and out; the rows there nose straight onto it.
+constexpr float kBayWidth = 4.0f, kBayAisle = 16.0f;
+constexpr float kBayOut = 8.0f;        // how far a vehicle drives out of its bay (its middle, ahead of the bay's front) before it turns
+struct ParkBay {
+    Vec2 pos;                          // the middle of the bay
+    float rot = 0, depth = 16;         // the way the vehicle's nose points; how long the bay is
+    float way = 0;                     // from its front to the nearest way out (0 = it noses out)
+};
+struct ParkLayout {
+    std::vector<ParkBay> bays;         // those near a way out come first
+    std::vector<std::pair<Vec2, Vec2>> exits;   // the edges of the outline the vehicles use
+};
+const ParkLayout& parkLayout(const Airport& ap, const PolyArea& vp);   // remembered until the park or what lies beside it changes
+int parkBayCount(const Airport& ap, const PolyArea& vp);
+
 // Places an object like the OBJECTS palette: entrances and gates jump into the outer wall, doors
 // and checkpoints into an interior wall, a gate gets its gate desk, a stair / escalator / lift its
 // other end. Returns the new object's id, or -1 when it cannot go there (`why` says why). `notes`
 // gets what else was done, one line each.
 int placeItem(Airport& ap, PolyArea& t, int floor, ItemType type, Vec2 at, float rot, std::string* why = nullptr,
               std::vector<std::string>* notes = nullptr);
-// Links a stand to a gate of floor `floor`: a jetway gate builds a bridge (the stand within 10 m of
-// the terminal), a ground gate takes the passengers on foot or by apron bus; linked already = unlink.
+// Links a stand to a jetway gate of floor `floor`: that builds a bridge (the stand within 10 m of the
+// terminal); linked already = unlink. A ground gate is refused: those belong to no stand.
 // Returns what happened; `changed` = the airport was changed (false: refused, the text says why).
 std::string linkStandToGate(Airport& ap, PolyArea& t, int floor, int gateId, int standId, bool* changed = nullptr);
 // AUTOGATES. Links every jetway gate of terminal t (floors 1-2) that has no stand yet to the stand
@@ -462,5 +536,5 @@ std::string autoGates(Airport& ap, PolyArea& t, int* linked = nullptr, int* rena
 // code C when none is) - beside the door, each agent with a drawn queue line of 12 m into the hall,
 // and a seating area (about 120 seats) per desk where there is not that much seating yet.
 int gateKitDesks(char code);
-std::string gateKit(Airport& ap, PolyArea& t, int fi, int gateId, int* desks = nullptr);
+std::string gateKit(Airport& ap, PolyArea& t, int fi, int gateId, int* desks = nullptr, int askDesks = 0);   // askDesks 1 - 3: that many
 std::string gateKits(Airport& ap, PolyArea& t, int fi, int* gates = nullptr);   // every gate of the floor

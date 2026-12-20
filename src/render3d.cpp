@@ -403,16 +403,28 @@ bool r3dShadowPass() { return g_pass; }
 const char* r3dProblem() { return g_problem.c_str(); }
 float r3dTime() { return (float)GetTime(); }
 
+static const RenderTexture2D* g_target = nullptr;
+void r3dTarget(const RenderTexture2D* t) { g_target = t; }
+
+static void renderView(Camera3D cam, Vec2 focus, float focusDist, const std::function<void()>& scene);
+
 void r3dRender(Camera3D cam, Vec2 focus, float focusDist, const std::function<void()>& scene) {
+    renderView(cam, focus, focusDist, scene);
+    if (g_target) EndTextureMode();
+}
+
+static void renderView(Camera3D cam, Vec2 focus, float focusDist, const std::function<void()>& scene) {
     init();
     rlDrawRenderBatchActive();
 
     if (!g_ok) {  // no shader: plain sky gradient and flat colours
+        if (g_target) BeginTextureMode(*g_target);
         DrawRectangleGradientV(0, 0, GetScreenWidth(), GetScreenHeight(), {58, 118, 196, 255}, {196, 220, 238, 255});
         rlSetClipPlanes(2.0, 90000.0);
         BeginMode3D(cam);
         g_pass = false;
         scene();
+        r3dFlush();
         EndMode3D();
         return;
     }
@@ -421,7 +433,16 @@ void r3dRender(Camera3D cam, Vec2 focus, float focusDist, const std::function<vo
     Matrix lightVP = MatrixIdentity();
     float ext = std::max(180.0f, std::min(focusDist * 2.0f, 5000.0f));
     const float lnear = 100.0f, lfar = 4000.0f;
-    if (g_shadowOk) {
+    // With the camera at rest every second picture keeps the shadows of the one before: nobody sees an aircraft's
+    // shadow a sixtieth of a second late, and the scene is drawn once instead of twice.
+    static Matrix keptVP;
+    static Vec2 keptFocus;
+    static float keptExt = -1;
+    const bool keep = g_shadowOk && !g_target && keptExt == ext && dist(keptFocus, focus) < 1e-4f;
+    if (keep) {
+        lightVP = keptVP;
+        keptExt = -1;
+    } else if (g_shadowOk) {
         Vector3 c = {focus.x, 0, -focus.y};
         Camera3D lc{};
         lc.target = c;
@@ -443,13 +464,18 @@ void r3dRender(Camera3D cam, Vec2 focus, float focusDist, const std::function<vo
         Matrix lightView = rlGetMatrixModelview(), lightProj = rlGetMatrixProjection();
         g_pass = true;
         scene();
+        r3dFlush();
         g_pass = false;
         EndMode3D();
         EndTextureMode();
         lightVP = MatrixMultiply(lightView, lightProj);
+        keptVP = lightVP;
+        keptFocus = focus;
+        keptExt = g_target ? -1.0f : ext;
     }
 
     // ---- pass 2: the lit view
+    if (g_target) { BeginTextureMode(*g_target); ClearBackground(BLACK); }
     rlSetClipPlanes(2.0, 90000.0);
     float sun[3] = {g_sun.x, g_sun.y, g_sun.z}, eye[3] = {cam.position.x, cam.position.y, cam.position.z};
     SetShaderValue(g_sh, locSun, sun, SHADER_UNIFORM_VEC3);
@@ -476,6 +502,7 @@ void r3dRender(Camera3D cam, Vec2 focus, float focusDist, const std::function<vo
     rlDrawRenderBatchActive();
     rlEnableDepthTest();
     scene();
+    r3dFlush();
     EndShaderMode();
     EndMode3D();
 }
@@ -514,7 +541,45 @@ void r3dDrawMesh(const Mesh& mesh, Matrix model, const AcPaint* paint) {
     SetShaderValueMatrix(g_sh, locModel, MatrixIdentity());
 }
 
+static std::vector<Vector3> g_tv;
+static std::vector<Color> g_tc;
+static Mesh g_tm{};
+static int g_tcap = 0;
+
+void r3dTri(Vector3 a, Vector3 b, Vector3 c, Color col) {
+    g_tv.push_back(a); g_tv.push_back(b); g_tv.push_back(c);
+    g_tc.push_back(col); g_tc.push_back(col); g_tc.push_back(col);
+}
+
+void r3dFlush() {
+    if (g_tv.empty()) return;
+    init();
+    rlDrawRenderBatchActive();
+    const int n = (int)g_tv.size();
+    if (n > g_tcap) {   // a bigger buffer on the graphics card
+        if (g_tcap) UnloadMesh(g_tm);
+        g_tcap = std::max(60000, n + n / 2);
+        g_tcap -= g_tcap % 3;
+        g_tm = Mesh{};
+        g_tm.vertexCount = g_tcap;
+        g_tm.triangleCount = g_tcap / 3;
+        g_tm.vertices = (float*)MemAlloc((unsigned)(g_tcap * 3 * sizeof(float)));
+        g_tm.colors = (unsigned char*)MemAlloc((unsigned)(g_tcap * 4));
+        UploadMesh(&g_tm, true);
+    }
+    UpdateMeshBuffer(g_tm, 0, g_tv.data(), n * (int)sizeof(Vector3), 0);
+    UpdateMeshBuffer(g_tm, 3, g_tc.data(), n * (int)sizeof(Color), 0);
+    g_tm.vertexCount = n;
+    g_tm.triangleCount = n / 3;
+    rlDisableBackfaceCulling();
+    if (!g_pass && g_ok) { SetShaderValueMatrix(g_sh, locModel, MatrixIdentity()); setInt(locMesh, 0); }
+    DrawMesh(g_tm, g_pass || !g_ok ? g_matPlain : g_matLit, MatrixIdentity());
+    g_tv.clear();
+    g_tc.clear();
+}
+
 void r3dUnload() {
+    if (g_tcap) { UnloadMesh(g_tm); g_tcap = 0; }
     if (!g_tried) return;
     if (g_ok) UnloadShader(g_sh);
     if (g_depthTex) rlUnloadTexture(g_depthTex);

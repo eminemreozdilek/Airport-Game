@@ -50,8 +50,14 @@ struct AcPaint {
 // rlgl / raylib 3D calls and r3dDrawMesh(); it must skip flat ground while r3dShadowPass().
 void r3dRender(Camera3D cam, Vec2 focus, float focusDist, const std::function<void()>& scene);
 bool r3dShadowPass();
+// What r3dRender() draws into from now on: a picture of its own, nullptr = the screen.
+void r3dTarget(const RenderTexture2D* t);
 float r3dTime();
 void r3dDrawMesh(const Mesh& mesh, Matrix model, const AcPaint* paint);
 // Empty when all is well; otherwise a one-line message for the HUD (shader or shadow map not available).
 const char* r3dProblem();
+// Many small triangles at once (the people): they are collected with r3dTri and drawn in one go by r3dFlush.
+// Much cheaper than DrawTriangle3D one by one.
+void r3dTri(Vector3 a, Vector3 b, Vector3 c, Color col);
+void r3dFlush();
 void r3dUnload();

@@ -11,8 +11,11 @@
 #include "sim.h"
 #include "economy.h"
 #include "demo.h"
+#include "gfx.h"
 #include "ui.h"
 #include "mobile.h"
+#include "savegame.h"
+#include "savemenu.h"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -32,7 +35,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 #endif
 
-enum class State { Menu, Design, View3D };
+enum class State { Menu, Design, View3D, Saves };
 
 // Self-test picture of the aircraft models: --shot acgal_<first type>[_<how many>[_<view>]] <file.png>
 // (types in the order of the table, smallest first; view 0 = from the front left, 1 = from the side,
@@ -163,6 +166,36 @@ static void drawAircraftGallery(const std::string& mode) {
     if (*r3dProblem()) DrawText(r3dProblem(), 10, 10, 10 * U, RED);
 }
 
+// --shot gfx <file.png>: every icon and logo, and some photographs.
+static void drawGfxSheet() {
+    using namespace gfx;
+    ClearBackground(kPage);
+    begin({-1, -1});
+    for (int i = 1; i < (int)Ico::Count; i++) {
+        float x = (20 + ((i - 1) % 18) * 62) * U, y = (16 + ((i - 1) / 18) * 62) * U;
+        box({x, y, 52 * U, 52 * U}, 8, kCard);
+        icon((Ico)i, x + 6 * U, y + 6 * U, 28, kText);
+        icon((Ico)i, x + 36 * U, y + 34 * U, 14, kBlue);
+    }
+    for (int a = -1; a < kAirlineCount; a++) {
+        float x = (20 + ((a + 1) % 17) * 66) * U, y = (275 + ((a + 1) / 17) * 72) * U;
+        logo(a, x, y, 44);
+        text(a < 0 ? "Private" : cut(title(Sim::airline(a).name), 62 * U, 9), x, y + 48 * U, 9, kDim);
+    }
+    const char* ids[] = {"A320", "B77W", "AT72", "A388", "C25B"};
+    for (int i = 0; i < 5; i++) planePicture(aircraftById(ids[i]), i * 9, {(20 + i * 230) * U, 500 * U, 216 * U, 122 * U});
+    for (int i = 0; i < V_KINDS; i++) vehiclePicture(i, {(20 + i * 230) * U, 636 * U, 216 * U, 122 * U});
+    text(say("YOUR FEES ARE TOO HIGH FOR BLUEWING: IT PAYS UP TO 130 % OF THE LIST PRICES. CODE C NEEDS 15 M ALL THE WAY TO STAND D10 (TO NEW YORK, 5500 KM, FLIGHT BW104)"), 20 * U, 780 * U, 14, kText);
+    button({20 * U, 810 * U, 110 * U, 28 * U}, "Sign", Ico::Check, Good);
+    button({140 * U, 810 * U, 110 * U, 28 * U}, "Finance", Ico::Coins, Primary);
+    button({260 * U, 810 * U, 110 * U, 28 * U}, "Cancel", Ico::Cross, Danger);
+    button({380 * U, 810 * U, 110 * U, 28 * U}, "Plain", Ico::Gear, Plain);
+    button({500 * U, 810 * U, 110 * U, 28 * U}, "Locked", Ico::Lock, Off);
+    toggle({630 * U, 810 * U, 200 * U, 28 * U}, "Automatic", true);
+    tile({850 * U, 800 * U, 190 * U, 52 * U}, Ico::Coins, kYellow, "1.24 M", "Cash");
+    end();
+}
+
 int main(int argc, char** argv) {
     // Self-test:  Aerodrome.exe --shot <menu|cad|cadsel|3d|3dstand|3djet|3dplane|3dcut|3dgate|3dterm> <file.png>
     // Operations: --shot <simapron|simwide|simfinal|simland|simtaxi|simpush|simtakeoff|simqueue|simstairs|simboard|simturn|simbus|simcut|simbag|simflights|simops1|simops2|simops3> <file.png>
@@ -172,10 +205,13 @@ int main(int argc, char** argv) {
     //   --autoplay watch       at the pace of the video, without recording
     std::string shotMode, shotFile, videoFile, autoplay, loadFile;
     int winW = 0, winH = 0;
+    double bench = 0;      // --bench 20 (with --shot simpage_..): runs that long at the saved speed and says how the frames went
+    int benchSpeed = 4;
     float uiScale = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--shot" && i + 2 < argc) { shotMode = argv[i + 1]; shotFile = argv[i + 2]; }
+        if (a == "--bench" && i + 2 < argc) { bench = atof(argv[i + 1]); benchSpeed = atoi(argv[i + 2]); }
         if (a == "--video" && i + 1 < argc) videoFile = argv[i + 1];
         if (a == "--autoplay" && i + 1 < argc) autoplay = argv[i + 1];
         if (a == "--load" && i + 1 < argc) loadFile = argv[i + 1];
@@ -202,7 +238,12 @@ int main(int argc, char** argv) {
     InitWindow(1600, 900, "AERODROME - Airport Design & Management");
 #endif
     SetExitKey(KEY_NULL);
-    SetTargetFPS(60);
+    // The screen's own rhythm paces the game (VSYNC). A timer of exactly 60 beside it made every third picture
+    // miss its turn; this one only keeps a driver without VSYNC from running wild.
+    {
+        int hz = GetMonitorRefreshRate(GetCurrentMonitor());
+        SetTargetFPS((hz >= 30 && hz <= 400 ? hz : 60) * 3 / 2);
+    }
 #ifdef __ANDROID__
     mobileInit();   // full screen; U for the size of the screen, or the one the player chose (A- / A+)
 #else
@@ -223,12 +264,9 @@ int main(int argc, char** argv) {
     std::string savesDir = (mobileOn() ? mobileDataDir() : std::string(GetApplicationDirectory())) + (demo ? "demo_saves" : "saves");
     std::error_code ec;
     std::filesystem::create_directories(savesDir, ec);
-    std::string savePath = savesDir + "/airport.apt";
-    if (demo) {
-        std::filesystem::remove(savePath, ec);
-        std::filesystem::remove(savesDir + "/autosave.apt", ec);
-        std::ofstream(savePath + ".ops") << "OPS 3\nSTARTER 1\n";
-    }
+    const std::string autoFile = savesDir + "/autosave.h5";
+    if (demo)
+        for (auto& e : std::filesystem::directory_iterator(savesDir, ec)) if (e.is_regular_file()) std::filesystem::remove(e.path(), ec);
 
     Airport airport;
     bool session = false;
@@ -244,25 +282,97 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // ---- the game that is running, and its file (savegame.h)
+    std::string slotFile, slotTitle;       // where it was saved last ("" = never)
+    double savedClock = -1, autosaveAt = 0;
+    SaveMenu saves;
+    State savesFrom = State::Menu;         // where the list of saved games was opened
+    State resumeTo = State::Design;        // the screen that was left for the main menu
+    auto unsaved = [&]() { return session && (cad.dirty || fabs(sim.now - savedClock) > 60); };
+    auto picture = [&]() { return gfx::airportPicture(airport, sim.ap == &airport ? &sim : nullptr, 400, 225); };
+    auto saveTo = [&](const std::string& file, const std::string& title) -> std::string {
+        std::string err = saveGame(file, title, airport, sim, picture(), 400, 225, file == autoFile);
+        if (err.empty() && file != autoFile) {
+            slotFile = file;
+            slotTitle = title;
+            cad.dirty = false;
+            savedClock = sim.now;
+        }
+        return err;
+    };
+    auto autosave = [&]() {   // beside the player's own files, and only when there is something to lose
+        autosaveAt = GetTime();
+        if (shot || !session || airport.empty() || !unsaved()) return;
+        std::string err = saveTo(autoFile, slotTitle.empty() ? airport.name : slotTitle);
+        if (!err.empty()) TraceLog(LOG_WARNING, "autosave: %s", err.c_str());
+    };
     auto refreshMenuScene = [&]() {
+        menu.last = SaveInfo();
+        for (auto& i : listSaves(savesDir)) if (i.problem.empty()) { menu.last = i; break; }
+        gfx::forgetFilePictures();
         Airport s;
         if (session && !airport.empty()) s = airport;
-        else if (!s.load(savePath) || s.empty()) s = Airport::demo();
+        else if (menu.last.file.empty() || !loadDesign(menu.last.file, s) || s.empty()) s = Airport::demo();
         menu.setScene(s);
     };
+    // the screens of a game whose airport and operations are in place
     auto startDesign = [&]() {
-        sim.forget();   // a new, loaded or demo airport: its operations start from nothing
-        if (!shot) sim.bindSave(savePath);   // the cash is known in the editor (screenshots touch no save file)
         cad.setSim(&sim);
-        cad.open(&airport, savePath);
+        cad.open(&airport);
         session = true;
         state = State::Design;
+        savedClock = sim.now;
+        autosaveAt = GetTime();
+    };
+    // a new game: its operations start from nothing
+    auto startNew = [&](const Airport& a, int budget, const std::string& title) {
+        autosave();   // (what was running before)
+        airport = a;
+        sim = Sim();
+        sim.detachSave();
+        sim.newGame(budgetAmount(budget), budget == BUDGET_SANDBOX);
+        slotFile.clear();
+        slotTitle = title;
+        startDesign();
+    };
+    auto load = [&](const std::string& file, const std::string& title) -> std::string {
+        std::string err = loadGame(file, airport, sim);
+        if (!err.empty()) return err;
+        const bool own = file != autoFile && file.size() > 3 && file.compare(file.size() - 3, 3, ".h5") == 0;
+        slotFile = own ? file : "";   // (an autosave, or an old file, is saved under a name of its own next)
+        slotTitle = title;
+        startDesign();
+        if (sim.opened || !sim.flights.empty()) {   // an airport that runs is shown running
+            view3d.open(&airport, &sim);
+            state = State::View3D;
+        }
+        return "";
+    };
+    auto openSaves = [&](bool saving) {
+        autosave();
+        savesFrom = state;
+        saves.open(saving, savesDir, slotTitle.empty() ? (airport.name == "UNTITLED" ? "My airport" : airport.name) : slotTitle, session);
+        state = State::Saves;
+    };
+    // Ctrl+S, and the disk in the bar: into its file at once; the first time the player gives it a name
+    auto quickSave = [&]() {
+        if (slotFile.empty()) { openSaves(true); return; }
+        std::string err = saveTo(slotFile, slotTitle);
+        std::string s = err.empty() ? "SAVED: " + slotTitle : "NOT SAVED: " + err;
+        if (state == State::Design) cad.say1(s);
+        else sim.tell(err.empty() ? NW_GOOD : NW_BAD, s);
     };
     refreshMenuScene();
 
     if (shot) {
-        if (loadFile.empty() || !airport.load(loadFile)) airport = Airport::demo();
-        if (shotMode != "menu" && shotMode.rfind("ac", 0) != 0) startDesign();
+        bool game = loadFile.size() > 3 && loadFile.compare(loadFile.size() - 3, 3, ".h5") == 0;   // a whole saved game, as it stands
+        if (game) {
+            std::string err = loadGame(loadFile, airport, sim);
+            if (!err.empty()) { fprintf(stderr, "%s: %s\n", loadFile.c_str(), err.c_str()); CloseWindow(); return 2; }
+        } else if (loadFile.empty() || !airport.load(loadFile)) airport = Airport::demo();
+        if (shotMode != "menu" && shotMode != "menugame" && shotMode != "gfx" && shotMode.rfind("ac", 0) != 0) startDesign();
+        if (shotMode == "saves") { saves.open(false, loadFile.empty() ? savesDir : std::filesystem::path(loadFile).parent_path().string(), "My airport", true); state = State::Saves; }
+        if (shotMode == "savesnew") { saves.open(true, loadFile.empty() ? savesDir : std::filesystem::path(loadFile).parent_path().string(), "My airport", true); state = State::Saves; }
         if (shotMode == "cadhelp") cad.debugHelp();
         if (shotMode == "cadsel") { cad.debugView({0, 330}, 1.15f * U); cad.debugSelect(EntType::TaxiPath, 2); }
         if (shotMode.rfind("cadsel_", 0) == 0) {   // cadsel_<EntType number>_<index>_<x>_<y>_<px per m x100>
@@ -308,8 +418,8 @@ int main(int argc, char** argv) {
         }
         if (shotMode.rfind("3d", 0) == 0) { view3d.open(&airport); state = State::View3D; }
         if (shotMode.rfind("sim", 0) == 0) {   // operations self-test: no save file is touched
-            sim.money = budgetAmount(BUDGET_STANDARD);   // the cash a standard new airport has left
-            view3d.open(&airport, &sim, "");
+            if (!game) { sim.detachSave(); sim.money = budgetAmount(BUDGET_STANDARD); }   // the cash a standard new airport has left
+            view3d.open(&airport, &sim);
             view3d.debugSim(shotMode);
             state = State::View3D;
         }
@@ -333,14 +443,24 @@ int main(int argc, char** argv) {
         {   // Android may close an app in the background without asking: save when it leaves the screen
             static bool wasFocused = true;
             bool focused = IsWindowFocused();
-            if (wasFocused && !focused) {
-                if (session && cad.dirty && airport.save(savePath)) cad.dirty = false;
-                sim.saveState();
-            }
+            if (wasFocused && !focused) autosave();
             wasFocused = focused;
         }
 #endif
-        player.beforeFrame(state == State::Menu ? 0 : state == State::Design ? 1 : 2, cad, view3d, sim, airport);
+        if (session && GetTime() - autosaveAt > 300) autosave();   // every five minutes
+        player.beforeFrame(state == State::Menu || state == State::Saves ? 0 : state == State::Design ? 1 : 2, cad, view3d, sim, airport);
+        gfx::makePictures();
+        if (shot && shotMode == "gfx") {
+            drawGfxSheet();
+            if (++frameNo == 20) {
+                Image img = grabScreen();
+                ExportImage(img, shotFile.c_str());
+                UnloadImage(img);
+                quit = true;
+            }
+            EndDrawing();
+            continue;
+        }
         if (shot && shotMode.rfind("ac", 0) == 0) {
             drawAircraftGallery(shotMode);
             if (++frameNo == 6) {
@@ -355,36 +475,31 @@ int main(int argc, char** argv) {
         switch (state) {
             case State::Menu: {
                 ClearBackground(BLACK);
-                // the saved airport, or else what was autosaved when the design map was left
-                bool canLoad = std::filesystem::exists(savePath, ec) || std::filesystem::exists(savesDir + "/autosave.apt", ec);
-                switch (menu.frame(session, canLoad)) {
-                    case MenuAction::Resume: state = State::Design; break;
-                    case MenuAction::New:
-                        airport = Airport();
-                        startDesign();
-                        sim.newGame(budgetAmount(menu.budget), menu.budget == BUDGET_SANDBOX);
+                MenuAction act_ = menu.frame(session, !menu.last.file.empty());
+                switch (act_) {
+                    case MenuAction::Resume: state = resumeTo; break;
+                    case MenuAction::Continue:
+                        if (std::string err = load(menu.last.file, menu.last.title); !err.empty()) { openSaves(false); saves.error = "It cannot be loaded: " + err; }
                         break;
+                    case MenuAction::Load: openSaves(false); break;
+                    case MenuAction::Save: openSaves(true); break;
+                    case MenuAction::New: startNew(Airport(), menu.budget, ""); break;
                     case MenuAction::Tutorial:
-                        airport = Airport();
-                        airport.name = "MY_FIRST_AIRPORT";
-                        startDesign();
-                        sim.newGame(budgetAmount(BUDGET_STANDARD), false);
-                        cad.startTutorial();
+                    case MenuAction::Tutorial2: {
+                        bool two = act_ == MenuAction::Tutorial2;
+                        Airport a;
+                        a.name = two ? "FULL_AIRPORT" : "MY_FIRST_AIRPORT";
+                        startNew(a, BUDGET_STANDARD, two ? "Full airport" : "My first airport");
+                        // saved with one key, as the tutorial says: under a name that is still free
+                        std::string t = slotTitle;
+                        for (int i = 2; std::filesystem::exists(saveFileFor(savesDir, t), ec); i++) t = slotTitle + " " + std::to_string(i);
+                        slotTitle = t;
+                        slotFile = saveFileFor(savesDir, t);
+                        cad.startTutorial(two ? 2 : 1);
                         break;
-                    case MenuAction::Tutorial2:
-                        airport = Airport();
-                        airport.name = "FULL_AIRPORT";
-                        startDesign();
-                        sim.newGame(budgetAmount(BUDGET_STANDARD), false);
-                        cad.startTutorial(2);
-                        break;
-                    case MenuAction::Load:
-                        if (airport.load(savePath) || airport.load(savesDir + "/autosave.apt")) startDesign();
-                        break;
+                    }
                     case MenuAction::Demo:   // a ready-made airport: built and paid for, the standard budget left
-                        airport = Airport::demo();
-                        startDesign();
-                        sim.newGame(budgetAmount(BUDGET_STANDARD), false);
+                        startNew(Airport::demo(), BUDGET_STANDARD, "Demo airport");
                         sim.paidValue = airportCost(airport).total();
                         break;
                     case MenuAction::Quit: quit = true; break;
@@ -393,19 +508,26 @@ int main(int argc, char** argv) {
                 break;
             }
             case State::Design: {
-                switch (cad.frame()) {
+                CadEditor::Result r = cad.frame();
+                switch (r) {
                     case CadEditor::Result::Menu:
-                        if (cad.dirty) airport.save(savesDir + "/autosave.apt");
+                        autosave();
                         refreshMenuScene();
+                        resumeTo = state;
                         state = State::Menu;
                         break;
+                    case CadEditor::Result::Save: quickSave(); break;
+                    case CadEditor::Result::Load: openSaves(false); break;
                     case CadEditor::Result::View3D:
-                        if (cad.reloaded) { sim.forget(); sim.paidValue = -1; cad.reloaded = false; }   // a loaded airport counts as paid for
-                        view3d.open(&airport, &sim, savePath);
+                    case CadEditor::Result::Operations:
+                    case CadEditor::Result::Finance:
+                    case CadEditor::Result::Staff:
+                        view3d.open(&airport, &sim);
                         if (cad.tutWants3D()) {   // tutorial 2 goes on in the 3D view: contracts until every stand is used
                             cad.endTutorial();
                             view3d.startTutorial();
                         }
+                        if (r != CadEditor::Result::View3D) view3d.showOffice(r == CadEditor::Result::Operations ? 1 : r == CadEditor::Result::Finance ? 2 : 3);
                         state = State::View3D;
                         break;
                     default: break;
@@ -414,14 +536,69 @@ int main(int argc, char** argv) {
             }
             case State::View3D: {
                 ClearBackground(BLACK);
-                if (view3d.frame()) { sim.saveState(); state = State::Design; }   // the books and settings are kept
+                view3d.unsaved = unsaved();
+                switch (view3d.frame()) {
+                    case Nav::Design:
+                        state = State::Design;
+                        if (view3d.wantLinkStands()) cad.joinStands();
+                        break;
+                    case Nav::Menu:
+                        autosave();
+                        refreshMenuScene();
+                        resumeTo = state;
+                        state = State::Menu;
+                        break;
+                    case Nav::Save: quickSave(); break;
+                    case Nav::Load: openSaves(false); break;
+                    default: break;
+                }
+                break;
+            }
+            case State::Saves: {
+                switch (saves.frame()) {
+                    case SaveMenu::Back:
+                        state = savesFrom;
+                        if (state == State::Menu) refreshMenuScene();
+                        break;
+                    case SaveMenu::Load: {
+                        std::string err = load(saves.file, saves.title);
+                        if (!err.empty()) saves.error = "It cannot be loaded: " + err;
+                        break;
+                    }
+                    case SaveMenu::Save: {
+                        std::string err = saveTo(saves.file, saves.title);
+                        if (!err.empty()) { saves.error = "It was not saved: " + err; break; }
+                        state = savesFrom;
+                        if (state == State::Menu) refreshMenuScene();
+                        else if (state == State::Design) cad.say1("SAVED: " + saves.title);
+                        else sim.tell(NW_GOOD, "SAVED: " + saves.title);
+                        break;
+                    }
+                    default: break;
+                }
                 break;
             }
         }
-        player.afterFrame(state == State::Menu ? 0 : state == State::Design ? 1 : 2);
+        player.afterFrame(state == State::Menu || state == State::Saves ? 0 : state == State::Design ? 1 : 2);
         if (player.finished()) quit = true;
         mobileDraw();
-        if (shot && ++frameNo == 40) {
+        if (shot && bench > 0) {
+            static double t0 = 0, sim0 = 0, worst = 0, last = 0;
+            static int frames = 0, slow = 0;
+            double t = GetTime();
+            if (++frameNo == 60) { if (benchSpeed >= 10) { ClearWindowState(FLAG_VSYNC_HINT); SetTargetFPS(0); benchSpeed -= 10; } t0 = last = t; sim.paused = false; sim.speedIdx = benchSpeed; sim0 = sim.now; }
+            if (frameNo > 60) {
+                frames++;
+                worst = std::max(worst, t - last);
+                slow += t - last > 0.034;
+                last = t;
+                if (t - t0 > bench) {
+                    printf("%s speed x%d: %.1f frames a second, worst %.0f ms, %d of %d slower than 34 ms, really x%.0f\n", shotMode.c_str(), (int)sim.speed(), frames / (t - t0), worst * 1000, slow, frames, (sim.now - sim0) / (t - t0));
+                    fflush(stdout);
+                    quit = true;
+                }
+            }
+        } else if (shot && ++frameNo == 40) {
             Image img = grabScreen();
             ExportImage(img, shotFile.c_str());
             UnloadImage(img);
@@ -430,12 +607,8 @@ int main(int argc, char** argv) {
         EndDrawing();
     }
 
-#ifdef __ANDROID__
-    if (session && cad.dirty) airport.save(savePath);   // a phone has no "save before you quit" habit
-#else
-    if (session && cad.dirty && !shot) airport.save(savesDir + "/autosave.apt");
-#endif
-    if (!shot) sim.saveState();
+    autosave();   // who closes the window loses nothing: CONTINUE in the main menu
+    gfx::unload();
     unloadAircraftModels();
     r3dUnload();
     CloseWindow();

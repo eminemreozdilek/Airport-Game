@@ -51,7 +51,7 @@ std::vector<TutStep> CadEditor::tutSteps1() {
     struct Have {
         int item[(int)ItemType::Count] = {0};
         int secured = 0, linked = 0, unlinked = 0, jet = 0, oneWay = 0, standsOk = 0;
-        int walls = 0, lines = 0, rooms = 0, gateLinks = 0;
+        int walls = 0, lines = 0, rooms = 0;
         int floors = 0, securedUp = 0, stairs0 = 0, stairsUp = 0, seatsUp = 0;
     } hv;
     for (auto& t : ap->terminals) {
@@ -76,7 +76,6 @@ std::vector<TutStep> CadEditor::tutSteps1() {
     for (auto& s : ap->stands) {
         if (s.apronId >= 0) hv.standsOk++;
         if (s.boarding == Boarding::Jetway) hv.jet++;
-        else if (s.gateId >= 0) hv.gateLinks++;
         bool l = false;
         for (auto& p : ap->paths)
             if ((p.start.type == AnchorType::StandEntry && p.start.ref == s.id) ||
@@ -264,8 +263,8 @@ std::vector<TutStep> CadEditor::tutSteps1() {
     add("GROUND GATE",
         {"A gate is the door to the aircraft. There", "are two kinds. A GROUND GATE is a door",
          "on the ground floor: passengers walk out", "to a stand at the terminal, or an apron",
-         "bus takes them to a remote stand. Click", "mark 1, left of stand 2. A gate desk for",
-         "the boarding check is added beside it."},
+         "bus takes them to a remote stand. It", "belongs to no stand: every flight gets",
+         "the one that is free. Click mark 1; a", "gate desk is added beside it."},
         {{s2.x - 13, B}}, teMn, teMx,
         [hv]() { return hv.item[(int)ItemType::BusGate] >= 1; }, itemSetup(ItemType::BusGate, 270), itemArmed(ItemType::BusGate));
 
@@ -301,16 +300,6 @@ std::vector<TutStep> CadEditor::tutSteps1() {
         [hv]() { return hv.rooms >= 1; },
         [this, goInside]() { goInside(); if (termId >= 0) { setTTool(TTool::Room); roomType = TZoneType::Cafe; palCat = IC_COUNT; } },
         [this]() { return termId >= 0 && ttool == TTool::Room; });
-
-    add("GATE > STANDS",
-        {"Every gate serves at least one stand; a", "ground gate may serve several. GATE >",
-         "STANDS is picked: click the ground gate", "(mark 1), then stand 2 (mark 2). The",
-         "stand is at the terminal, so passengers", "walk out to it. A stand farther away",
-         "would be reached by apron bus."},
-        {gateG, s2}, teMn, teMx,
-        [hv]() { return hv.gateLinks >= 1; },
-        [this, goInside]() { goInside(); if (termId >= 0) { floorIdx = 0; setTTool(TTool::Link); } },
-        [this]() { return termId >= 0 && floorIdx == 0 && ttool == TTool::Link; });
 
     add("AN UPPER FLOOR",
         {"The other kind is the JETWAY GATE: a", "bridge leads from it to the aircraft",
@@ -428,7 +417,7 @@ void CadEditor::drawTutorialMarks() {
     if (!n) return;
     int base = s.progress ? s.progress() : 0;   // marks of this step already done
     int cur = std::min(base + (int)pend.size(), n - 1);
-    if (termId >= 0 && (ttool == TTool::Jetway || ttool == TTool::Link)) cur = std::min(base + (jetGate < 0 ? 0 : 1), n - 1);
+    if (termId >= 0 && ttool == TTool::Jetway) cur = std::min(base + (jetGate < 0 ? 0 : 1), n - 1);
     bool blink = fmod(GetTime(), 0.8) < 0.5;
     if (!s.anyOrder)
         for (int i = 0; i + 1 < n; i++) {

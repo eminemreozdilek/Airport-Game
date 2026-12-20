@@ -53,8 +53,13 @@ struct NavQueue {
     std::vector<int> services;
     Vec2 join;                            // where people walk to in order to join
     int field = -1;
+    // Where the line goes on when it is longer than that: straight on from the tail, then back and
+    // forth in rows, always on floor that can be walked (never through a wall). over[0] = the tail.
+    std::vector<Vec2> over;
+    std::vector<float> overCum;
     float length() const { return cum.empty() ? 0.0f : cum.back(); }
-    Vec2 at(float s) const;               // s metres behind the head (beyond the tail: straight on)
+    float room() const { return length() + (overCum.empty() ? 0.0f : overCum.back()); }   // metres of line there is floor for
+    Vec2 at(float s) const;               // s metres behind the head (beyond room(): its last point)
 };
 
 struct NavLink {
@@ -94,6 +99,10 @@ struct NavRoom {
     std::vector<int> cells;
     std::string problem;                  // empty = fine
 };
+// What stands in a room with a use: on a three metre lattice, where there is room all round.
+// kind: 0 a table with four chairs, 1 a shelf, 2 a cubicle, 3 an office desk, 4 crates, 5 a counter
+struct NavThing { Vec2 p; int kind = 0; unsigned seed = 0; };
+inline float tableTurn(unsigned seed) { return (seed % 2) * kPi * 0.25f; }   // how a table is turned; its chairs stand 0.85 m from its middle
 // What a design problem is about. The text says what is wrong and, after "DO THIS:", what to build.
 enum { NI_OTHER = 0, NI_FLOORLINK, NI_LEAK, NI_GATE_IN, NI_GATE_OUT, NI_GATE_BELT, NI_ROOM, NI_QUEUE, NI_NODOOR };
 struct NavIssue { int floor; Vec2 at; std::string text; int kind = NI_OTHER; int item = -1; };
@@ -142,6 +151,7 @@ public:
 
     const NavGate* gate(int itemId) const;
     const NavRoom* roomAt(int floor, Vec2 p) const;
+    void furniture(int room, std::vector<NavThing>& out) const;
     int regionAt(int floor, Vec2 p) const;                 // -1 = not walkable
     int regionCount() const { return (int)regFloor.size(); }
     Vec2 freeNear(int floor, Vec2 p, float maxR = 5) const;
@@ -184,6 +194,7 @@ private:
     void raster(const PolyArea& t, int fi);
     void addServices(const PolyArea& t, int fi);
     void buildQueues(const PolyArea& t, int fi);
+    void growQueues(int fi);              // the rows a line fills when it is longer than drawn (NavQueue::over)
     void label(int fi);
     void buildRooms(const PolyArea& t, int fi);
     void buildPortals();
@@ -196,3 +207,6 @@ private:
 // built even when it is out of date (used while something is being dragged).
 unsigned termHash(const PolyArea& t);
 TermNav& navFor(const PolyArea& t, bool peek = false);
+// The queue lines drawn on the terminal keep the kind of desk they serve now (TermWall::svc): called
+// before something is put on a floor that could lie nearer to the head of one of them.
+void bindQueueLines(PolyArea& t);

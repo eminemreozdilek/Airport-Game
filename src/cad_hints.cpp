@@ -120,6 +120,7 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
             case EntType::VehiclePark: t = Tool::VehiclePark; break;
             case EntType::Road: t = Tool::Road; break;
             case EntType::Taxiway: t = Tool::Taxiway; break;
+            case EntType::FreeZone: t = Tool::FreeZone; break;
             default: break;
         }
     }
@@ -127,7 +128,7 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
 
     if (termId >= 0) {   // ---------------- inside the terminal: the gates and the bridges
         bool jet = ttool == TTool::Jetway || (ttool == TTool::Item && itemType == ItemType::Gate);
-        bool ground = ttool == TTool::Link || (ttool == TTool::Item && itemType == ItemType::BusGate);
+        bool ground = ttool == TTool::Item && itemType == ItemType::BusGate;
         if (jet) {
             ttl = "JETWAY GATES";
             if (floorIdx < 1 || floorIdx > 2) live(TextFormat("THIS IS F%d: A JETWAY GATE WORKS ON FLOOR 1 OR 2 ONLY", floorIdx), cWarn);
@@ -138,6 +139,7 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
             rule("BOTH GATES IN THE SAME ZONE: DEPARTURES BOARD ABOVE, ARRIVALS COME IN BELOW (SELECT THE STAND: SWAP).");
             rule("ONE GATE IN AN INTL ZONE AND ONE OUTSIDE IT: DOMESTIC / INTERNATIONAL - THE STAND TAKES BOTH KINDS OF FLIGHT.");
             rule("SELECT THE STAND ON THE AIRPORT MAP: BRIDGE = ARRIVALS / DEPARTURES OR DOMESTIC / INTL.");
+            rule("DOUBLE BRIDGE: A STAND OF CODE D, E OR F CAN HAVE TWO TUNNELS, TO THE FIRST AND THE SECOND DOOR (SELECT THE STAND, OR DOUBLEJET FOR ALL). PASSENGERS GET ON AND OFF TWICE AS FAST; GIVE THE GATE 2 OR 3 DESKS TOO.");
             rule("GATEKIT (A GATE SELECTED) OR GATEKITS (EVERY GATE OF THE FLOOR): THE STANDARD DESKS FOR ITS BIGGEST STAND - CODE C ONE, D-E TWO, F THREE, TWO AGENTS EACH - A QUEUE LINE PER AGENT AND SEATS.");
         } else if (ttool == TTool::Item && itemType == ItemType::MovingWalk) {
             ttl = "MOVING WALKWAY";
@@ -151,9 +153,20 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
         } else if (ground) {
             ttl = "GROUND GATES";
             rule("A GROUND GATE IS ON F0, IN THE OUTER WALL OF THE SECURED ZONE.");
-            rule("GATE > STANDS: CLICK THE GATE, THEN ITS STANDS. A STAND WITHIN 10 M OF THE TERMINAL: PASSENGERS WALK; FARTHER: APRON BUS (40 SEATS).");
-            rule("A SECOND GROUND GATE IN THE OTHER ZONE (ONE DOMESTIC, ONE INTL) MAKES A REMOTE STAND TAKE BOTH KINDS OF FLIGHT.");
+            rule("IT BELONGS TO NO STAND: A FLIGHT ON A REMOTE OR CONTACT STAND GETS THE GROUND GATE THAT IS FREE. NO GATE GETS A SECOND FLIGHT BEFORE EVERY ONE HAS ONE.");
+            rule("SELECT IT: 1, 2 OR 3 DESKS. A GATE WITH MORE AGENTS GETS THE BIGGER AIRCRAFT.");
+            rule("ONE GROUND GATE IN THE INTL ZONE AND ONE OUTSIDE IT: THE REMOTE STANDS TAKE BOTH KINDS OF FLIGHT.");
+            rule("STANDS WITHIN 10 M OF THE TERMINAL: PASSENGERS WALK; FARTHER OUT: APRON BUS (40 SEATS).");
             rule("PEOPLE WAIT FOR THE BUS SITTING: PUT SEATS NEAR THE GATE.");
+        } else if (ttool == TTool::Plan) {
+            ttl = "FLOOR AREA";
+            const PolyArea* pt = term();
+            if (pt && pt->floors[0].height < kOverhangClear)
+                live(TextFormat("THE GROUND FLOOR IS %.1f M HIGH: A BUS NEEDS %.1f M TO PASS UNDER THIS FLOOR. MAKE F0 HIGHER", pt->floors[0].height, kOverhangClear), cWarn);
+            rule("AN UPPER FLOOR MAY BE ANOTHER SHAPE THAN THE GROUND FLOOR: ADD AREA DRAWS A PIECE MORE, CUT AREA ONE LESS. SELECTED, ITS WALLS AND CORNERS ARE DRAGGED.");
+            rule("IT MAY REACH OUT OVER THE APRON, ON COLUMNS. VEHICLES AND SERVICE ROADS PASS UNDER IT. NO PARKING AREA, VEHICLE PARK, TAXI PATH, RUNWAY OR TOWER CAN LIE THERE.");
+            rule("A JETWAY STARTS AT THE WALL OF ITS GATE'S FLOOR: A STAND MAY BE 10 M FROM THE UPPER FLOOR INSTEAD OF THE GROUND FLOOR.");
+            rule("STAIRS, ESCALATORS AND LIFTS STAND WHERE BOTH FLOORS ARE. THE GATES IN A WALL MOVE WITH IT.");
         } else if (ttool == TTool::Intl) {
             ttl = "INTERNATIONAL ZONE";
             rule("THE INTERNATIONAL ZONE LIES INSIDE THE SECURED ZONE. INTERNATIONAL FLIGHTS NEED THEIR GATE IN IT, DOMESTIC ONES A GATE OUTSIDE IT.");
@@ -231,7 +244,7 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
             char wc = codeForTaxiWidth(w);
             if (wc == 'F') live(TextFormat("WIDTH %.0f M: THE WHEELS OF EVERY CODE, A-F", w), cOk);
             else if (wc) live(TextFormat("WIDTH %.0f M: WHEELS UP TO CODE %c (CODE %c NEEDS %.4g M)", w, wc, wc + 1,
-                                         (double)(wc == 'A' ? 10.5f : wc == 'B' ? 15.0f : wc == 'C' ? 18.0f : wc == 'D' ? 23.0f : 25.0f)), cDosYel);
+                                         (double)(wc == 'A' ? 10.5f : wc == 'B' ? 15.0f : wc == 'C' ? 18.0f : 23.0f)), cDosYel);
             else live(TextFormat("WIDTH %.0f M: TOO NARROW FOR ANY AIRCRAFT (CODE A NEEDS 7.5 M)", w), cWarn);
             // the wings: the stretch being drawn, or the whole selected path
             std::vector<Vec2> pts;
@@ -285,11 +298,12 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
                         live(TextFormat("EXIT %.0f M PAST THRESHOLD %s, TURNING %.0f DEG - %s", c, end.c_str(), th * 180 / kPi, v.c_str()), ok ? cOk : cDosYel);
                     }
                 }
-            rule("THE WIDTH IS FOR THE WHEELS: CODE A 7.5 M, B 10.5, C 15, D 18, E 23, F 25. THE NARROWEST PIECE BETWEEN THE RUNWAY AND THE STAND COUNTS. SET IT WITH THE CODE BUTTONS A-F ON THE RIGHT (OR TYPE CODE D); A SELECTED PATH HAS THEM TOO.");
+            rule("THE WIDTH IS FOR THE WHEELS: CODE A 7.5 M, B 10.5, C 15, D 18, E AND F 23. THE NARROWEST PIECE BETWEEN THE RUNWAY AND THE STAND COUNTS. SET IT WITH THE CODE BUTTONS A-F ON THE RIGHT (OR TYPE CODE D); A SELECTED PATH HAS THEM TOO.");
             rule("A LANDING LEAVES AT THE FIRST EXIT IT REACHES WITH NORMAL BRAKING (SEE RUNWAY). A SHARP TURN-OFF IS TAKEN SLOWLY AND NEEDS MORE RUNWAY "
                  "THAN A RAPID EXIT AT 30-45 DEG.");
             rule("THE WINGS NEED ROOM BESIDE IT: FROM THE CENTRE LINE TO A BUILDING, THE TOWER, A VEHICLE PARK OR A PARKED AIRCRAFT - "
-                 "ON AN APRON C 25 M, D 35, E 40, F 50; OFF THE APRONS C 30 M, D 40, E 45, F 55. THE DASHED LINES SHOW IT.");
+                 "ON AN APRON C 25 M, D 35, E 40, F 50; OFF THE APRONS C 30 M, D 40, E 45, F 50 (100 M FROM SIDE TO SIDE). THE DASHED LINES SHOW IT.");
+            rule("WHERE IT RUNS OVER GRASS ITS TAXIWAY IS LAID BY ITSELF. OLDER PATHS: SELECT ONE, LAY A TAXIWAY UNDER IT, OR TYPE PAVE FOR ALL.");
             rule("START ON A STAND ENTRANCE (ITS TAIL END) OR A RUNWAY CENTRE LINE. REACHING ANOTHER PATH ENDS THE NEW ONE.");
             rule("MEETING ANOTHER PATH IN ITS MIDDLE: JOIN = SQUARE, MIDDLE, 45 OR 30 DEG (FREE: THE NEAREST ONE PULLS).");
             rule("A PATH ACROSS A RUNWAY IS A CROSSING: AIRCRAFT HOLD SHORT UNTIL NOTHING LANDS OR TAKES OFF THERE. A WAY ROUND ITS END SAVES THE WAIT.");
@@ -321,7 +335,7 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
                  "STANDS+ (OR ALL STANDS +10 M LONGER) LENGTHENS EVERY STAND AT ITS TAIL.");
             rule("IT MUST LIE ON AN APRON AND NOT OVERLAP ANOTHER STAND. A TAXI PATH MUST REACH ITS ENTRANCE (THE TAIL END).");
             rule("JETWAY: THE NOSE (FRONT EDGE) WITHIN 10 M OF THE TERMINAL, A JETWAY GATE ON FLOOR 1 OR 2 - GATES ON F1 AND F2 CAN SHARE ONE BRIDGE.");
-            rule("FARTHER OUT IT IS A REMOTE STAND: PASSENGERS GO BY APRON BUS FROM A GROUND GATE.");
+            rule("FARTHER OUT IT IS A REMOTE STAND: PASSENGERS GO BY APRON BUS, FROM WHICHEVER GROUND GATE IS FREE.");
             rule("AIRCRAFT UNDER 30.5 M WITH UP TO 80 SEATS CARRY THEIR OWN STAIRS; BIGGER ONES NEED A JETWAY OR A STAIR TRUCK.");
             rule("A PARKED AIRCRAFT IS IN THE WAY OF WINGS: A TAXI PATH BEHIND THE ROW NEEDS THE WING ROOM OF A TAXI PATH FROM THE TAIL EDGES.");
             break;
@@ -339,7 +353,7 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
             rule("THE CONTROLLERS MUST SEE EVERY RUNWAY END, WITHIN 4.5 KM. TERMINALS (THEIR HEIGHT) AND OTHER TOWERS BLOCK THE VIEW.");
             rule("EYE HEIGHT 15-150 M, 45 M AT FIRST: SELECT IT TO CHANGE IT. SELECTED, IT DRAWS A LINE TO EACH END: GREEN = IN SIGHT.");
             rule("IT IS IN THE WAY OF WINGS: KEEP IT AWAY FROM TAXI PATHS (40 M FROM AN APRON TAXI PATH FOR CODE E).");
-            rule("WHAT EACH RUNWAY IS USED FOR: COO > 8 RUNWAYS (3D VIEW).");
+            rule("WHAT EACH RUNWAY IS USED FOR: OPERATIONS > RUNWAYS.");
             break;
         }
         case Tool::Apron:
@@ -350,13 +364,14 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
             break;
         case Tool::Taxiway:
             ttl = "TAXIWAY";
-            rule("A TAXIWAY IS PAVEMENT ONLY: AIRCRAFT FOLLOW TAXI PATHS. DRAW A TAXI PATH ALONG IT.");
+            rule("A TAXIWAY IS PAVEMENT ONLY: AIRCRAFT FOLLOW TAXI PATHS. DRAW A TAXI PATH ALONG IT - OR ONLY THE PATH: OVER GRASS ITS TAXIWAY COMES WITH IT.");
             rule("ITS WIDTH IS FOR THE WHEELS (CODE C 15 M, E 23 M); THE WINGS NEED ROOM BEYOND IT, FREE OF BUILDINGS AND PARKED AIRCRAFT.");
             break;
         case Tool::Terminal:
             ttl = "TERMINAL";
             rule("DRAW THE OUTSIDE. THEN SELECT IT: EDIT FLOORS / INTERIOR. F0 = CHECK-IN, ARRIVALS, GROUND GATES; F1 AND F2 = JETWAY GATES.");
             rule("A STAND WHOSE NOSE IS WITHIN 10 M OF IT CAN HAVE A JETWAY; THE OTHERS ARE REMOTE (APRON BUS).");
+            rule("ITS UPPER FLOORS MAY REACH OUT OVER THE APRON (EDIT FLOORS, PICK F1, FLOOR AREA: ADD): VEHICLES PASS UNDER THEM, PARKING AREAS AND TAXI PATHS CANNOT LIE THERE.");
             rule("IT BLOCKS THE TOWER'S VIEW (BY ITS HEIGHT) AND IS IN THE WAY OF WINGS BESIDE TAXI PATHS.");
             rule("MORE THAN ONE TERMINAL: EACH FLIGHT'S PASSENGERS USE THE TERMINAL OF ITS GATE.");
             break;
@@ -365,9 +380,27 @@ std::vector<CadEditor::Hint> CadEditor::hints(std::string* title) const {
             rule("VEHICLES DRIVE ON APRONS AND SERVICE ROADS ONLY - NEVER OVER GRASS, A RUNWAY OR A BUILDING.");
             rule("EVERY STAND MUST BE REACHED FROM A VEHICLE PARK. AN APRON BUS CARRIES 40 PASSENGERS.");
             break;
+        case Tool::FreeZone: {
+            const PolyArea* fz = drawing ? nullptr : ap->findPoly(EntType::FreeZone, sel.id);
+            const int k = fz ? fz->kind : freeType;
+            ttl = fz ? std::string(freeKind(k).name) + " " + fz->name : freeKind(k).name;
+            if (fz && k != FK_PLAIN && !dragging)
+                for (auto& q : landPlan(*ap).places) {
+                    if (q.id != fz->id) continue;
+                    if (!q.problem.empty()) live(q.problem, cWarn);
+                    else live(TextFormat("%.0f M ON FOOT TO THE NEAREST DOOR (THE DASHED GREEN LINES). %s", q.nearest(), q.nearest() > 250 ? "NEARER = MORE PEOPLE TAKE IT" : "THAT IS A SHORT WALK"), q.nearest() > 250 ? cDosYel : cOk);
+                }
+            if (k == FK_PLAIN) rule("PLAIN GROUND DOES NOTHING. THE PICTURES (CARS, GARAGE, TAXI, BUS, METRO, TRAIN) MAKE IT A CAR PARK OR A STATION.");
+            else rule(freeKind(k).help);
+            rule("PASSENGERS CHOOSE WHAT IS NEAR THE DOOR AND HAS ROOM. WITHOUT ANY OF IT EVERYBODY IS SET DOWN AT THE KERB BY CAR, AND LIKES THE AIRPORT LESS.");
+            rule("IT MUST LIE ON THE ENTRANCE SIDE OF THE TERMINAL, WITHIN 650 M ON FOOT. NOBODY WALKS ACROSS APRONS, TAXIWAYS OR RUNWAYS.");
+            rule("CAR PARKS EARN THE PARKING FEE, STATIONS AND TAXIS A SMALL SHARE OF EVERY TICKET. HAPPY PASSENGERS FILL MORE SEATS.");
+            break;
+        }
         case Tool::VehiclePark:
             ttl = "VEHICLE PARK";
             rule("ONE PARK HOLDS EVERY KIND OF VEHICLE. SELECT IT, FUEL DEPOT: IT BECOMES THE FUEL FARM.");
+            rule("THE WHOLE AREA FILLS WITH PARKING BAYS AND AISLES. VEHICLES DRIVE IN AND OUT ON EVERY SIDE THAT TOUCHES AN APRON OR A SERVICE ROAD (GREEN).");
             rule("ROUTES OVER 1500 KM REFUEL HERE: THEY NEED A FUEL DEPOT AND A FUEL TRUCK.");
             rule("IT IS IN THE WAY OF WINGS: KEEP IT AWAY FROM TAXI PATHS.");
             break;

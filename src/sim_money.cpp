@@ -36,8 +36,9 @@ const double kGaParkPerTh = 6.0, kGaParkMin = 30.0;
 const double kGaHandling = 400.0, kGaHandlingPax = 40.0;   // its own small terminal (FBO): lounge, crew room, customs
 const double kGaIntoPlane = 0.40;      // what a private aircraft pays per kilogram on top of the day's price
 const double kSpend = 14.0;            // what a departing passenger spends in shops and cafes when there are enough ...
-const double kShare = 0.25;            // ... of which the airport gets this share (besides the rent)
+const double kShare = kConcession;     // ... of which the airport gets this share (besides the rent)
 const double kUpkeepYear = 0.025;      // upkeep of what is built: a part of its price every year
+const double kNightBase = 300.0, kNightPerT = 5.0;   // a long stay (over five hours), for every twelve hours begun: security, power, water
 const double kVehUpkeep = 120.0;       // per vehicle and day
 const double kTermPower = 0.12;        // per square metre of terminal floor and day: power, heating, cleaning
 
@@ -55,6 +56,10 @@ float mtowTonnes(const AircraftInfo* ac) {
     return 0.0137f * powf(std::max(1.0f, ac->L * ac->span), 1.2f);
 }
 
+double Sim::nightFee(const AircraftInfo* ac, double stayMin) {
+    return ac && stayMin >= 300 ? ceil(stayMin / 720.0) * (kNightBase + kNightPerT * mtowTonnes(ac)) : 0.0;
+}
+
 double Sim::fuelSellPriceGA() const { return fuelPrice() + kGaIntoPlane; }
 
 // ---------------------------------------------------------------- a new airport
@@ -66,12 +71,26 @@ void Sim::newGame(double budget, bool sand) {
     loan = 0;
     tariff = gaTariff = 1.0f;
     handled = goArounds = diverted = 0;
-    for (auto& o : offers) { o.active = false; o.shift = 0; }
+    for (auto& o : offers) { o.active = false; o.shift = 0; o.visits = 0; }
+    for (auto& r : relations) r = Relation();
+    paxMood = kMoodNeutral;
+    landUses.clear();
+    for (int& h : hub) h = HUB_NONE;
+    gaRequests.clear();
+    news.clear();
+    gaShare = true;
+    gaAuto = false;
+    secBreaches = borderBreaches = missedPax = trapped = respawned = 0;
+    moneyNote.clear();
     starterDone = true;       // no contracts sign on their own: the player picks them (COO, CONTRACTS)
     opened = false;
     books.clear();
     total = DayBook();
     for (auto& b : airlineBook) b = AirlineBook();
+    now = 6.5 * 3600;
+    speedIdx = 0;
+    paused = false;
+    feeDay_ = -1;
     hrInit = false;
     autoHire = autoFleet = autoFuel = true;
     for (int r = 0; r < SR_COUNT; r++) hired[r] = 0;
@@ -145,6 +164,7 @@ Sim::Fees Sim::turnFees(const AircraftInfo* ac, int cabin, int paxIn, int paxOut
     f.stand = kStandSeat[standCls] * ac->seats * k;
     f.parking = stayMin / 60.0 * (kParkBase + kParkPerTh * t) * k;
     f.handling = (kHandling + kHandlingSeat * ac->seats) * k;
+    f.night = nightFee(ac, stayMin) * k;
     f.fuel = fuelKg * fuelSellPrice();
     return f;
 }
@@ -171,10 +191,14 @@ double Sim::gaDemand() const {
         if (s.use != 1 || (i < standNode.size() && standNode[i] < 0)) continue;
         d += s.code <= 'B' ? 7.0 : s.code == 'C' ? 5.0 : 4.0;
     }
+    if (gaShare) d += std::min(8.0, 0.6 * gaSharedStands());   // on airline stands that are free for a while
     return d * pow(std::max(0.3f, gaTariff), -1.3);
 }
 
 double Sim::concessionPerPax() const {
+    // as it was the last two days, once there is something to go by
+    DayBook d = sumDays(2);
+    if (d.mood.n > 600) return d.mood.spent * kConcession / std::max(1.0, d.mood.n * 0.5);
     double area = pw ? shopArea() : 0.0;
     return kSpend * kShare * area / (area + 400.0);   // more shops: more is spent, less and less for each one more
 }
@@ -222,19 +246,22 @@ std::string Sim::repay(double amount) {
 void Sim::moneyTick(float h, bool tick) {
     // at midnight the airlines whose limit the fees have passed end their contracts
     int day = (int)(now / 86400);
+    if (tick && day != feeDay_ && feeDay_ >= 0) dayClose(day);
     if (tick && day != feeDay_) {
         bool first = feeDay_ < 0;
         feeDay_ = day;
         int gone = 0;
         std::string names;
         for (auto& o : offers) {
-            if (!o.active || o.maxTariff + 1e-4f >= tariff || first) continue;
+            if (!o.active || maxTariffOf(o) + 1e-4f >= tariff || first) continue;
             o.active = false;
+            relate(o.airline, -4, "YOUR FEES PASSED ITS LIMIT");
             gone++;
             if (names.size() < 80) names += std::string(names.empty() ? "" : ", ") + airline(o.airline).name + " " + o.type;
         }
         if (gone) {
             moneyNote = TextFormat("THE FEES ARE TOO HIGH: %d CONTRACT(S) ENDED AT MIDNIGHT (%s)", gone, names.c_str());
+            tell(NW_BAD, moneyNote);
             planVer_++;
             if (ap && opened) planFlights(now);
             saveState();
@@ -262,6 +289,7 @@ Sim::Forecast Sim::forecastDay() const {
     }
     // general aviation: a King Air for two hours stands for the average visit
     if (const AircraftInfo* ga = aircraftById("BE20")) f.ga = gaDemand() * gaFees(ga, 150, 0).total() * 0.6;   // not every slot is taken
+    for (int a = 0; a < kAirlineCount; a++) if (hub[a] == HUB_SIGNED) f.hubs += hubPay(a);
     f.rent = rentPerDay();
     f.wages = wagesPerDay();
     f.upkeep = upkeepPerDay();
@@ -272,7 +300,8 @@ Sim::Forecast Sim::forecastDay() const {
 // The upkeep of what is built (see the top of the file).
 double Sim::upkeepFor(const Airport& a) const {
     double u = airportCost(a).total() * kUpkeepYear / 365.0;
-    for (auto& t : a.terminals) u += kTermPower * fabs(polyArea(t.pts)) * (double)std::max<size_t>(1, t.floors.size());
+    for (auto& t : a.terminals)
+        for (int fi = 0; fi < std::max(1, (int)t.floors.size()); fi++) u += kTermPower * floorArea(t, fi);
     u += kVehUpkeep * (double)vehicles.size();
     return u;
 }

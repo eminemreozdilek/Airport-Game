@@ -4,6 +4,7 @@
 #include "termnav.h"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <queue>
@@ -53,7 +54,7 @@ unsigned hashDrive(const Airport& a) {
 unsigned hashTerms(const Airport& a) {
     unsigned h = 41;
     for (auto& t : a.terminals) { h = hmix(h, (float)t.id); h = hmix(h, (float)(termHash(t) & 0xffffff)); }
-    for (auto& s : a.stands) h = hmix(h, (float)s.gateId);
+    for (auto& s : a.stands) { h = hmix(h, (float)s.gateId); h = hmix(h, (float)s.gate2Id + 0.1f * (float)s.bridgeUse); }
     return h;
 }
 
@@ -104,10 +105,10 @@ Sim::Sim() {
 }
 
 float Sim::speed() const {
-    static const float k[] = {1, 2, 5, 15, 60};
-    return k[std::max(0, std::min(speedIdx, 4))];
+    static const float k[kSpeeds] = {1, 2, 5, 15, 60, 120, 300, 600};
+    return k[std::max(0, std::min(speedIdx, kSpeeds - 1))];
 }
-void Sim::faster() { speedIdx = std::min(4, speedIdx + 1); }
+void Sim::faster() { speedIdx = std::min(kSpeeds - 1, speedIdx + 1); }
 void Sim::slower() { speedIdx = std::max(0, speedIdx - 1); }
 
 unsigned Sim::rnd() {
@@ -131,16 +132,20 @@ std::string Sim::clockText() const {
 
 // ---------------------------------------------------------------- set-up
 
+void Sim::signatures() {
+    sigGraph = hashGraph(*ap);
+    sigParks = hashParks(*ap);
+    sigDrive = hashDrive(*ap);
+    sigTerms = hashTerms(*ap);
+}
+
 void Sim::attach(const Airport* a, const std::string& savePath) {
     bool first = ap == nullptr;
     ap = a;
     if (!stateLoaded_) bindSave(savePath);
-    unsigned g = hashGraph(*a), p = hashParks(*a), d = hashDrive(*a), t = hashTerms(*a);
+    unsigned g = sigGraph, p = sigParks, d = sigDrive, t = sigTerms;
+    signatures();
     bool cg = g != sigGraph, cp = p != sigParks, cd = d != sigDrive, ct = t != sigTerms;
-    sigGraph = g;
-    sigParks = p;
-    sigDrive = d;
-    sigTerms = t;
     if (first || fresh_) {
         fresh_ = false;
         reset();
@@ -161,6 +166,13 @@ void Sim::refresh(bool graph, bool parks, bool drv, bool terms) {
     // the vehicles: rebuilt when their bays changed, or (an airport without vehicle parks) when the
     // stands they stand beside did
     bool vehRebuild = parks || (graph && ap->vparks.empty());
+    if (!vehRebuild && (graph || drv || terms)) {   // ... or what lies beside a park did: other ways out, other bays
+        std::vector<Bay> b;
+        layBays(b);
+        vehRebuild = b.size() != bays_.size();
+        for (size_t i = 0; i < b.size() && !vehRebuild; i++)
+            if (dist(b[i].pos, bays_[i].pos) > 0.05f || fabsf(b[i].depth - bays_[i].depth) > 0.01f || fabsf(b[i].rot - bays_[i].rot) > 0.001f) vehRebuild = true;
+    }
     if (graph) {
         auto tow = [&](Flight& f, int standId, const char* why) {
             int si = standIndex(standId);
@@ -178,9 +190,9 @@ void Sim::refresh(bool graph, bool parks, bool drv, bool terms) {
             f.note = std::string(why) + s.name;
         };
         auto gone = [&](Flight& f, const char* why) {
-            for (int* v : {&f.vTug, &f.vStairs, &f.vFuel, &f.vBags, &f.vBus, &f.vBusNext}) releaseVeh(*v);
-            for (auto& t : f.busTrips) releaseVeh(t.veh);
+            f.eachVehicle([&](int& v) { releaseVeh(v); });
             f.busTrips.clear();
+            f.more.clear();
             f.ph = Phase::Done;
             f.tPhase = now;
             f.note = why;
@@ -241,6 +253,7 @@ void Sim::refresh(bool graph, bool parks, bool drv, bool terms) {
                         if (dist(was, f.pose.pos) > 0.5f || fabsf(wasRot - f.pose.rot) > 0.01f) {
                             // the stand was moved: the vehicles at the old place come again
                             if (f.vStairs >= 0) { releaseVeh(f.vStairs); if (!f.doorsClosed) f.connected = false; }
+                            for (auto& d : f.more) if (d.vStairs >= 0) { releaseVeh(d.vStairs); d.up = false; }
                             releaseVeh(f.vFuel);
                             releaseVeh(f.vBags);
                             releaseVeh(f.vTug);
@@ -279,8 +292,9 @@ void Sim::refresh(bool graph, bool parks, bool drv, bool terms) {
                 f.deb = (float)f.debBase;
                 f.debLoad = 0;
                 f.streamDeb = -1;
-                if (f.debBase >= f.paxIn) { f.crewOff = true; f.tDebEnd = now + 40; }
             }
+            for (auto& d : f.more) if (d.stream >= 0 && d.vBus >= 0 && d.load > 0) { f.debBase += d.load; f.deb = (float)f.debBase; d.load = 0; d.stream = -1; }
+            if (f.debBase > 0 && f.debBase >= f.paxIn && !f.crewOff) { f.crewOff = true; f.tDebEnd = now + 40; }
             if (f.gateLoad > 0) {   // a bus at the bus gate, filling up
                 f.brdDone += f.gateLoad;
                 f.gateBase += f.gateLoad;
@@ -288,10 +302,11 @@ void Sim::refresh(bool graph, bool parks, bool drv, bool terms) {
             }
             if (f.streamGate >= 0 && f.busBoard) { streams[f.streamGate].open = false; f.streamGate = -1; }
             if (f.vStairs >= 0 && !f.doorsClosed) f.connected = false;   // the stair truck comes again
-            f.vStairs = f.vBus = f.vFuel = f.vBags = f.vTug = f.vBusNext = -1;
+            f.eachVehicle([](int& v) { v = -1; });
+            for (auto& d : f.more) d.up = d.up && d.vStairs < 0 && f.bridge > 0;
         }
         buildVehicles();
-    } else if (graph || drv) drive.build(*ap);   // the vehicles keep going; their new ways go round what is there now
+    } else if (graph || drv || terms) drive.build(*ap);   // the vehicles keep going; their new ways go round what is there now
     // (the gate of every flight is looked up again on the passengers' next tick)
     if (terms) paxRehome();
     planVer_++;
@@ -333,7 +348,7 @@ void Sim::reset() {
         for (int pass = 0; pass < 2; pass++)
             for (auto& e : order) {
                 int i = e.second, conf = 0, down = 0;
-                if (perDay >= airlineStands * 7 || offers[i].active) continue;
+                if (perDay >= airlineStands * 7 || offers[i].active || offers[i].night || offers[i].hubOnly || !offers[i].open) continue;
                 if (!offerProblem(i, &conf, &down).empty() || conf > 0 || (pass == 0 && down > 0)) continue;
                 offers[i].active = true;
                 planVer_++;
@@ -574,7 +589,7 @@ bool Sim::standFits(const Stand& s, const AircraftInfo* ac, const Offer* o) cons
         size_t si = (size_t)(&s - ap->stands.data());
         int serve = si < standServe.size() && standServe[si] ? standServe[si] : 1;
         if (!(serve & (o->intl ? 2 : 1))) return false;
-    } else if (s.use != 1) return false;
+    } else if (s.use != 1 && !(gaShare && s.boarding != Boarding::Jetway)) return false;   // private aircraft: their own stands, or a free one without a bridge
     return true;
 }
 
@@ -630,7 +645,8 @@ void Sim::standChoices(const Flight& f, bool nowFree, std::vector<int>& out) con
             if (a0 < g.sdt + after && g.sta - before < a1) { clash = true; break; }
         }
         if (clash) continue;
-        c.push_back({standScore(s, o ? o->want : -1) - (s.id == f.stand ? 5000.0f : 0.0f), s.id});   // keep the planned stand when it is still good
+        if (!o && s.use != 1 && !freeFor((int)i, nowFree ? now : f.sta, f.sdt, f.id)) continue;   // (a private aircraft is never in the way of the airlines)
+        c.push_back({standScore(s, o ? o->want : -1) - (s.id == f.stand ? 5000.0f : 0.0f) + (!o && s.use != 1 ? 50000.0f : 0.0f), s.id});   // keep the planned stand when it is still good
     }
     std::sort(c.begin(), c.end());
     for (auto& e : c) out.push_back(e.second);
@@ -1228,8 +1244,49 @@ const Flight* Sim::junctionTaken(int n, const Flight& f) const {
 // takes several at once. It takes all of them or none, and none that another aircraft still stands
 // on. So it never stops with its nose or tail in a junction it has not got, and two aircraft never
 // each hold a junction the other needs.
+void Sim::yieldBeyond(Flight& f, float limit) {
+    for (auto& ev : f.nodes) {
+        if (!ev.locked || ev.passed || ev.s <= limit) continue;
+        if (nodes[ev.node].owner == f.id) nodes[ev.node].owner = -1;
+        ev.locked = false;
+    }
+}
+
+// Aircraft on the ground that wait for each other in a ring and have done so for five minutes: whatever
+// led to it, the one that only has to give way at a junction (else behind another one) goes through.
+void Sim::breakLocks() {
+    auto waitsFor = [&](const Flight& f) -> Flight* {
+        if (f.wait.empty() || f.v > 0.1f || now - f.waitSince < 300) return nullptr;
+        for (auto& g : flights)
+            if (g.id != f.id && onGround(g) && f.wait.find(g.call) != std::string::npos) return &g;
+        return nullptr;
+    };
+    for (auto& f : flights) {
+        if (!onGround(f) || f.ph == Phase::Parked || now < f.through) continue;
+        std::vector<Flight*> ring;
+        Flight* g = &f;
+        for (int k = 0; k < 24 && g; k++) {
+            if (std::find(ring.begin(), ring.end(), g) != ring.end()) break;
+            ring.push_back(g);
+            g = waitsFor(*g);
+        }
+        if (!g || g != &f) continue;   // (the ring must close at this one)
+        Flight* go = nullptr;
+        for (const char* what : {"GIVING WAY", "BEHIND"})
+            for (Flight* r : ring) if (!go && r->wait.rfind(what, 0) == 0) go = r;
+        if (go) { go->through = now + 90; go->note = "WAITED FOR EACH OTHER WITH " + f.call + ": THE TOWER LETS IT THROUGH"; }
+        return;
+    }
+}
+
 void Sim::follow(Flight& f, float h, float vmax, float brake) {
     float L = f.ac->L, w = 0.25f * L;
+    // How far it may go at all for now: to the line where it holds short of a runway. A junction behind that
+    // line - the one in the middle of the runway first of all - is not taken before the runway is.
+    float reach = f.ph == Phase::TaxiOut ? f.sHold : 1e9f;
+    for (auto& x : f.xings) if (!x.done && !x.cleared) { reach = std::min(reach, x.sIn - L * 0.5f - 3.0f); break; }
+    if (reach < 1e8f) yieldBeyond(f, reach + L * 0.5f + 4.0f);
+    const bool through = now < f.through;
     float stop = f.sStop;
     std::string why;
     float bd = f.v * f.v / (2 * brake);
@@ -1245,19 +1302,19 @@ void Sim::follow(Flight& f, float h, float vmax, float brake) {
             continue;
         }
         if (ev.locked) continue;
-        if (ev.s - f.s > bd + L * 0.5f + 70) break;
+        if (ev.s - f.s > bd + L * 0.5f + 70 || ev.s > reach + L * 0.5f + 4.0f) break;
         // the block: an exit from the runway is taken alone (it must not stop on the runway for one
         // further on)
         size_t last = k;
         if (junctionNode(ev.node) && nodes[ev.node].rwy < 0) {
             float lastS = ev.s;
             for (size_t j = k + 1; j < f.nodes.size(); j++) {
-                if (f.nodes[j].s - lastS >= gapNeed) break;
+                if (f.nodes[j].s - lastS >= gapNeed || f.nodes[j].s > reach + L * 0.5f + 4.0f) break;
                 if (junctionNode(f.nodes[j].node)) { last = j; lastS = f.nodes[j].s; }
             }
         }
         const Flight* o = nullptr;
-        for (size_t j = k; j <= last && !o; j++)
+        for (size_t j = k; j <= last && !o && !through; j++)
             if (!f.nodes[j].locked) o = junctionTaken(f.nodes[j].node, f);
         if (!o) {
             for (size_t j = k; j <= last; j++) {
@@ -1274,6 +1331,7 @@ void Sim::follow(Flight& f, float h, float vmax, float brake) {
         break;
     }
     for (auto& g : flights) {
+        if (through) break;
         if (g.id == f.id || !onGround(g) || g.ph == Phase::Parked || g.ph == Phase::PushWait) continue;
         if (dist(g.pose.pos, f.pose.pos) > bd + L + std::max(g.ac->L, g.ac->span) + 120) continue;
         float radius = std::max(g.ac->L, g.ac->span) * 0.5f + 10;   // its tail or its wingtips
@@ -1296,11 +1354,29 @@ void Sim::follow(Flight& f, float h, float vmax, float brake) {
             x.done = true;
             continue;
         }
-        if (x.cleared) continue;
         float hold = x.sIn - L * 0.5f - 3.0f;
-        if (hold - f.s > bd + 60.0f) break;      // not there yet
+        // Only who is first at the line may cross: behind an aircraft that waits for this runway (or anything
+        // else that stops it before the line) a clearance would hold up the one in front for ever.
+        const bool first = stop > hold - 1.0f;
+        if (x.cleared && !first && f.s < hold + 1.0f && f.v < 0.1f) {
+            dropCross(x.rwy, f.id);
+            x.cleared = false;
+            x.since = 0;
+        }
+        if (x.cleared) continue;
+        if (hold - f.s > bd + 60.0f || !first) break;      // not there yet
         std::string w2;
-        if (crossClear(f, x, w2)) {
+        // room for it on the other side? Nobody stops on a runway (after ten minutes it goes all the same)
+        const Flight* beyond = nullptr;
+        if (x.since <= 0 || now - x.since < 600)
+            for (auto& g : flights) {
+                if (beyond || g.id == f.id || !onGround(g) || g.v > 0.5f || g.ph == Phase::Parked || g.ph == Phase::PushWait || g.ph == Phase::LineUp || g.ph == Phase::Takeoff) continue;
+                if (g.wait.find(f.call) != std::string::npos) continue;
+                for (float u = x.sIn; u < x.sOut + L * 0.5f + 12 && !beyond; u += 6)
+                    if (dist(pathPoint(f, u), g.pose.pos) < g.ac->L * 0.5f + 8) beyond = &g;
+            }
+        if (beyond) w2 = "HOLDING SHORT OF RWY " + rwyEndName(x.rwy, rwyDirs[x.rwy]) + ": NO ROOM BEHIND IT YET (" + beyond->call + ")";
+        else if (crossClear(f, x, w2)) {
             x.cleared = true;
             rwyCross[x.rwy].push_back(f.id);
             continue;
@@ -1569,6 +1645,10 @@ void Sim::updHolding(Flight& f) {
             f.status = "DIVERTED TO ANOTHER AIRPORT";
             f.tPhase = now;
             diverted++;
+            if (f.offer >= 0) {
+                airlineBook[f.airline].diverted++;
+                relate(f.airline, -4, f.call + " HAD TO FLY TO ANOTHER AIRPORT");
+            }
             book(L_PEN_DIVERT, 1500);
             today().skyHoldMin += (now - f.holdFrom) / 60.0;
             today().skyHolds++;
@@ -1581,7 +1661,7 @@ void Sim::updHolding(Flight& f) {
     if (!anyArr) {
         bool usable = false;
         for (size_t ri = 0; ri < ap->runways.size(); ri++) if (runwayUsable((int)ri)) usable = true;
-        setWait(f, usable ? "NO RUNWAY IS OPEN FOR ARRIVALS (COO > RUNWAYS)" : "NO RUNWAY IS CONNECTED TO THE STANDS BY TAXI PATHS");
+        setWait(f, usable ? "NO RUNWAY IS OPEN FOR ARRIVALS (OPERATIONS > RUNWAYS)" : "NO RUNWAY IS CONNECTED TO THE STANDS BY TAXI PATHS");
         giveUp();
         return;
     }
@@ -2077,7 +2157,7 @@ bool Sim::planDeparture(Flight& f, bool commit) {
     if (si < 0 || standNode[si] < 0) { setWait(f, "STAND HAS NO TAXI PATH"); return false; }
     bool anyDep = false;
     for (int u : rwyUse) if (u & 2) anyDep = true;
-    if (!anyDep) { setWait(f, "NO RUNWAY IS OPEN FOR DEPARTURES (COO > RUNWAYS)"); return false; }
+    if (!anyDep) { setWait(f, "NO RUNWAY IS OPEN FOR DEPARTURES (OPERATIONS > RUNWAYS)"); return false; }
     const Stand& st = ap->stands[si];
     int sn = standNode[si];
     float L = f.ac->L, w = 0.25f * L;
@@ -2414,6 +2494,7 @@ void Sim::updGround(Flight& f, float h) {
         case Phase::HoldShort: {
             f.status = "HOLDING SHORT OF RWY " + rwyEndName(f.rwy, f.rwyDir);
             f.pose.flaps = towards(f.pose.flaps, 0.4f, 0.05f * h);
+            yieldBeyond(f, f.sHold + L * 0.5f + 4.0f);
             int holder = rwyLock[f.rwy];
             if (holder >= 0 && holder != f.id && !flightById(holder)) rwyLock[f.rwy] = -1;
             std::string busy;
@@ -2451,6 +2532,12 @@ void Sim::updGround(Flight& f, float h) {
                 }
                 if (!sep.empty()) { setWait(f, sep); break; }
             }
+            // every junction from here to where it lines up must be free before it takes the runway
+            {
+                const Flight* in = nullptr;
+                for (auto& ev : f.nodes) if (!in && !ev.passed && !ev.locked && ev.s > f.s) in = junctionTaken(ev.node, f);
+                if (in && now - f.tPhase < 900) { setWait(f, "THE WAY ONTO THE RUNWAY IS TAKEN BY " + in->call); break; }
+            }
             rwyLock[f.rwy] = f.id;
             f.tRwyFree = now + occ;
             f.sStop = f.sLine;
@@ -2484,7 +2571,68 @@ void Sim::updGround(Flight& f, float h) {
     }
 }
 
+std::string Sim::flyAway(int id) {
+    Flight* f = nullptr;
+    for (auto& g : flights) if (g.id == id) f = &g;
+    if (!f || f->lifted || f->ph >= Phase::Climb) return "THAT AIRCRAFT IS ON ITS WAY ALREADY";
+    const bool ground = onGround(*f);
+    // a perfect visit: everybody came along, nobody was left behind, on time
+    if (!f->paid) {
+        missedPax = std::max(0, missedPax - f->paxMissed);
+        f->paxMissed = f->paxNoShow = 0;
+        if (f->paxDep > 0) f->paxOut = f->paxDep;
+        f->brd = (float)f->paxOut;
+        f->deb = (float)f->paxIn;
+        if (!f->doorsClosed) today().pax += f->paxIn + f->paxOut;
+        if (int si = standIndex(f->stand); si < 0 || (f->offer >= 0 && ap->stands[si].cls() > offers[f->offer].want)) f->stand = -1;   // (no worse stand either)
+        double sta = f->sta, sdt = f->sdt, park = f->tPark, sdt0 = f->sdt0;
+        f->sdt = f->sdt0 = now;
+        f->tPark = now - (sdt - sta);
+        settle(*f);
+        handled++;
+        f->paid = true;
+        f->sdt = sdt;
+        f->sdt0 = sdt0;
+        f->tPark = park;
+    }
+    paxFlyAway(f->id);
+    f->eachVehicle([&](int& v) { if (v >= 0) releaseVeh(v); });
+    f->busTrips.clear();
+    f->more.clear();
+    releaseAll(*f);
+    for (int& l : rwyLock) if (l == f->id) l = -1;
+    killStreams(f->id);
+    f->streamGate = f->streamBrd = f->streamDeb = -1;
+    f->termStreams.clear();
+    f->ramp = f->cleanTeam = f->brdOpen = f->gateOpen = f->busBoard = false;
+    f->doorsClosed = true;
+    f->desks.clear();
+    f->stand = -1;
+    f->gateItem = f->gateTerm = -1;
+    f->rwy = -1;
+    f->gHold = -1;
+    f->wait.clear();
+    f->note = "TAKEN OUT OF THE GAME: ITS VISIT COUNTS AS A PERFECT ONE";
+    f->lifted = true;
+    f->tPhase = now;
+    f->ph = ground ? Phase::Climb : Phase::Done;
+    f->status = "FLIES AWAY";
+    if (ground) f->v = 45;
+    return f->call + " FLIES AWAY. ITS VISIT COUNTS AS A PERFECT ONE: ON TIME, EVERYBODY ABOARD, PAID IN FULL";
+}
+
 void Sim::updTakeoff(Flight& f, float h) {
+    if (f.lifted || f.rwy < 0) {   // straight up and away from where it stood (flyAway)
+        Vec2 d = {cosf(f.pose.rot), sinf(f.pose.rot)};
+        f.v = towards(f.v, 95, 4.0f * h);
+        f.pose.pos += d * (f.v * h);
+        f.pose.alt += f.v * 0.30f * h;
+        f.pose.pitch = towards(f.pose.pitch, 14, 10 * h);
+        f.pose.gear = f.pose.alt < 30;
+        f.status = "FLIES AWAY";
+        if (now - f.tPhase > 60) { f.ph = Phase::Done; f.tPhase = now; }
+        return;
+    }
     Vec2 T, d;
     float Lr;
     runwayGeom(f.rwy, f.rwyDir, T, d, Lr);
@@ -2525,15 +2673,26 @@ void Sim::updTakeoff(Flight& f, float h) {
 
 void Sim::update(float realDt) {
     if (!ap || paused) return;
+    paxSync();
     double simDt = std::min(realDt, 0.1f) * speed();
     int n = std::max(1, std::min(400, (int)std::ceil(simDt / 0.2)));
     float h = (float)(simDt / n);
+    // From x120 on only as much as fits into a frame: the picture stays smooth, and realSpeed says how fast it goes.
+    const auto began = std::chrono::steady_clock::now();
+    const double from = now;
+    const bool limited = speedIdx > 4;
     // the passengers move once a frame, or once a simulated second when time runs fast
     double paxStep = std::min(1.0, simDt) - 1e-6;
     for (int i = 0; i < n; i++) {
         step(h);
         paxAcc += h;
-        if (paxAcc >= paxStep || i == n - 1) { paxUpdate((float)paxAcc); paxAcc = 0; }
+        bool stop = limited && std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() > 0.024;
+        if (paxAcc >= paxStep || i == n - 1 || stop) { paxUpdate((float)paxAcc); paxAcc = 0; }
+        if (stop) break;
+    }
+    if (realDt > 1e-4f) {
+        float r = (float)((now - from) / realDt);
+        realSpeed = realSpeed <= 0 ? r : realSpeed + (r - realSpeed) * std::min(1.0f, realDt * 2);
     }
 }
 
@@ -2599,6 +2758,7 @@ void Sim::step(float h) {
     }
     for (auto& v : vehicles) updVehicle(v, h);
     mgmtTick(h, tick);
+    if (tick && (int)now % 30 == 0) breakLocks();
     if (tick)   // crossings of flights that are gone or were planned again
         for (size_t ri = 0; ri < rwyCross.size(); ri++)
             rwyCross[ri].erase(std::remove_if(rwyCross[ri].begin(), rwyCross[ri].end(), [&](int id) {

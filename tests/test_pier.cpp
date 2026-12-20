@@ -190,7 +190,7 @@ TEST(pier_stands_ten_metres_longer) {
     if (!b12 || !b744) return;
     float roomBefore = dot(b12->front() - b12->parkPos(b744->L), b12->nose()) - b744->L * 0.5f;
     CadEditor cad;
-    cad.open(&ap, "");
+    cad.open(&ap);
     std::string said = cad.debugCommand("STANDS+");
     int longer = 0, moved = 0;
     for (auto& s : ap.stands) {

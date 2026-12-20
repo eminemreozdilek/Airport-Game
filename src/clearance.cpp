@@ -48,16 +48,17 @@ float codeMaxSpan(char code) {
 
 float wingClearNeed(char code, bool apron) {
     // half the code's largest wingspan + 4.5 m (A-C) / 7.5 m (D-F) on an apron, + 8 / 11 m elsewhere
-    // (ICAO), each rounded up to the next 5 m
+    // (ICAO), each rounded up to the next 5 m - but code F is
+    // 100 m from side to side everywhere, on an apron and off it (the player's choice; ICAO: 102 m off it)
     static const float onApron[6] = {15, 20, 25, 35, 40, 50};    // ICAO 12, 16.5, 22.5, 33.5, 40, 47.5
-    static const float offApron[6] = {20, 20, 30, 40, 45, 55};   // ICAO 15.5, 20, 26, 37, 43.5, 51
+    static const float offApron[6] = {20, 20, 30, 40, 45, 50};   // ICAO 15.5, 20, 26, 37, 43.5, 51
     int i = code < 'A' ? 0 : code > 'F' ? 5 : code - 'A';
     return apron ? onApron[i] : offApron[i];
 }
 
 char codeForTaxiWidth(float w) {
     // the paved width each code needs (the same table as taxiWidthNeed in sim_market.cpp)
-    static const float need[6] = {7.5f, 10.5f, 15.0f, 18.0f, 23.0f, 25.0f};
+    static const float need[6] = {7.5f, 10.5f, 15.0f, 18.0f, 23.0f, 23.0f};
     char c = 0;
     for (int i = 0; i < 6; i++) if (w + 0.01f >= need[i]) c = (char)('A' + i);
     return c;
@@ -174,7 +175,10 @@ WingClear wingClearance(const Airport& ap, const std::vector<Vec2>& pts, int sta
             float k = segPolyDist(a, b, poly, p, q);
             if (k < d && k < 100) { d = k; from = p; at = q; what = name; }   // (no code needs more than 51 m)
         };
-        for (auto& t : ap.terminals) test(t.pts, "TERMINAL " + t.name);
+        for (auto& t : ap.terminals) {
+            test(t.pts, "TERMINAL " + t.name);
+            for (auto& f : t.floors) if (f.outline.size() >= 3) test(f.outline, "TERMINAL " + t.name + " " + f.label);
+        }
         for (auto& t : ap.towers) test(t.pts, "TOWER " + t.name);
         for (auto& v : ap.vparks) test(v.pts, std::string(isDepot(v.kind) ? "FUEL DEPOT " : "VEHICLE PARK ") + v.name);
         if (!intoStand)

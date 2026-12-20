@@ -196,6 +196,7 @@ TEST(economy_general_aviation_stands_bring_private_aircraft) {
     CHECK_EQ(ga, 2);
     Sim sim;
     sim.newGame(60e6, false);
+    sim.gaShare = false;   // only on their own stands (test_airlines.cpp: on the airlines' as well)
     sim.attach(&t.ap, "");
     CHECK(sim.gaDemand() > 5);
     sim.setOpen(true, true);

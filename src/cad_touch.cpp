@@ -258,7 +258,7 @@ void CadEditor::carryEnd(bool keep) {
 }
 
 bool CadEditor::canFinish() const {
-    if (termId >= 0) return pend.size() >= 2 || (ttool == TTool::Link && jetGate >= 0);
+    if (termId >= 0) return pend.size() >= 2;
     if (isAreaTool(tool)) return !rectMode && pend.size() >= 3;
     if (tool == Tool::TaxiPath || tool == Tool::Road) return pend.size() >= 2;
     return false;
@@ -391,9 +391,10 @@ void CadEditor::phoneTopBar() {
     bs.push_back({"MENU", "", 1, MENU, false});
     std::string tl;
     if (termId >= 0) {
-        static const char* tn[] = {"SELECT", "SECURED ZONE", "INTL ZONE", "WALL", "OBJECT", "JETWAY", "ROOM", "GATE > STANDS"};
+        static const char* tn[] = {"SELECT", "SECURED ZONE", "INTL ZONE", "WALL", "OBJECT", "JETWAY", "ROOM", "FLOOR AREA"};
         tl = tn[(int)ttool];
         if (ttool == TTool::Wall) tl = wallKind == WK_QUEUE ? "QUEUE LINE" : wallKind == WK_CONVEYOR ? "CONVEYOR" : "WALL";
+        if (ttool == TTool::Plan) tl = planCut ? "CUT AREA" : "ADD AREA";
         if (ttool == TTool::Item) tl = itemName(itemType);
     } else {
         tl = tool == Tool::Select ? "SELECT" : toolName(tool);
@@ -429,7 +430,7 @@ void CadEditor::phoneTopBar() {
             case REDO: if (!carrying) redo(); break;
             case FIT: zoomExtents(); gliding = false; break;
             case V3D: result = Result::View3D; break;
-            case SAVE: if (carrying) carryEnd(true); doSave(); break;
+            case SAVE: if (carrying) carryEnd(true); result = Result::Save; break;
             case KEYS:
                 kbCmd = !kbCmd;
                 mobileKeyboard(kbCmd);
@@ -476,7 +477,7 @@ void CadEditor::phoneBottomBar() {
         add("STOP", "THIS TOOL", tui::Normal, STOP, 1, false);
         if (!pend.empty()) add("BACK", "LAST POINT", tui::Normal, BACKPT, 1, false);
         if (hasRules) add("RULES", "HINTS", sheet == SH_HINTS ? tui::On : tui::Normal, RULES, 1, false);
-        bool zoneTool = inTerm && (ttool == TTool::Secured || ttool == TTool::Intl);
+        bool zoneTool = inTerm && (ttool == TTool::Secured || ttool == TTool::Intl || ttool == TTool::Plan);
         if ((!inTerm && isAreaTool(tool)) || zoneTool) add(rectMode ? "RECTANGLE" : "POLYGON", "SHAPE (CHANGE)", tui::Normal, SHAPE, 1.5f, false);
         if (!inTerm && tool == Tool::Stand) {
             add(standRow ? "A ROW" : "ONE STAND", "(CHANGE)", tui::Normal, STANDKIND, 1.3f, false);
@@ -494,7 +495,7 @@ void CadEditor::phoneBottomBar() {
             add("TURN", "90 DEG", tui::Normal, TURNITEM, 1, false);
             add("OBJECTS", "OTHER ONE", tui::Normal, OBJECTS, 1.3f, false);
         }
-        if (canFinish()) add(inTerm && ttool == TTool::Link ? "NEXT GATE" : "FINISH", "", tui::Normal, FINISH, 1.3f, true);
+        if (canFinish()) add("FINISH", "", tui::Normal, FINISH, 1.3f, true);
         add("PLACE", "AT THE CROSS", tui::Accent, PLACE, 2.0f, true);
     } else if (inTerm ? tsel.kind != 0 : sel.valid()) {
         add("DONE", "UNSELECT", tui::Normal, DESELECT, 1.1f, false);
@@ -685,7 +686,7 @@ void CadEditor::phoneToolsPage() {
         {"SERVICE ROAD", "FOR THE VEHICLES", Tool::Road, -1},
         {"VEHICLE PARK", "OR A FUEL DEPOT", Tool::VehiclePark, -1},
         {"TERMINAL", "THE BUILDING", Tool::Terminal, -1},
-        {"FREE ZONE", "ANYTHING ELSE", Tool::FreeZone, -1},
+        {"FREE ZONE", "PLAIN GROUND", Tool::FreeZone, -1},
         {"ATC TOWER", "SEES THE RUNWAYS", Tool::Tower, -1},
     };
     float T = tui::unit(), g = tui::pad();
@@ -698,6 +699,7 @@ void CadEditor::phoneToolsPage() {
         Color c = it.t == Tool::Select ? WHITE : typeColor(toolEnt(it.t));
         if (tui::button(r, it.name, on ? tui::On : tui::Normal, it.sub, on ? BLANK : c)) {
             setTool(it.t);
+            if (it.t == Tool::FreeZone) freeType = FK_PLAIN;
             if (it.row >= 0) standRow = it.row == 1;
             if (it.t == Tool::Stand && standRow) say("STAND ROW: PLACE both ends of the line the noses stand on, then the side the aircraft park on.");
             else if (it.t != Tool::Select) say("%s", toolName(it.t));
@@ -705,6 +707,8 @@ void CadEditor::phoneToolsPage() {
         }
         if (i % 2 == 1 || i == n - 1) propY += h + g;
     }
+    int k = -1;   // how passengers get here: car parks, stations
+    if (freeKindTiles(propY, tool == Tool::FreeZone ? freeType : -1, &k)) { pickFreeKind(k); sheet = SH_NONE; }
 }
 
 void CadEditor::phoneOptionsExtra() {
@@ -725,7 +729,7 @@ void CadEditor::phoneOptionsExtra() {
     if (int d = stepRow("BUTTON SIZE", TextFormat("%d %%", (int)roundf(mobileButtonScale() * 100)))) mobileSetButtonScale(mobileButtonScale() + d * 0.1f);
     if (int d = stepRow("MAP LETTERING", TextFormat("%.1f", U))) mobileSetU(U + d * 0.1f);
     propY += g * 2;
-    if (phoneSideItem(propY, "LOAD THE SAVED AIRPORT", false, WHITE)) doLoad();
+    if (phoneSideItem(propY, "LOAD A SAVED GAME", false, WHITE)) result = Result::Load;
     if (phoneSideItem(propY, "MAIN MENU", false, WHITE)) result = Result::Menu;
 }
 
@@ -961,7 +965,7 @@ void CadEditor::phoneTutorial() {
     int n = (int)s.marks.size();
     int base = s.progress ? s.progress() : 0;
     int cur = std::min(base + (int)pend.size(), n - 1);
-    if (termId >= 0 && (ttool == TTool::Jetway || ttool == TTool::Link)) cur = std::min(base + (jetGate < 0 ? 0 : 1), n - 1);
+    if (termId >= 0 && ttool == TTool::Jetway) cur = std::min(base + (jetGate < 0 ? 0 : 1), n - 1);
     bool last = tutStep + 1 >= (int)st.size();
     float bw = (w - 5 * g) / 4;
     if (n > 0 && cur >= 0) {

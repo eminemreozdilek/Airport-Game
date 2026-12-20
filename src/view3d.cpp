@@ -4,6 +4,8 @@
 // (mt() in render3d.h) and the scene shader does the lighting, reflections and shadows.
 #include "view3d.h"
 #include "aircraft3d.h"
+#include "land3d.h"
+#include "people3d.h"
 #include "render3d.h"
 #include "sim.h"
 #include "termnav.h"
@@ -55,8 +57,8 @@ static void polyOutline(const std::vector<Vec2>& pts, float w, Color col) {
 
 // Upright quad over the segment a->b, with separate heights at each end.
 static void wallQ(Vec2 a, float a0, float a1, Vec2 b, float b0, float b1, Color c) {
-    DrawTriangle3D(P(a, a0), P(b, b0), P(b, b1), c);
-    DrawTriangle3D(P(a, a0), P(b, b1), P(a, a1), c);
+    r3dTri(P(a, a0), P(b, b0), P(b, b1), c);
+    r3dTri(P(a, a0), P(b, b1), P(a, a1), c);
 }
 static void wallQ(Vec2 a, Vec2 b, float y0, float y1, Color c) { wallQ(a, y0, y1, b, y0, y1, c); }
 
@@ -65,11 +67,11 @@ static void box(Vec2 c, float rot, float len, float wid, float h0, float h1, Col
     Vec2 f = Vec2{cosf(rot), sinf(rot)} * (len * 0.5f), s = Vec2{-sinf(rot), cosf(rot)} * (wid * 0.5f);
     Vec2 k[4] = {c - f - s, c + f - s, c + f + s, c - f + s};
     for (int i = 0; i < 4; i++) wallQ(k[i], k[(i + 1) % 4], h0, h1, col);
-    DrawTriangle3D(P(k[0], h1), P(k[1], h1), P(k[2], h1), col);
-    DrawTriangle3D(P(k[0], h1), P(k[2], h1), P(k[3], h1), col);
+    r3dTri(P(k[0], h1), P(k[1], h1), P(k[2], h1), col);
+    r3dTri(P(k[0], h1), P(k[2], h1), P(k[3], h1), col);
     if (h0 > 0.3f) {
-        DrawTriangle3D(P(k[0], h0), P(k[1], h0), P(k[2], h0), col);
-        DrawTriangle3D(P(k[0], h0), P(k[2], h0), P(k[3], h0), col);
+        r3dTri(P(k[0], h0), P(k[1], h0), P(k[2], h0), col);
+        r3dTri(P(k[0], h0), P(k[2], h0), P(k[3], h0), col);
     }
 }
 
@@ -254,10 +256,8 @@ static void drawWallItem3D(const TermItem& it, float base) {
 }
 
 static void drawTerminal3D(const PolyArea& t) {
-    size_t n = t.pts.size();
-    if (n < 3) return;
+    if (t.pts.size() < 3) return;
     float H = std::max(3.0f, t.height);
-    bool ccw = polyArea(t.pts) > 0;
     const Color fascia = K(240, 242, 244, MAT_PAINT), roofC = K(188, 192, 196), soffit = K(214, 216, 218);
     std::vector<float> levels = {0};
     for (auto& f : t.floors) levels.push_back(std::min(H, levels.back() + f.height));
@@ -265,13 +265,30 @@ static void drawTerminal3D(const PolyArea& t) {
         int ns = std::max(1, (int)std::lround(H / 5.0f));
         for (int i = 1; i <= ns; i++) levels.push_back(H * i / ns);
     } else if (levels.back() < H - 0.5f) levels.push_back(H);
+    for (size_t l = 0; l + 1 < levels.size(); l++) {
+        if (levels[l + 1] <= levels[l] + 0.5f) continue;
+        const std::vector<Vec2>& op = floorPts(t, (int)l);
+        bool cw = polyArea(op) < 0;
+        for (size_t i = 0; i < op.size(); i++) {
+            Vec2 a = op[i], b = op[(i + 1) % op.size()];
+            if (dist(a, b) < 0.05f) continue;
+            Vec2 e = normalize(b - a);
+            facadeStorey(a, b, cw ? Vec2{-e.y, e.x} : Vec2{e.y, -e.x}, levels[l], levels[l + 1]);
+        }
+        // where the storey above is another shape: the roof of this one shows beside it
+        if (l + 2 < levels.size() && &floorPts(t, (int)l + 1) != &op) {
+            polyFill(op, roofC, levels[l + 1] + 0.12f);
+            for (size_t i = 0; i < op.size(); i++) wallQ(op[i], op[(i + 1) % op.size()], levels[l + 1] - 0.3f, levels[l + 1] + 0.12f, fascia);
+        }
+    }
+    const std::vector<Vec2>& top = floorPts(t, (int)t.floors.size() - 1);   // the roof lies on the top floor
+    size_t n = top.size();
+    bool ccw = polyArea(top) > 0;
     for (size_t i = 0; i < n; i++) {
-        Vec2 a = t.pts[i], b = t.pts[(i + 1) % n];
+        Vec2 a = top[i], b = top[(i + 1) % n];
         if (dist(a, b) < 0.05f) continue;
         Vec2 e = normalize(b - a);
         Vec2 out = ccw ? Vec2{e.y, -e.x} : Vec2{-e.y, e.x};
-        for (size_t l = 0; l + 1 < levels.size(); l++)
-            if (levels[l + 1] > levels[l] + 0.5f) facadeStorey(a, b, out, levels[l], levels[l + 1]);
         // roof edge: an overhanging canopy with a deep fascia
         Vec2 o = out * 1.8f;
         DrawTriangle3D(P(a, H + 0.25f), P(b, H + 0.25f), P(b + o, H + 0.25f), roofC);
@@ -282,11 +299,11 @@ static void drawTerminal3D(const PolyArea& t) {
         wallQ(a, a + o, H - 0.45f, H + 0.25f, fascia);
         wallQ(b, b + o, H - 0.45f, H + 0.25f, fascia);
     }
-    polyFill(t.pts, roofC, H + 0.25f);
+    polyFill(top, roofC, H + 0.25f);
     // rooftop plant: air handling units and skylights spread over the roof
-    std::vector<int> tr = triangulate(t.pts);
+    std::vector<int> tr = triangulate(top);
     for (size_t k = 0; k + 2 < tr.size(); k += 3) {
-        Vec2 a = t.pts[tr[k]], b = t.pts[tr[k + 1]], c = t.pts[tr[k + 2]];
+        Vec2 a = top[tr[k]], b = top[tr[k + 1]], c = top[tr[k + 2]];
         float area = fabsf(cross(b - a, c - a)) * 0.5f;
         if (area < 220) continue;
         Vec2 m = (a + b + c) / 3.0f;
@@ -308,6 +325,17 @@ static void drawTerminal3D(const PolyArea& t) {
 
 // ---------------------------------------------------------------- people and furniture
 
+static Vector3 gLookV = {0, 0, 1};  // ... and where it looks
+// A box like box(), collected with the other people of the picture (r3dFlush draws them).
+static void pbox(Vec2 c, float rot, float len, float wid, float h0, float h1, Color col) {
+    Vec2 f = Vec2{cosf(rot), sinf(rot)} * (len * 0.5f), s = Vec2{-sinf(rot), cosf(rot)} * (wid * 0.5f);
+    const Vec2 k[4] = {c - f - s, c + f - s, c + f + s, c - f + s};
+    Vector3 a[4], b[4];
+    for (int i = 0; i < 4; i++) { a[i] = P(k[i], h0); b[i] = P(k[i], h1); }
+    for (int i = 0; i < 4; i++) { int j = (i + 1) % 4; r3dTri(a[i], a[j], b[j], col); r3dTri(a[i], b[j], b[i], col); }
+    r3dTri(b[0], b[1], b[2], col);
+    r3dTri(b[0], b[2], b[3], col);
+}
 static Vector3 gCam = {0, 0, 0};   // camera position, for the level of detail of small things
 static const Sim* gSim = nullptr;  // operations are running: passengers and desk staff are the simulated ones
 static int gTermId = 0;            // the terminal being drawn
@@ -335,20 +363,26 @@ static int staffRole(ItemType t) {
 // everyday colours, business travellers in suits, airline agents in navy with a red scarf,
 // security in white shirts and caps, police, cabin crew in the airline colour, pilots with cap and
 // gold stripes, ramp workers in hi-vis vests with ear defenders, fuellers in orange with a helmet.
-static void figure(Vec2 p, float base, float rot, unsigned seed, int role, int pose, float phase, int gesture = 0) {
+static void figure(Vec2 p, float base, float rot, unsigned seed, int role, int pose, float phase, int gesture = 0, int carry = 0) {
     float dx = p.x - gCam.x, dy = base - gCam.y, dz = -p.y - gCam.z;
     float d2 = dx * dx + dy * dy + dz * dz;
     bool shadow = r3dShadowPass();
     if (d2 > 1500.0f * 1500.0f || (shadow && d2 > 220.0f * 220.0f)) return;
+    if (!shadow && d2 > 100) {   // outside the picture
+        float ahead = dx * gLookV.x + (dy + 0.9f) * gLookV.y + dz * gLookV.z;
+        if (ahead < 0 || ahead * ahead < 0.42f * d2) return;
+    }
     int lod = shadow ? 2 : d2 < 75.0f * 75.0f ? 0 : d2 < 280.0f * 280.0f ? 1 : 2;
-    static const Color shirts[] = {{200, 60, 60, 255}, {60, 110, 200, 255}, {230, 200, 80, 255}, {70, 160, 110, 255},
-                                   {240, 240, 240, 255}, {60, 60, 70, 255}, {180, 100, 190, 255}, {235, 140, 60, 255}};
-    static const Color skins[] = {{232, 190, 160, 255}, {198, 150, 115, 255}, {140, 98, 72, 255}};
+    static const Color shirts[] = {{200, 60, 60, 255}, {60, 110, 200, 255}, {222, 196, 96, 255}, {70, 150, 110, 255},
+                                   {236, 236, 236, 255}, {60, 60, 70, 255}, {160, 100, 180, 255}, {226, 136, 70, 255},
+                                   {120, 170, 215, 255}, {96, 104, 116, 255}, {206, 186, 160, 255}, {40, 84, 92, 255}, {230, 150, 170, 255}, {110, 60, 60, 255}, {150, 160, 110, 255}, {34, 52, 96, 255}};
+    static const Color trousers[] = {{50, 56, 74, 255}, {92, 82, 70, 255}, {44, 72, 116, 255}, {38, 38, 42, 255}, {150, 136, 110, 255}, {104, 108, 114, 255}};
+    static const Color skins[] = {{236, 198, 172, 255}, {224, 180, 148, 255}, {198, 150, 115, 255}, {166, 120, 88, 255}, {128, 88, 64, 255}, {96, 66, 50, 255}};
     static const Color hairs[] = {{40, 32, 28, 255}, {92, 62, 40, 255}, {204, 172, 110, 255}, {20, 20, 24, 255}, {150, 150, 150, 255}};
     seed = hashU(seed);
     if (role == R_PAX && seed % 7 == 0) role = R_BUSINESS;
-    Color skin = skins[(seed >> 4) % 3], hair = hairs[(seed >> 10) % 5];
-    Color top = shirts[seed % 8], legs = (seed >> 8) % 2 ? Color{50, 56, 74, 255} : Color{92, 82, 70, 255};
+    Color skin = skins[(seed >> 4) % 6], hair = hairs[(seed >> 10) % 5];
+    Color top = shirts[(seed >> 1) % 16], legs = trousers[(seed >> 8) % 6];
     Color accent = {0, 0, 0, 0}, hat = {0, 0, 0, 255};
     bool woman = (seed >> 13) % 2, tie = false, band = false, skirt = false, cap = false, stripes = false, muffs = false, helmet = false;
     switch (role) {
@@ -370,95 +404,118 @@ static void figure(Vec2 p, float base, float rot, unsigned seed, int role, int p
         default: break;
     }
     if (role == R_RAMP || role == R_FUEL) top = mt(top, MAT_PAINT);
+    const bool trolleyCase = role == R_CREW || role == R_PILOT || (role == R_BUSINESS && (seed >> 16) % 2) || (role == R_PAX && (seed >> 16) % 3 != 0);
+    if (!shadow && d2 < 34.0f * 34.0f) {   // close enough to see a face
+        PersonLook q;
+        q.seed = seed;
+        q.passenger = role == R_PAX;
+        q.woman = woman;
+        q.formal = role == R_BUSINESS || role == R_AGENT || role == R_PILOT || role == R_CREW;
+        q.tie = tie;
+        q.tieCol = role == R_BUSINESS ? Color{170, 30, 40, 255} : Color{24, 24, 28, 255};
+        q.skirt = skirt;
+        q.vest = band;
+        q.stripes = stripes;
+        q.muffs = muffs;
+        q.hat = helmet ? 2 : cap ? 1 : 0;
+        q.hatCol = hat;
+        q.skin = skin; q.hair = hair; q.top = top; q.legs = legs; q.scarf = accent;
+        q.suitcase = trolleyCase;
+        q.backpack = role == R_PAX && (seed >> 18) % 3 == 0;
+        q.handbag = role == R_PAX && woman && !q.backpack && (seed >> 20) % 2;
+        q.briefcase = role == R_BUSINESS && !trolleyCase;
+        drawPersonNear(p, base, rot, q, pose, phase, gesture, carry);
+        return;
+    }
     const Color silver = K(205, 210, 216, MAT_METAL), white = {240, 240, 240, 255}, dark = {24, 24, 28, 255}, gold = K(226, 186, 60, MAT_METAL);
     Vec2 f = {cosf(rot), sinf(rot)}, s = {-sinf(rot), cosf(rot)};
     if (pose == 2) {
-        box(p + f * 0.1f, rot, 0.5f, 0.4f, base + 0.45f, base + 0.6f, legs);
-        box(p - f * 0.12f, rot, 0.24f, 0.42f, base + 0.6f, base + 1.15f, top);
-        box(p - f * 0.12f, rot, 0.2f, 0.2f, base + 1.2f, base + 1.42f, skin);
+        pbox(p + f * 0.1f, rot, 0.5f, 0.4f, base + 0.45f, base + 0.6f, legs);
+        pbox(p - f * 0.12f, rot, 0.24f, 0.42f, base + 0.6f, base + 1.15f, top);
+        pbox(p - f * 0.12f, rot, 0.2f, 0.2f, base + 1.2f, base + 1.42f, skin);
         if (lod == 0) {
-            if (cap) box(p - f * 0.12f, rot, 0.23f, 0.23f, base + 1.4f, base + 1.48f, hat);
-            else box(p - f * 0.14f, rot, 0.22f, 0.22f, base + 1.37f, base + 1.46f, hair);
-            if (band) box(p - f * 0.12f, rot, 0.26f, 0.44f, base + 0.8f, base + 0.87f, silver);
+            if (cap) pbox(p - f * 0.12f, rot, 0.23f, 0.23f, base + 1.4f, base + 1.48f, hat);
+            else pbox(p - f * 0.14f, rot, 0.22f, 0.22f, base + 1.37f, base + 1.46f, hair);
+            if (band) pbox(p - f * 0.12f, rot, 0.26f, 0.44f, base + 0.8f, base + 0.87f, silver);
         }
         return;
     }
     if (lod == 2) {
-        box(p, rot, 0.24f, 0.38f, base, base + 0.86f, legs);
-        box(p, rot, 0.26f, 0.42f, base + 0.86f, base + 1.72f, top);
+        pbox(p, rot, 0.24f, 0.38f, base, base + 0.86f, legs);
+        pbox(p, rot, 0.26f, 0.42f, base + 0.86f, base + 1.72f, top);
         return;
     }
     float sw = pose == 1 ? sinf(phase) : 0.0f;
     if (lod == 1) {
-        box(p + s * 0.09f + f * (0.15f * sw), rot, 0.17f, 0.15f, base, base + 0.86f, legs);
-        box(p - s * 0.09f - f * (0.15f * sw), rot, 0.17f, 0.15f, base, base + 0.86f, legs);
-        box(p, rot, 0.24f, 0.44f, base + 0.86f, base + 1.46f, top);
-        if (band) box(p, rot, 0.26f, 0.46f, base + 1.08f, base + 1.16f, silver);
-        box(p, rot, 0.2f, 0.2f, base + 1.5f, base + 1.74f, skin);
-        if (cap || helmet) box(p, rot, 0.24f, 0.24f, base + 1.7f, base + 1.8f, hat);
-        else box(p - f * 0.02f, rot, 0.22f, 0.22f, base + 1.68f, base + 1.78f, hair);
+        pbox(p + s * 0.09f + f * (0.15f * sw), rot, 0.17f, 0.15f, base, base + 0.86f, legs);
+        pbox(p - s * 0.09f - f * (0.15f * sw), rot, 0.17f, 0.15f, base, base + 0.86f, legs);
+        pbox(p, rot, 0.24f, 0.44f, base + 0.86f, base + 1.46f, top);
+        if (band) pbox(p, rot, 0.26f, 0.46f, base + 1.08f, base + 1.16f, silver);
+        pbox(p, rot, 0.2f, 0.2f, base + 1.5f, base + 1.74f, skin);
+        if (cap || helmet) pbox(p, rot, 0.24f, 0.24f, base + 1.7f, base + 1.8f, hat);
+        else pbox(p - f * 0.02f, rot, 0.22f, 0.22f, base + 1.68f, base + 1.78f, hair);
         if (gesture == 1)
-            for (float sg : {-1.0f, 1.0f}) box(p + s * (sg * 0.45f), rot, 0.06f, 0.06f, base + 1.5f, base + 2.4f, K(255, 120, 20, MAT_EMISSIVE));
+            for (float sg : {-1.0f, 1.0f}) pbox(p + s * (sg * 0.45f), rot, 0.06f, 0.06f, base + 1.5f, base + 2.4f, K(255, 120, 20, MAT_EMISSIVE));
         return;
     }
     float b0 = base + (pose == 1 ? fabsf(cosf(phase)) * 0.03f : 0.0f);
     for (float sg : {-1.0f, 1.0f}) {   // legs and shoes
         float lift = std::max(0.0f, -sw * sg) * 0.07f;
         Vec2 lp = p + s * (0.09f * sg) + f * (0.17f * sw * sg);
-        if (skirt) box(lp, rot, 0.12f, 0.12f, base + lift, b0 + 0.5f, skin);
-        else box(lp, rot, 0.17f, 0.15f, base + lift, b0 + 0.86f, legs);
-        box(lp + f * 0.04f, rot, 0.26f, 0.13f, base + lift, base + lift + 0.08f, dark);
+        if (skirt) pbox(lp, rot, 0.12f, 0.12f, base + lift, b0 + 0.5f, skin);
+        else pbox(lp, rot, 0.17f, 0.15f, base + lift, b0 + 0.86f, legs);
+        pbox(lp + f * 0.04f, rot, 0.26f, 0.13f, base + lift, base + lift + 0.08f, dark);
     }
-    if (skirt) box(p, rot, 0.26f, 0.38f, b0 + 0.45f, b0 + 0.9f, legs);
-    box(p, rot, 0.24f, 0.42f, b0 + 0.86f, b0 + 1.46f, top);
+    if (skirt) pbox(p, rot, 0.26f, 0.38f, b0 + 0.45f, b0 + 0.9f, legs);
+    pbox(p, rot, 0.24f, 0.42f, b0 + 0.86f, b0 + 1.46f, top);
     for (float sg : {-1.0f, 1.0f}) {   // arms
         if (gesture == 1) {            // the marshaller holds the wands up and waves them in
             float wave = 0.2f * sinf(r3dTime() * 3.2f);
-            box(p + s * (sg * 0.31f), rot, 0.12f, 0.11f, b0 + 1.36f, b0 + 1.92f, top);
+            pbox(p + s * (sg * 0.31f), rot, 0.12f, 0.11f, b0 + 1.36f, b0 + 1.92f, top);
             Vec2 hp = p + s * (sg * (0.33f + wave));
-            box(hp, rot, 0.06f, 0.06f, b0 + 1.92f, b0 + 2.45f, K(255, 120, 20, MAT_EMISSIVE));
+            pbox(hp, rot, 0.06f, 0.06f, b0 + 1.92f, b0 + 2.45f, K(255, 120, 20, MAT_EMISSIVE));
             continue;
         }
         Vec2 ap = p + s * (0.27f * sg) - f * (0.15f * sw * sg);
-        box(ap, rot, 0.12f, 0.11f, b0 + 0.9f, b0 + 1.44f, top);
-        box(ap, rot, 0.1f, 0.09f, b0 + 0.82f, b0 + 0.9f, skin);
+        pbox(ap, rot, 0.12f, 0.11f, b0 + 0.9f, b0 + 1.44f, top);
+        pbox(ap, rot, 0.1f, 0.09f, b0 + 0.82f, b0 + 0.9f, skin);
         if (stripes) {
-            box(ap, rot, 0.13f, 0.12f, b0 + 0.93f, b0 + 0.99f, gold);
-            box(p + s * (sg * 0.17f), rot, 0.12f, 0.1f, b0 + 1.46f, b0 + 1.48f, gold);
+            pbox(ap, rot, 0.13f, 0.12f, b0 + 0.93f, b0 + 0.99f, gold);
+            pbox(p + s * (sg * 0.17f), rot, 0.12f, 0.1f, b0 + 1.46f, b0 + 1.48f, gold);
         }
     }
     if (tie || role == R_BUSINESS) {   // shirt front and tie
-        box(p + f * 0.122f, rot, 0.02f, 0.13f, b0 + 1.12f, b0 + 1.45f, white);
-        if (tie) box(p + f * 0.134f, rot, 0.02f, 0.05f, b0 + 1.1f, b0 + 1.44f, role == R_BUSINESS ? Color{170, 30, 40, 255} : dark);
+        pbox(p + f * 0.122f, rot, 0.02f, 0.13f, b0 + 1.12f, b0 + 1.45f, white);
+        if (tie) pbox(p + f * 0.134f, rot, 0.02f, 0.05f, b0 + 1.1f, b0 + 1.44f, role == R_BUSINESS ? Color{170, 30, 40, 255} : dark);
     }
-    if (accent.a) box(p, rot, 0.25f, 0.3f, b0 + 1.42f, b0 + 1.48f, accent);   // scarf
+    if (accent.a) pbox(p, rot, 0.25f, 0.3f, b0 + 1.42f, b0 + 1.48f, accent);   // scarf
     if (band) {                                                                 // reflective bands of the vest
-        box(p, rot, 0.26f, 0.44f, b0 + 1.06f, b0 + 1.13f, silver);
-        box(p, rot, 0.26f, 0.44f, b0 + 1.29f, b0 + 1.34f, silver);
+        pbox(p, rot, 0.26f, 0.44f, b0 + 1.06f, b0 + 1.13f, silver);
+        pbox(p, rot, 0.26f, 0.44f, b0 + 1.29f, b0 + 1.34f, silver);
     }
-    box(p, rot, 0.1f, 0.12f, b0 + 1.44f, b0 + 1.5f, skin);
-    box(p, rot, 0.2f, 0.2f, b0 + 1.5f, b0 + 1.74f, skin);
-    if (helmet) box(p, rot, 0.26f, 0.24f, b0 + 1.7f, b0 + 1.83f, hat);
+    pbox(p, rot, 0.1f, 0.12f, b0 + 1.44f, b0 + 1.5f, skin);
+    pbox(p, rot, 0.2f, 0.2f, b0 + 1.5f, b0 + 1.74f, skin);
+    if (helmet) pbox(p, rot, 0.26f, 0.24f, b0 + 1.7f, b0 + 1.83f, hat);
     else if (cap) {
-        box(p, rot, 0.23f, 0.23f, b0 + 1.72f, b0 + 1.81f, hat);
-        if (role != R_CREW) box(p + f * 0.15f, rot, 0.1f, 0.2f, b0 + 1.72f, b0 + 1.74f, dark);
-        if (role == R_POLICE) box(p, rot, 0.24f, 0.24f, b0 + 1.72f, b0 + 1.75f, white);
+        pbox(p, rot, 0.23f, 0.23f, b0 + 1.72f, b0 + 1.81f, hat);
+        if (role != R_CREW) pbox(p + f * 0.15f, rot, 0.1f, 0.2f, b0 + 1.72f, b0 + 1.74f, dark);
+        if (role == R_POLICE) pbox(p, rot, 0.24f, 0.24f, b0 + 1.72f, b0 + 1.75f, white);
     } else {
-        box(p - f * 0.02f, rot, 0.22f, 0.22f, b0 + 1.68f, b0 + 1.78f, hair);
-        if (woman) box(p - f * 0.1f, rot, 0.06f, 0.22f, b0 + 1.46f, b0 + 1.7f, hair);
+        pbox(p - f * 0.02f, rot, 0.22f, 0.22f, b0 + 1.68f, b0 + 1.78f, hair);
+        if (woman) pbox(p - f * 0.1f, rot, 0.06f, 0.22f, b0 + 1.46f, b0 + 1.7f, hair);
     }
-    if (muffs) for (float sg : {-1.0f, 1.0f}) box(p + s * (sg * 0.12f), rot, 0.1f, 0.05f, b0 + 1.56f, b0 + 1.68f, Color{200, 44, 40, 255});
+    if (muffs) for (float sg : {-1.0f, 1.0f}) pbox(p + s * (sg * 0.12f), rot, 0.1f, 0.05f, b0 + 1.56f, b0 + 1.68f, Color{200, 44, 40, 255});
     // luggage
-    bool trolley = pose == 1 && (role == R_CREW || role == R_PILOT || (role == R_BUSINESS && (seed >> 16) % 2) || (role == R_PAX && (seed >> 16) % 3 == 0));
+    bool trolley = pose == 1 && trolleyCase && !(carry & 4);
     if (trolley) {
         Vec2 bp = p - f * 0.5f + s * 0.25f;
         Color bc = role == R_CREW || role == R_PILOT ? Color{26, 28, 34, 255} : Color{(unsigned char)(50 + seed % 150), (unsigned char)(50 + (seed >> 8) % 110), (unsigned char)(60 + (seed >> 16) % 130), 255};
-        box(bp, rot, 0.24f, 0.36f, base + 0.06f, base + 0.62f, bc);
-        box(bp + f * 0.1f, rot, 0.03f, 0.03f, base + 0.62f, base + 0.95f, silver);
+        pbox(bp, rot, 0.24f, 0.36f, base + 0.06f, base + 0.62f, bc);
+        pbox(bp + f * 0.1f, rot, 0.03f, 0.03f, base + 0.62f, base + 0.95f, silver);
     } else if (role == R_PAX && (seed >> 18) % 3 == 0) {
-        box(p - f * 0.19f, rot, 0.14f, 0.3f, b0 + 1.0f, b0 + 1.42f, Color{(unsigned char)(40 + (seed >> 5) % 120), (unsigned char)(50 + (seed >> 11) % 90), (unsigned char)(60 + (seed >> 17) % 110), 255});
+        pbox(p - f * 0.19f, rot, 0.14f, 0.3f, b0 + 1.0f, b0 + 1.42f, Color{(unsigned char)(40 + (seed >> 5) % 120), (unsigned char)(50 + (seed >> 11) % 90), (unsigned char)(60 + (seed >> 17) % 110), 255});
     } else if (role == R_BUSINESS) {
-        box(p + s * 0.3f - f * (0.15f * sw), rot, 0.34f, 0.08f, b0 + 0.5f, b0 + 0.78f, Color{84, 58, 40, 255});
+        pbox(p + s * 0.3f - f * (0.15f * sw), rot, 0.34f, 0.08f, b0 + 0.5f, b0 + 0.78f, Color{84, 58, 40, 255});
     }
 }
 
@@ -857,6 +914,27 @@ static void drawItem3D(const TermItem& it, float base, float floorH, bool topEnd
                     bx(-d * 0.3f + i * 0.35f, 0, 0.3f, w * 0.7f, 0.2f, 0.26f, steel);
                     bx(-d * 0.3f + i * 0.35f - 0.12f, 0, 0.04f, w * 0.7f, 0.2f, 0.95f, steel);
                 }
+            } else if (it.type == ItemType::BagSort) {   // a loop of belt with bags going round, and the scanner they pass
+                const float t0 = gSim ? (float)fmod(gSim->now, 3600.0) : 0.0f, lu = d * 0.5f - 0.9f, lv = w * 0.5f - 0.9f;
+                for (float k : {-1.0f, 1.0f}) {
+                    bx(k * lu, 0, 1.0f, w - 0.8f, 0.5f, 0.7f, rubber);
+                    bx(0, k * lv, d - 0.8f, 1.0f, 0.5f, 0.7f, rubber);
+                    bx(k * lu, 0, 1.1f, w - 0.8f, 0.06f, 0.5f, steel);
+                    bx(0, k * lv, d - 0.8f, 1.1f, 0.06f, 0.5f, steel);
+                }
+                bx(0, -lv, 1.6f, 1.7f, 0.5f, 2.0f, K(70, 110, 170, MAT_PAINT));
+                bx(0, -lv, 1.7f, 0.9f, 0.7f, 1.4f, dark);
+                const float per = 4 * (lu + lv);
+                for (int i = 0; i < 12; i++) {
+                    unsigned h = hashU(seed + i);
+                    float q = fmodf(i * per / 12 + t0 * 0.8f, per), u, v;
+                    bool along = true;
+                    if (q < 2 * lu) { u = -lu + q; v = -lv; }
+                    else if (q < 2 * lu + 2 * lv) { u = lu; v = -lv + q - 2 * lu; along = false; }
+                    else if (q < 4 * lu + 2 * lv) { u = lu - (q - 2 * lu - 2 * lv); v = lv; }
+                    else { u = -lu; v = lv - (q - 4 * lu - 2 * lv); along = false; }
+                    bx(u, v, along ? 0.7f : 0.45f, along ? 0.45f : 0.7f, 0.7f, 0.95f, K(60 + h % 160, 60 + (h >> 8) % 120, 60 + (h >> 16) % 120));
+                }
             } else {
                 bx(d * 0.2f, w * 0.2f, 1.2f, 1.2f, 0.06f, 0.9f, K(230, 80, 80, MAT_PAINT));
                 bx(-d * 0.2f, -w * 0.2f, 1.0f, 1.0f, 0.06f, 0.6f, K(80, 150, 230, MAT_PAINT));
@@ -926,7 +1004,8 @@ static void buildRoomGeom(const PolyArea& t, int fi, const TermNav& nav, RoomGeo
     g.signs.clear();
     const NavFloor& fl = nav.floors[fi];
     std::vector<std::pair<Vec2, Vec2>> segs;
-    for (size_t i = 0; i < t.pts.size(); i++) segs.push_back({t.pts[i], t.pts[(i + 1) % t.pts.size()]});
+    const std::vector<Vec2>& op = floorPts(t, fi);
+    for (size_t i = 0; i < op.size(); i++) segs.push_back({op[i], op[(i + 1) % op.size()]});
     for (auto& w : t.floors[fi].walls)
         if (w.kind == WK_WALL)
             for (size_t i = 0; i + 1 < w.pts.size(); i++) segs.push_back({w.pts[i], w.pts[i + 1]});
@@ -937,13 +1016,8 @@ static void buildRoomGeom(const PolyArea& t, int fi, const TermNav& nav, RoomGeo
         roomRGB(r.type, cr, cg, cb);
         Color tint = K((cr + 2 * 214) / 3, (cg + 2 * 214) / 3, (cb + 2 * 210) / 3, MAT_FLOOR);
         auto inRoom = [&](int x, int y) { return fl.in(x, y) && fl.room[y * fl.w + x] == (short)ri; };
-        int x0 = 1 << 30, y0 = 1 << 30;
-        Vec2 farP = r.centre;
-        float farD = -1;
         for (int c : r.cells) {
             int x = c % fl.w, y = c / fl.w;
-            x0 = std::min(x0, x);
-            y0 = std::min(y0, y);
             Vec2 m = fl.centre(c);
             // the tint runs up to the wall, not just to the edge of the last free cell
             float dw = 9;
@@ -957,34 +1031,10 @@ static void buildRoomGeom(const PolyArea& t, int fi, const TermNav& nav, RoomGeo
             if (!inRoom(x, y + 1)) b.y += ext;
             g.tiles.push_back({a, b, tint});
         }
-        // furniture on a three metre lattice, where there is room all round
-        std::vector<size_t> mine;
-        for (int c : r.cells) {
-            int x = c % fl.w, y = c / fl.w;
-            if ((x - x0) % 3 != 1 || (y - y0) % 3 != 1) continue;
-            bool clear = true;
-            for (int dy = -1; dy <= 1 && clear; dy++)
-                for (int dx = -1; dx <= 1; dx++) if (!inRoom(x + dx, y + dy)) { clear = false; break; }
-            Vec2 m = fl.centre(c);
-            if (!clear || dist(m, r.door) < 3.0f) continue;
-            int kind = 3, role = R_STAFF;
-            switch (r.type) {
-                case TZoneType::Cafe: case TZoneType::Restaurant: case TZoneType::Lounge: case TZoneType::StaffRoom: kind = 0; break;
-                case TZoneType::Shop: case TZoneType::DutyFree: kind = 1; break;
-                case TZoneType::WC: kind = 2; break;
-                case TZoneType::Storage: kind = 4; break;
-                case TZoneType::Police: role = R_POLICE; break;
-                case TZoneType::RampOffice: role = R_RAMP; break;
-                default: break;
-            }
-            mine.push_back(g.things.size());
-            g.things.push_back({m, kind, hashU((unsigned)(r.zone * 131 + c)), role});
-            if (dist(m, r.door) > farD) { farD = dist(m, r.door); farP = m; }
-        }
-        // shops, cafes and the like get a counter with someone behind it, at the back of the room
-        bool counter = roomRent(r.type) > 0;
-        if (counter)
-            for (size_t k : mine) if (dist(g.things[k].p, farP) < 0.1f) { g.things[k].kind = 5; g.things[k].role = r.type == TZoneType::Lounge ? R_AGENT : R_STAFF; }
+        std::vector<NavThing> stuff;
+        nav.furniture((int)ri, stuff);
+        for (auto& n : stuff)
+            g.things.push_back({n.p, n.kind, n.seed, n.kind == 5 && r.type == TZoneType::Lounge ? R_AGENT : r.type == TZoneType::Police ? R_POLICE : r.type == TZoneType::RampOffice ? R_RAMP : R_STAFF});
         if (r.doors > 0) g.signs.push_back({r.door, r.doorRot, K(cr, cg, cb, MAT_EMISSIVE)});
     }
 }
@@ -1006,7 +1056,7 @@ static void drawRooms3D(const PolyArea& t, int fi, float base) {
         Vec2 p = th.p;
         unsigned h = th.seed;
         switch (th.kind) {
-            case 0: tableSetAt(p, (h % 2) * kPi * 0.25f, b, h); break;
+            case 0: tableSetAt(p, tableTurn(h), b, h); break;
             case 1:   // a shelf with goods on two levels
                 box(p, 0, 2.3f, 0.55f, b, b + 1.35f, K(210, 206, 196));
                 box(p, 0, 2.2f, 0.62f, b + 0.5f, b + 0.75f, K(90 + h % 150, 70 + (h >> 8) % 120, 60 + (h >> 16) % 130));
@@ -1051,21 +1101,33 @@ static void drawRooms3D(const PolyArea& t, int fi, float base) {
 // slab with the passenger zones tinted, low walls with their doors, conveyors, queue lanes, the
 // rooms and every object on it.
 static void drawTerminalCut(const PolyArea& t, int fi) {
-    size_t n = t.pts.size();
-    if (n < 3 || t.floors.empty()) return;
+    if (t.pts.size() < 3 || t.floors.empty()) return;
     fi = std::max(0, std::min(fi, (int)t.floors.size() - 1));
+    const std::vector<Vec2>& plan = floorPts(t, fi);
+    size_t n = plan.size();
     float base = floorBase(t, fi);
     const Floor& fl = t.floors[fi];
     const float cutH = 1.3f;
-    bool ccw = polyArea(t.pts) > 0;
+    bool ccw = polyArea(plan) > 0;
     const Color cutCol = K(236, 238, 240, MAT_PAINT), capCol = K(120, 126, 134);
+    float yl = 0;   // the storeys below stay closed, each with its own outline
+    for (int l = 0; l < fi; l++) {
+        const std::vector<Vec2>& op = floorPts(t, l);
+        bool cw = polyArea(op) < 0;
+        for (size_t i = 0; i < op.size(); i++) {
+            Vec2 a = op[i], b = op[(i + 1) % op.size()];
+            if (dist(a, b) < 0.05f) continue;
+            Vec2 e = normalize(b - a);
+            facadeStorey(a, b, cw ? Vec2{-e.y, e.x} : Vec2{e.y, -e.x}, yl, yl + t.floors[l].height);
+        }
+        yl += t.floors[l].height;
+        if (&floorPts(t, l + 1) != &op) polyFill(op, K(188, 192, 196), yl - 0.02f);   // its roof, where the next one is another shape
+    }
     for (size_t i = 0; i < n; i++) {
-        Vec2 a = t.pts[i], b = t.pts[(i + 1) % n];
+        Vec2 a = plan[i], b = plan[(i + 1) % n];
         if (dist(a, b) < 0.05f) continue;
         Vec2 e = normalize(b - a);
         Vec2 out = ccw ? Vec2{e.y, -e.x} : Vec2{-e.y, e.x};
-        float y = 0;
-        for (int l = 0; l < fi; l++) { facadeStorey(a, b, out, y, y + t.floors[l].height); y += t.floors[l].height; }
         // the cut wall has a thickness, so the section reads as a section
         Vec2 in = out * -0.35f;
         wallQ(a, b, base, base + cutH, cutCol);
@@ -1073,7 +1135,7 @@ static void drawTerminalCut(const PolyArea& t, int fi) {
         DrawTriangle3D(P(a, base + cutH), P(b, base + cutH), P(b + in, base + cutH), capCol);
         DrawTriangle3D(P(a, base + cutH), P(b + in, base + cutH), P(a + in, base + cutH), capCol);
     }
-    polyFill(t.pts, K(206, 208, 204, MAT_FLOOR), base + 0.01f);
+    polyFill(plan, K(206, 208, 204, MAT_FLOOR), base + 0.01f);
     for (auto& z : fl.zones) if (z.type == TZoneType::Secured && z.pts.size() >= 3) polyFill(z.pts, K(226, 210, 156, MAT_FLOOR), base + 0.04f);
     for (auto& z : fl.zones) if (z.type == TZoneType::Intl && z.pts.size() >= 3) polyFill(z.pts, K(204, 178, 226, MAT_FLOOR), base + 0.07f);
 
@@ -1164,68 +1226,63 @@ static void drawBaggageCart(Vec2 c, float rot, unsigned seed) {
 // Mobile stairs: the top platform sits at the aircraft door, the truck stands away from the fuselage.
 static void drawStairCar(Vec2 door, Vec2 away, float sill) { drawStairTruck3D(door, away, sill, vehStill(door)); }
 
-// Fills a vehicle parking area: the fuel depot stands on its own ground, any other park holds a
-// mix of every kind of vehicle lined up in bays.
-static void drawParkedVehicles(const PolyArea& vp) {
+// A vehicle in its bay, the way the operations park them: its front a metre inside the front of the bay.
+static void drawInBay(const ParkBay& b, int kind) {
+    Vec2 f = {cosf(b.rot), sinf(b.rot)}, front = b.pos + f * (b.depth * 0.5f - 1.0f);
+    auto at = [&](float len) { return front - f * (len * 0.5f); };
+    unsigned h = hashU((unsigned)(b.pos.x * 7.0f + b.pos.y * 13.0f));
+    if (kind == V_BUS) drawApronBus3D(at(12.5f), b.rot, 0, false, vehStill(at(12.5f)));
+    else if (kind == V_FUEL) drawFuelTruck3D(at(9.6f), b.rot, 0.4f + (float)(h % 60) * 0.01f, false, vehStill(at(9.6f)));
+    else if (kind == V_STAIRS) drawStairTruckDriving3D(at(7.2f), b.rot, vehStill(at(7.2f)));
+    else if (kind == V_TUG) drawPushbackTug3D(at(5.0f), b.rot, vehStill(at(5.0f)));
+    else {
+        Vec2 t = at(3.2f);
+        drawBaggageTractor3D(t, b.rot, vehStill(t));
+        for (int k = 0; k < 3; k++) {
+            Vec2 q = t - f * (3.6f + 3.4f * k);
+            VehState st = vehStill(q);
+            drawBaggageCart3D(q, b.rot, (st.seed >> 4) % 3 == 0 ? 0.0f : (float)((st.seed >> 8) % 100) * 0.01f, st);
+        }
+    }
+}
+
+// A vehicle park without operations (main menu): the fuel depot stands on its own ground, in any other
+// park six bays in ten hold a vehicle.
+static void drawParkedVehicles(const Airport& ap, const PolyArea& vp) {
     if (vp.pts.size() < 3) return;
     if (isDepot(vp.kind)) {   // the fuel depot
         drawFuelDepot3D(vp.pts, 0.7f, (unsigned)vp.id);
         return;
     }
-    // bays follow the longest edge of the area
-    Vec2 ax = {1, 0};
-    float best = 0;
+    const std::vector<ParkBay>& bays = parkLayout(ap, vp).bays;
+    for (size_t i = 0; i < bays.size() && i < 60; i++) {
+        unsigned h = hashU((unsigned)i * 31u + (unsigned)vp.id);
+        if (h % 10 >= 6) continue;
+        static const int longOnes[] = {V_BAGS, V_BUS, V_FUEL, V_BAGS, V_BUS}, shortOnes[] = {V_STAIRS, V_TUG};
+        if (bays[i].depth < 13) { if (bays[i].depth >= 8.5f) drawInBay(bays[i], shortOnes[(h >> 8) % 2]); else drawInBay(bays[i], V_TUG); }
+        else drawInBay(bays[i], longOnes[(h >> 8) % 5]);
+    }
+}
+
+// What is painted on the ground of a vehicle park: the bays, a kerb along the closed sides, and broken
+// lines where the vehicles drive in and out.
+static void drawParkMarks(const Airport& ap, const PolyArea& vp) {
+    const ParkLayout& l = parkLayout(ap, vp);
+    const Color line = K(214, 218, 222, MAT_PAINT), kerb = K(150, 152, 156, MAT_CONCRETE);
+    for (auto& b : l.bays) {
+        Vec2 n = {cosf(b.rot), sinf(b.rot)}, s = perp(n), f = b.pos + n * (b.depth * 0.5f), r = b.pos - n * (b.depth * 0.5f);
+        for (float sg : {-1.0f, 1.0f}) strip(r + s * (sg * kBayWidth * 0.5f), f + s * (sg * kBayWidth * 0.5f), 0.12f, line);
+        strip(r - s * (kBayWidth * 0.5f), r + s * (kBayWidth * 0.5f), 0.12f, line);
+    }
     for (size_t i = 0; i < vp.pts.size(); i++) {
-        Vec2 e = vp.pts[(i + 1) % vp.pts.size()] - vp.pts[i];
-        if (len(e) > best) { best = len(e); ax = normalize(e); }
-    }
-    Vec2 ay = perp(ax), o = polyCentroid(vp.pts);
-    const float bay = 4.2f;
-    // Long bays take a bus, a refueller, a baggage train or a stair truck with a tug behind it;
-    // an area too shallow for those gets short bays. Two rows back to back when they fit, else one.
-    struct Slot { Vec2 c; int i, j; };
-    std::vector<Slot> slots;
-    bool longBays = true;
-    for (int tryNo = 0; tryNo < 4 && slots.size() < 2; tryNo++) {
-        longBays = tryNo < 2;
-        float vl = longBays ? 14.6f : 7.6f, row = vl + 4.0f, shift = tryNo % 2 ? 0.0f : 0.5f;
-        slots.clear();
-        for (int j = -6; j <= 6; j++)
-            for (int i = -20; i <= 20; i++) {
-                Vec2 c = o + ax * (i * bay) + ay * ((j + shift) * row);
-                Vec2 h = ay * (vl * 0.5f + 0.4f), w = ax * (bay * 0.4f);
-                if (pointInPoly(c + h + w, vp.pts) && pointInPoly(c + h - w, vp.pts) && pointInPoly(c - h + w, vp.pts) && pointInPoly(c - h - w, vp.pts))
-                    slots.push_back({c, i, j});
-            }
-    }
-    if (slots.size() > 24) slots.resize(24);
-    for (auto& sl : slots) {
-        Vec2 f = sl.j < 0 ? ay * -1.0f : ay;   // every row noses out towards its own edge of the area
-        float rot = atan2f(f.y, f.x);
-        int pick = ((sl.i * 3 + sl.j * 5) % 4 + 4) % 4;
-        Vec2 c = sl.c;
-        if (!longBays) {
-            if (pick == 0) drawPushbackTug3D(c, rot, vehStill(c));
-            else if (pick == 2) drawStairTruckDriving3D(c, rot, vehStill(c));
-            else {
-                drawBaggageTractor3D(c + f * 1.9f, rot, vehStill(c + f * 1.9f));
-                VehState st = vehStill(c - f * 1.7f);
-                drawBaggageCart3D(c - f * 1.7f, rot, pick == 1 ? 0.0f : 0.6f, st);
-            }
-        } else if (pick == 0) drawApronBus3D(c, rot, 0, false, vehStill(c));
-        else if (pick == 1) drawFuelTruck3D(c + f * 1.4f, rot, 0.4f + (float)(hashU((unsigned)(sl.i * 7 + sl.j)) % 60) * 0.01f, false, vehStill(c));
-        else if (pick == 2) {
-            Vec2 t = c + f * 5.6f;
-            drawBaggageTractor3D(t, rot, vehStill(t));
-            for (int k = 0; k < 3; k++) {
-                Vec2 q = t - f * (3.6f + 3.4f * k);
-                VehState st = vehStill(q);
-                drawBaggageCart3D(q, rot, (st.seed >> 4) % 3 == 0 ? 0.0f : (float)((st.seed >> 8) % 100) * 0.01f, st);
-            }
-        } else {
-            drawStairTruckDriving3D(c + f * 3.6f, rot, vehStill(c + f * 3.6f));
-            drawPushbackTug3D(c - f * 4.2f, rot, vehStill(c - f * 4.2f));
-        }
+        Vec2 a = vp.pts[i], b = vp.pts[(i + 1) % vp.pts.size()];
+        float L = dist(a, b);
+        if (L < 0.5f) continue;
+        bool open = false;
+        for (auto& e : l.exits) if (dist(e.first, a) < 0.01f && dist(e.second, b) < 0.01f) open = true;
+        Vec2 d = (b - a) / L;
+        if (open) for (float u = 0; u < L; u += 4) strip(a + d * u, a + d * std::min(L, u + 2), 0.3f, line);
+        else box((a + b) * 0.5f, atan2f(d.y, d.x), L, 0.35f, 0, 0.28f, kerb);
     }
 }
 
@@ -1263,7 +1320,7 @@ static void drawJetway3D(const Airport& ap, const Stand& s, const AircraftInfo* 
     if (!g || !t) return;
     float hg = floorBase(*t, fi) + 0.3f;
     Vec2 gp = g->pos, out = normalize(s.pos - g->pos);
-    nearestWall(*t, g->pos, gp, out);
+    nearestWall(*t, g->pos, gp, out, fi);
     float sill = 3.4f, sg = jetSide(s, g->pos);   // the bridge docks on the side its gate is on
     Vec2 door = ac ? standDoor(s, ac, sill, sg) : s.pos + s.nose() * (s.length * 0.24f) + s.side() * (sg * (s.width * 0.05f + 1.9f));
     Vec2 rotunda, cab;
@@ -1293,7 +1350,7 @@ static void drawJetway3D(const Airport& ap, const Stand& s, const AircraftInfo* 
         const TermItem* g2 = ap.findGate(s.gate2Id, &t2, &f2);
         if (g2 && t2) {
             Vec2 gp2 = g2->pos, out2 = out;
-            nearestWall(*t2, g2->pos, gp2, out2);
+            nearestWall(*t2, g2->pos, gp2, out2, f2);
             float h2 = floorBase(*t2, f2) + 0.3f;
             float L2 = dist(gp2, rotunda);
             Vec2 d2 = L2 > 0.1f ? (rotunda - gp2) / L2 : out2;
@@ -1301,57 +1358,68 @@ static void drawJetway3D(const Airport& ap, const Stand& s, const AircraftInfo* 
         }
     }
 
-    // 2. rotunda on its column
-    DrawCylinderEx(P(rotunda, 0), P(rotunda, hr - 0.2f), 0.65f, 0.65f, 14, steel);
-    DrawCylinderEx(P(rotunda, 0), P(rotunda, 0.4f), 1.3f, 1.3f, 14, K(110, 112, 116));
-    DrawCylinderEx(P(rotunda, hr - 0.25f), P(rotunda, hr + 2.8f), 2.35f, 2.35f, 22, white);
-    DrawCylinderEx(P(rotunda, hr + 0.95f), P(rotunda, hr + 2.0f), 2.38f, 2.38f, 22, glass);
-    DrawCylinderEx(P(rotunda, hr + 2.8f), P(rotunda, hr + 3.15f), 2.55f, 2.2f, 22, roofC);
-
-    // 3. telescopic tunnel: swings about the rotunda and slides in and out
     if (dock < 0) dock = ac ? jetwayDock(s) : 0.0f;
-    dock = dock * dock * (3 - 2 * dock);
-    Vec2 dd = cab - rotunda;
-    float LD = std::max(4.0f, len(dd)), aD = atan2f(dd.y, dd.x);
-    float swing = rad(34.0f);
-    Vec2 tA = {cosf(aD + swing), sinf(aD + swing)}, tB = {cosf(aD - swing), sinf(aD - swing)};
-    float aR = dot(tA, s.nose()) > dot(tB, s.nose()) ? aD + swing : aD - swing;   // parked: swung towards the nose
-    float LR = std::max(4.5f, LD * 0.62f);
-    float ang = aR + (aD - aR) * dock, Lc = LR + (LD - LR) * dock;
-    Vec2 td = {cosf(ang), sinf(ang)};
-    Vec2 tip = rotunda + td * Lc;
-    float LA = LD * 0.58f, LB = LD * 0.56f;
-    corridor(rotunda + td * 2.0f, hr, rotunda + td * std::max(2.6f, LA), hr, 3.0f, 2.75f, white, glass, roofC, false);        // outer section
-    corridor(rotunda + td * std::max(2.1f, Lc - LB), hr + 0.1f, tip - td * 1.0f, hr + 0.1f, 2.5f, 2.5f, white2, glass, roofC, false);   // inner section
-    {   // airline-blue stripe along the outer section
-        Vec2 n = perp(td) * 1.52f;
-        for (float sg : {-1.0f, 1.0f})
-            wallQ(rotunda + td * 2.0f + n * sg, rotunda + td * std::max(2.6f, LA) + n * sg, hr + 1.3f, hr + 1.75f, accent);
-    }
+    const Vec2 rotunda1 = rotunda, cab1 = cab;
+    const float hr1 = hr, dock1 = dock * dock * (3 - 2 * dock);
+    auto tunnel = [&](Vec2 rotunda, Vec2 cab, float hr, float dock) {
+        // 2. rotunda on its column
+        DrawCylinderEx(P(rotunda, 0), P(rotunda, hr - 0.2f), 0.65f, 0.65f, 14, steel);
+        DrawCylinderEx(P(rotunda, 0), P(rotunda, 0.4f), 1.3f, 1.3f, 14, K(110, 112, 116));
+        DrawCylinderEx(P(rotunda, hr - 0.25f), P(rotunda, hr + 2.8f), 2.35f, 2.35f, 22, white);
+        DrawCylinderEx(P(rotunda, hr + 0.95f), P(rotunda, hr + 2.0f), 2.38f, 2.38f, 22, glass);
+        DrawCylinderEx(P(rotunda, hr + 2.8f), P(rotunda, hr + 3.15f), 2.55f, 2.2f, 22, roofC);
 
-    // 4. the cab keeps facing the fuselage; its canopy closes on the door when docked
-    Vec2 toAc = s.side() * -1.0f;
-    float cabRot = atan2f(toAc.y, toAc.x);
-    box(tip, cabRot, 2.0f, 3.4f, hr - 0.2f, hr + 2.75f, white);
-    box(tip + toAc * 0.2f, cabRot, 1.2f, 3.46f, hr + 0.9f, hr + 2.0f, glass);             // operator's windows
-    float reach = 0.05f + 0.45f * dock;                                                     // the bellows close on the door
-    box(tip + toAc * (1.0f + reach * 0.5f), cabRot, reach, 2.4f, hr - 0.05f, hr + 2.45f, rubber);
-    box(tip + toAc * 0.1f, cabRot, 2.4f, 3.6f, hr + 2.75f, hr + 2.95f, roofC);
-    box(tip + perp(toAc) * 1.5f, cabRot, 0.3f, 0.3f, hr + 2.95f, hr + 3.25f, K(255, 170, 30, MAT_EMISSIVE));   // warning beacon
+        // 3. telescopic tunnel: swings about the rotunda and slides in and out
+        Vec2 dd = cab - rotunda;
+        float LD = std::max(4.0f, len(dd)), aD = atan2f(dd.y, dd.x);
+        float swing = rad(34.0f);
+        Vec2 tA = {cosf(aD + swing), sinf(aD + swing)}, tB = {cosf(aD - swing), sinf(aD - swing)};
+        float aR = dot(tA, s.nose()) > dot(tB, s.nose()) ? aD + swing : aD - swing;   // parked: swung towards the nose
+        float LR = std::max(4.5f, LD * 0.62f);
+        float ang = aR + (aD - aR) * dock, Lc = LR + (LD - LR) * dock;
+        Vec2 td = {cosf(ang), sinf(ang)};
+        Vec2 tip = rotunda + td * Lc;
+        float LA = LD * 0.58f, LB = LD * 0.56f;
+        corridor(rotunda + td * 2.0f, hr, rotunda + td * std::max(2.6f, LA), hr, 3.0f, 2.75f, white, glass, roofC, false);        // outer section
+        corridor(rotunda + td * std::max(2.1f, Lc - LB), hr + 0.1f, tip - td * 1.0f, hr + 0.1f, 2.5f, 2.5f, white2, glass, roofC, false);   // inner section
+        {   // airline-blue stripe along the outer section
+            Vec2 n = perp(td) * 1.52f;
+            for (float sg : {-1.0f, 1.0f})
+                wallQ(rotunda + td * 2.0f + n * sg, rotunda + td * std::max(2.6f, LA) + n * sg, hr + 1.3f, hr + 1.75f, accent);
+        }
 
-    // 5. drive bogie under the tunnel
-    Vec2 bp = rotunda + td * (Lc * 0.78f), bn = perp(td);
-    box(bp, ang, 0.55f, 0.55f, 1.0f, hr, steel);
-    box(bp, ang + kPi * 0.5f, 3.0f, 0.5f, 0.55f, 1.0f, steel);
-    for (float sg : {-1.0f, 1.0f}) {
-        box(bp + bn * (sg * 1.35f), ang + kPi * 0.5f, 0.45f, 1.0f, 0, 1.0f, rubber);
-        box(bp + bn * (sg * 1.35f), ang + kPi * 0.5f, 0.5f, 0.5f, 0.3f, 0.7f, steel);
+        // 4. the cab keeps facing the fuselage; its canopy closes on the door when docked
+        Vec2 toAc = s.side() * -1.0f;
+        float cabRot = atan2f(toAc.y, toAc.x);
+        box(tip, cabRot, 2.0f, 3.4f, hr - 0.2f, hr + 2.75f, white);
+        box(tip + toAc * 0.2f, cabRot, 1.2f, 3.46f, hr + 0.9f, hr + 2.0f, glass);             // operator's windows
+        float reach = 0.05f + 0.45f * dock;                                                     // the bellows close on the door
+        box(tip + toAc * (1.0f + reach * 0.5f), cabRot, reach, 2.4f, hr - 0.05f, hr + 2.45f, rubber);
+        box(tip + toAc * 0.1f, cabRot, 2.4f, 3.6f, hr + 2.75f, hr + 2.95f, roofC);
+        box(tip + perp(toAc) * 1.5f, cabRot, 0.3f, 0.3f, hr + 2.95f, hr + 3.25f, K(255, 170, 30, MAT_EMISSIVE));   // warning beacon
+
+        // 5. drive bogie under the tunnel
+        Vec2 bp = rotunda + td * (Lc * 0.78f), bn = perp(td);
+        box(bp, ang, 0.55f, 0.55f, 1.0f, hr, steel);
+        box(bp, ang + kPi * 0.5f, 3.0f, 0.5f, 0.55f, 1.0f, steel);
+        for (float sg : {-1.0f, 1.0f}) {
+            box(bp + bn * (sg * 1.35f), ang + kPi * 0.5f, 0.45f, 1.0f, 0, 1.0f, rubber);
+            box(bp + bn * (sg * 1.35f), ang + kPi * 0.5f, 0.5f, 0.5f, 0.3f, 0.7f, steel);
+        }
+        // service stairs from the cab down to the apron
+        Vec2 st0 = tip + perp(toAc) * -1.9f, st1 = st0 + s.side() * (hr * 1.2f);
+        wallQ(st0 + perp(toAc) * 0.4f, hr, hr + 0.05f, st1 + perp(toAc) * 0.4f, 0.1f, 0.15f, steel);
+        DrawTriangle3D(P(st0 + perp(toAc) * 0.4f, hr), P(st1 + perp(toAc) * 0.4f, 0.1f), P(st1 - perp(toAc) * 0.4f, 0.1f), steel);
+        DrawTriangle3D(P(st0 + perp(toAc) * 0.4f, hr), P(st1 - perp(toAc) * 0.4f, 0.1f), P(st0 - perp(toAc) * 0.4f, hr), steel);
+    };
+    tunnel(rotunda1, cab1, hr1, dock1);
+    if (s.bridges == 2) {   // a double bridge: the second tunnel, to the second door ahead of the wing
+        JetGeom two = jetGeom(ap, s, ac, true);
+        const bool used = ac && aircraftDoors(ac).size() >= 3;   // (a smaller aircraft has no such door: it stays parked)
+        float h2 = used ? two.hDoor - 0.05f : hr;
+        corridor(rotunda1, hr, two.rotunda, h2, 2.9f, 2.7f, white, glass, roofC, false);
+        tunnel(two.rotunda, two.cab, h2, used ? dock1 : 0.0f);
     }
-    // service stairs from the cab down to the apron
-    Vec2 st0 = tip + perp(toAc) * -1.9f, st1 = st0 + s.side() * (hr * 1.2f);
-    wallQ(st0 + perp(toAc) * 0.4f, hr, hr + 0.05f, st1 + perp(toAc) * 0.4f, 0.1f, 0.15f, steel);
-    DrawTriangle3D(P(st0 + perp(toAc) * 0.4f, hr), P(st1 + perp(toAc) * 0.4f, 0.1f), P(st1 - perp(toAc) * 0.4f, 0.1f), steel);
-    DrawTriangle3D(P(st0 + perp(toAc) * 0.4f, hr), P(st1 - perp(toAc) * 0.4f, 0.1f), P(st0 - perp(toAc) * 0.4f, hr), steel);
 }
 
 // The ATC tower: a low base building on its outline, a concrete shaft and the glass cab on top
@@ -1385,6 +1453,30 @@ static void drawTower3D(const PolyArea& t) {
     }
 }
 
+// The underside of upper floors that reach out over the apron, with lights in it, and the columns
+// that hold them up. cutFloor: only the floors up to the one that is cut open are there.
+static void drawOverhang(const Airport& ap, const PolyArea& t, int cutFloor) {
+    const Color soffit = K(206, 209, 212), column = K(186, 188, 186, MAT_CONCRETE), light = K(255, 246, 220, MAT_EMISSIVE), yellow = K(240, 200, 30);
+    bool any = false;
+    float under = 1e9f;
+    for (int fi = 1; fi < (int)t.floors.size(); fi++) {
+        if ((cutFloor >= 0 && fi > cutFloor) || !hasOverhang(t, fi)) continue;
+        const std::vector<Vec2>& o = t.floors[fi].outline;
+        float y = floorBase(t, fi) - 0.05f;
+        std::vector<int> tr = triangulate(o);
+        for (size_t k = 0; k + 2 < tr.size(); k += 3) DrawTriangle3D(P(o[tr[k]], y), P(o[tr[k + 2]], y), P(o[tr[k + 1]], y), soffit);
+        for (size_t i = 0; i < o.size(); i++) wallQ(o[i], o[(i + 1) % o.size()], y - 0.5f, y + 0.1f, soffit);   // the edge beam
+        any = true;
+        under = std::min(under, y);
+    }
+    if (!any) return;
+    for (Vec2 c : overhangColumns(ap, t)) {
+        DrawCylinderEx(P(c, 0), P(c, under), 0.42f, 0.42f, 12, column);
+        DrawCylinderEx(P(c, 0.05f), P(c, 1.2f), 0.47f, 0.47f, 12, yellow);   // what a driver sees
+        box(c + Vec2{0, 1.6f}, 0, 1.2f, 0.3f, under - 0.12f, under - 0.04f, light);
+    }
+}
+
 // ---------------------------------------------------------------- the scene
 
 static void drawGround(const Airport& ap) {
@@ -1402,6 +1494,7 @@ static void drawGround(const Airport& ap) {
     quad({mn.x - m, mn.y - m}, {mx.x + m, mn.y - m}, {mx.x + m, mx.y + m}, {mn.x - m, mx.y + m}, grass2);
 
     for (auto& f : ap.freezones) polyFill(f.pts, freeCol);
+    drawLandGround(ap);
     for (auto& p : ap.paths) {
         for (size_t i = 0; i + 1 < p.pts.size(); i++) strip(p.pts[i], p.pts[i + 1], p.width, taxiAsphalt);
         for (size_t i = 1; i + 1 < p.pts.size(); i++) disc(p.pts[i], p.width * 0.5f, taxiAsphalt);
@@ -1418,7 +1511,8 @@ static void drawGround(const Airport& ap) {
     for (auto& a : ap.aprons) polyFill(a.pts, concrete);
     for (auto& v : ap.vparks) {
         polyFill(v.pts, K(76, 78, 84, MAT_ASPHALT));
-        polyOutline(v.pts, 0.3f, isDepot(v.kind) ? red : white);
+        if (isDepot(v.kind)) polyOutline(v.pts, 0.3f, red);
+        else drawParkMarks(ap, v);
     }
     for (auto& r : ap.roads) {
         for (size_t i = 0; i + 1 < r.pts.size(); i++) {
@@ -1540,6 +1634,7 @@ static void drawSimVehicle(const Airport& ap, const Sim& sim, const SimVehicle& 
 
 static void drawSimScene(const Airport& ap, int cutFloor, const SceneDyn& dyn) {
     const Sim& sim = *dyn.sim;
+    r3dFlush();   // (the buildings stand there before the windows of the vehicles are drawn over them)
     for (auto& v : sim.vehicles) drawSimVehicle(ap, sim, v);
     {   // the fuel depots: their tanks show how much fuel is in stock
         double cap = sim.fuelCapacity();
@@ -1584,7 +1679,7 @@ static void drawSimScene(const Airport& ap, int cutFloor, const SceneDyn& dyn) {
     }
     for (auto& sp : dyn.people) {
         if (sp.floor >= 0 && sp.floor != cutFloor) continue;
-        figure(sp.pos, sp.h, sp.rot, sp.seed, sp.role, sp.seated ? 2 : sp.walking ? 1 : 0, sp.phase, sp.gesture);
+        figure(sp.pos, sp.h, sp.rot, sp.seed, sp.role, sp.seated ? 2 : sp.walking ? 1 : 0, sp.phase, sp.gesture, sp.carry);
     }
 }
 
@@ -1603,8 +1698,10 @@ static void drawScene(const Airport& ap, int cutFloor, const FlyingAircraft* fly
     for (auto& t : ap.terminals) {
         if (cutFloor >= 0 && !t.floors.empty()) drawTerminalCut(t, cutFloor);
         else drawTerminal3D(t);
+        drawOverhang(ap, t, cutFloor);
     }
     for (auto& t : ap.towers) drawTower3D(t);
+    drawLandThings(ap, dyn.sim);
 
     // ground-level doors where the passengers of stair and walk-out stands enter the building
     if (cutFloor < 0)
@@ -1625,7 +1722,8 @@ static void drawScene(const Airport& ap, int cutFloor, const FlyingAircraft* fly
         for (size_t i = 0; i < a.pts.size(); i += stepN) {
             Vec2 p = lerp(a.pts[i], cen, 0.02f);
             bool inTerm = false;
-            for (auto& t : ap.terminals) if (insideOrOn(p, t.pts, 3.0f)) inTerm = true;
+            for (auto& t : ap.terminals)
+                for (int fi = 0; fi < std::max(1, (int)t.floors.size()); fi++) if (insideOrOn(p, floorPts(t, fi), 3.0f)) inTerm = true;
             if (inTerm) continue;
             float rot = atan2f(cen.y - p.y, cen.x - p.x);
             box(p, rot, 0.5f, 0.5f, 0, 24.0f, K(150, 154, 160, MAT_METAL));
@@ -1642,7 +1740,7 @@ static void drawScene(const Airport& ap, int cutFloor, const FlyingAircraft* fly
     }
 
     // no operations running (main menu): a still life of parked aircraft and their equipment
-    for (auto& v : ap.vparks) drawParkedVehicles(v);
+    for (auto& v : ap.vparks) drawParkedVehicles(ap, v);
     for (auto& s : ap.stands) {
         const AircraftInfo* ac = standAircraft(s);
         if (s.boarding == Boarding::Jetway) drawJetway3D(ap, s, ac);
@@ -1671,6 +1769,12 @@ static void drawScene(const Airport& ap, int cutFloor, const FlyingAircraft* fly
 
 void renderAirport3D(const Airport& ap, Camera3D cam, Vec2 focus, float focusDist, int cutFloor, const FlyingAircraft* fly, const Sim* sim) {
     gCam = cam.position;
+    {
+        Vector3 d = {cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
+        float l = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+        if (l > 0) gLookV = {d.x / l, d.y / l, d.z / l};
+    }
+    landCamera(cam);
     SceneDyn dyn;
     dyn.sim = sim;
     gSim = sim;

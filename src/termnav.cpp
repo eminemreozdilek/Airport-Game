@@ -107,7 +107,15 @@ Vec2 NavQueue::at(float s) const {
     if (pts.empty()) return {0, 0};
     if (pts.size() == 1 || s <= 0) return pts[0];
     float L = cum.back();
-    if (s >= L) return pts.back() + normalize(pts.back() - pts[pts.size() - 2]) * (s - L);
+    if (s >= L) {   // longer than the line was drawn: on along the rows behind it
+        s -= L;
+        if (over.size() < 2 || s <= 0) return pts.back();
+        if (s >= overCum.back()) return over.back();
+        size_t i = 1;
+        while (i + 1 < over.size() && overCum[i] < s) i++;
+        float seg = overCum[i] - overCum[i - 1];
+        return lerp(over[i - 1], over[i], seg > 1e-4f ? (s - overCum[i - 1]) / seg : 0.0f);
+    }
     size_t i = 1;
     while (i + 1 < pts.size() && cum[i] < s) i++;
     float seg = cum[i] - cum[i - 1];
@@ -170,6 +178,7 @@ void TermNav::build(const PolyArea& t) {
     }
     for (auto& s : services) s.exit = freeNear(s.floor, s.exit, 4);
     for (auto& q : queues) q.join = freeNear(q.floor, q.join, 4);
+    for (int fi = 0; fi < n; fi++) growQueues(fi);
     for (int fi = 0; fi < n; fi++) buildRooms(t, fi);
     buildPortals();
     stamp.resize(n); gCost.resize(n); parent.resize(n);
@@ -179,8 +188,9 @@ void TermNav::build(const PolyArea& t) {
 void TermNav::raster(const PolyArea& t, int fi) {
     NavFloor& fl = floors[fi];
     const Floor& F = t.floors[fi];
-    Vec2 mn = t.pts[0], mx = mn;
-    for (auto& p : t.pts) { mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); }
+    const std::vector<Vec2>& op = floorPts(t, fi);   // the outline of this floor
+    Vec2 mn = op[0], mx = mn;
+    for (auto& p : op) { mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); }
     fl.org = {floorf(mn.x) - 2, floorf(mn.y) - 2};
     fl.w = (int)ceilf((mx.x - fl.org.x) / kNavCell) + 2;
     fl.h = (int)ceilf((mx.y - fl.org.y) / kNavCell) + 2;
@@ -191,12 +201,12 @@ void TermNav::raster(const PolyArea& t, int fi) {
     fl.room.assign(N, -1);
     // the inside of the outline, row by row
     std::vector<float> xs;
-    size_t np = t.pts.size();
+    size_t np = op.size();
     for (int j = 0; j < fl.h; j++) {
         float yc = fl.org.y + (j + 0.5f) * kNavCell;
         xs.clear();
         for (size_t i = 0; i < np; i++) {
-            Vec2 a = t.pts[i], b = t.pts[(i + 1) % np];
+            Vec2 a = op[i], b = op[(i + 1) % np];
             if ((a.y > yc) != (b.y > yc)) xs.push_back(a.x + (yc - a.y) * (b.x - a.x) / (b.y - a.y));
         }
         std::sort(xs.begin(), xs.end());
@@ -210,11 +220,11 @@ void TermNav::raster(const PolyArea& t, int fi) {
     for (int c = 0; c < N; c++) inside[c] = fl.flag[c] == 0;
     // the outer wall, with the doors and gates that stand in it
     for (size_t i = 0; i < np; i++)
-        eachNearSeg(fl, t.pts[i], t.pts[(i + 1) % np], 0.6f, [&](int c) { fl.flag[c] |= NF_WALL; });
+        eachNearSeg(fl, op[i], op[(i + 1) % np], 0.6f, [&](int c) { fl.flag[c] |= NF_WALL; });
     for (auto& it : F.items) {
         if (!itemOnWall(it.type)) continue;
         Vec2 q, o;
-        if (!nearestWall(t, it.pos, q, o)) continue;
+        if (!nearestWall(t, it.pos, q, o, fi)) continue;
         float w, d;
         itemSize(it, w, d);
         float ow = it.type == ItemType::Entrance ? w - 2.0f : it.type == ItemType::BusGate ? w * 0.7f : 2.4f;
@@ -259,7 +269,7 @@ void TermNav::addServices(const PolyArea& t, int fi) {
         itemSize(it, w, d);
         if (itemOnWall(it.type)) {
             Vec2 q = it.pos, o = dv(it.rot);
-            nearestWall(t, it.pos, q, o);
+            nearestWall(t, it.pos, q, o, fi);
             if (it.type == ItemType::Entrance) {
                 NavDoor e;
                 e.item = it.id; e.floor = fi; e.pos = q; e.out = o;
@@ -368,6 +378,9 @@ void TermNav::addServices(const PolyArea& t, int fi) {
             s.staffRole = NS_AGENT;
             services.push_back(s);
         };
+        // it stands across the outer wall: people would have to wait outside. Nobody is served there
+        // (the editor says so: itemProblem).
+        if (!itemOnWall(it.type) && itemSticksOut(t, fi, it)) continue;
         switch (it.type) {
             case ItemType::CheckIn:
                 s.airline = it.airline;
@@ -464,6 +477,10 @@ void TermNav::buildQueues(const PolyArea& t, int fi) {
         float bd = kReach;
         for (auto& s : services)
             if (s.floor == fi && dist(s.entry, w.pts[0]) < bd) { bd = dist(s.entry, w.pts[0]); kind = s.kind; }
+        // it was drawn for another kind of desk, and one of those is still there: it stays theirs
+        if (w.svc >= 0 && kind != w.svc)
+            for (auto& s : services)
+                if (s.floor == fi && s.kind == w.svc && dist(s.entry, w.pts[0]) < kReach) { kind = w.svc; break; }
         if (kind < 0)
             issues.push_back({fi, w.pts[0], "QUEUE LINE REACHES NO DESK: ITS HEAD (THE DOT) IS NOT IN FRONT OF A DESK. DO THIS: DRAG THE HEAD WITHIN 9 M OF WHERE A DESK OR CHECKPOINT SERVES, OR SELECT IT AND CLICK SWAP HEAD AND TAIL",
                               NI_QUEUE, w.id});
@@ -507,16 +524,110 @@ void TermNav::buildQueues(const PolyArea& t, int fi) {
         }
         queues[s.queue].services.push_back((int)si);
     }
+    // a drawn line is fenced off with belts: nobody walks across it
+    for (auto& q : queues) {
+        if (q.floor != fi || q.wall < 0) continue;
+        Vec2 tail = q.pts.back(), dirT = normalize(tail - q.pts[q.pts.size() - 2]);
+        for (size_t i = 0; i + 1 < q.pts.size(); i++) eachNearSeg(fl, q.pts[i], q.pts[i + 1], 0.7f, [&](int c) { fl.flag[c] |= NF_LANE; });
+        eachNearSeg(fl, tail, tail + dirT * 0.9f, 1.3f, [&](int c) { fl.flag[c] &= ~NF_LANE; });
+    }
     for (auto& q : queues) {
         if (q.floor != fi) continue;
+        if (q.wall < 0) {   // an automatic line ends before the first wall, desk or drawn line it would run into
+            Vec2 head = q.pts[0], d = normalize(q.pts[1] - q.pts[0]);
+            float run = 0, want = dist(q.pts[0], q.pts[1]);
+            for (float u = 0.5f; u <= want + 0.01f; u += 0.5f) {
+                int c = fl.cellAt(head + d * u);
+                bool ok = c >= 0 && !(fl.flag[c] & (NF_WALL | NF_LANE)) && (u < 1.6f || (fl.walk(c) && !(fl.flag[c] & NF_DOOR)));
+                if (!ok) break;
+                run = u;
+            }
+            q.pts[1] = head + d * std::max(0.6f, run);
+        }
         q.cum.assign(q.pts.size(), 0);
         for (size_t i = 1; i < q.pts.size(); i++) q.cum[i] = q.cum[i - 1] + dist(q.pts[i - 1], q.pts[i]);
         Vec2 tail = q.pts.back(), dirT = normalize(tail - q.pts[q.pts.size() - 2]);
         q.join = tail + dirT * 0.9f;
-        if (q.wall < 0) continue;
-        // a drawn line is fenced off with belts: nobody walks across it
-        for (size_t i = 0; i + 1 < q.pts.size(); i++) eachNearSeg(fl, q.pts[i], q.pts[i + 1], 0.7f, [&](int c) { fl.flag[c] |= NF_LANE; });
-        eachNearSeg(fl, tail, q.join, 1.3f, [&](int c) { fl.flag[c] &= ~NF_LANE; });
+    }
+}
+
+// People who find no room in a line as it was drawn stand behind it: straight on as far as the floor
+// goes, then in rows back and forth beside that. Every line gets its way worked out here, row by row
+// in turn, so that the lines of neighbouring lanes do not run into one another.
+void TermNav::growQueues(int fi) {
+    NavFloor& fl = floors[fi];
+    const float kStep = 0.5f, kRow = 1.3f, kMax = 220.0f;   // a row every 1.3 m; 220 m = 275 people
+    int N = fl.w * fl.h;
+    std::vector<int> used(N, -1);        // the line (and its row) that has the cell: queue * 1000 + row
+    std::vector<char> keep(N, 0);        // what is kept free by the rows that come back: desks, doors, gates, stairs
+    auto keepFree = [&](Vec2 p, float r) { eachNearSeg(fl, p, p, r, [&](int c) { keep[c] = 1; }); };
+    for (auto& s : services) if (s.floor == fi) { keepFree(s.stand, 2.5f); keepFree(s.exit, 2.0f); }
+    for (auto& g : gates) if (g.floor == fi) keepFree(g.inside, 3.0f);
+    for (auto& d : doors) if (d.floor == fi) keepFree(d.inside, 3.0f);
+    for (auto& L : links) { if (L.floorA == fi) keepFree(L.a, 2.0f); if (L.floorB == fi) keepFree(L.b, 2.0f); }
+    struct Grow { int q, reg, row = 0; Vec2 p, d; float side = 0, len = 0; bool done = false, shortRow = false; };
+    std::vector<Grow> gs;
+    for (size_t qi = 0; qi < queues.size(); qi++) {
+        NavQueue& q = queues[qi];
+        if (q.floor != fi || q.pts.size() < 2) continue;
+        for (size_t i = 0; i + 1 < q.pts.size(); i++)
+            eachNearSeg(fl, q.pts[i], q.pts[i + 1], 0.5f, [&](int c) { if (used[c] < 0) used[c] = (int)qi * 1000; });
+        Grow g;
+        g.q = (int)qi;
+        g.reg = regionAt(fi, q.join);
+        g.p = q.pts.back();
+        g.d = normalize(q.pts.back() - q.pts[q.pts.size() - 2]);
+        q.over = {g.p};
+        if (g.reg < 0) g.done = true;
+        else if (regionAt(fi, g.p) != g.reg) {   // (the tail itself stands in something: on from where they join)
+            q.over.push_back(q.join);
+            g.len = dist(g.p, q.join);
+            g.p = q.join;
+        }
+        gs.push_back(g);
+    }
+    auto clear = [&](const Grow& g, Vec2 p, bool back) {
+        int c = fl.cellAt(p);
+        if (c < 0 || fl.region[c] < 0 || fl.regBase + fl.region[c] != g.reg || (fl.flag[c] & NF_DOOR)) return false;
+        if (back && keep[c]) return false;
+        if (used[c] < 0) return true;
+        return used[c] / 1000 == g.q && used[c] % 1000 >= g.row - 1;   // its own last row, at the turn
+    };
+    auto take = [&](const Grow& g, Vec2 p) { int c = fl.cellAt(p); if (c >= 0 && used[c] < 0) used[c] = g.q * 1000 + std::min(999, g.row); };
+    for (bool any = true; any;) {
+        any = false;
+        for (auto& g : gs) {
+            if (g.done) continue;
+            any = true;
+            NavQueue& q = queues[g.q];
+            // one row
+            Vec2 from = g.p;
+            float run = 0;
+            while (g.len + run < kMax && clear(g, from + g.d * (run + kStep), g.row > 0)) { run += kStep; take(g, from + g.d * run); }
+            if (run > 0) { g.p = from + g.d * run; q.over.push_back(g.p); g.len += run; }
+            bool isShort = run < 2.0f;
+            if (g.len >= kMax || (isShort && g.shortRow)) { g.done = true; continue; }
+            g.shortRow = isShort;
+            // ... and the turn into the next one, to the side with more room (then always the same side)
+            Vec2 sd = perp(g.d);
+            auto roomTo = [&](float sg) { float u = 0; while (u < 12 && clear(g, g.p + sd * (sg * (u + kStep)), true)) u += kStep; return u; };
+            // (the direction turns round with every row, so the same side of the hall is the other sign)
+            float sg = g.side;
+            if (sg == 0) { float l = roomTo(1), r = roomTo(-1); sg = l >= r ? 1.0f : -1.0f; }
+            g.row++;
+            if (roomTo(sg) + 0.01f < kRow) { g.done = true; continue; }
+            g.p = g.p + sd * (sg * kRow);
+            take(g, g.p);
+            q.over.push_back(g.p);
+            g.len += kRow;
+            g.d = g.d * -1.0f;
+            g.side = -sg;
+        }
+    }
+    for (auto& g : gs) {
+        NavQueue& q = queues[g.q];
+        q.overCum.assign(q.over.size(), 0);
+        for (size_t i = 1; i < q.over.size(); i++) q.overCum[i] = q.overCum[i - 1] + dist(q.over[i - 1], q.over[i]);
     }
 }
 
@@ -543,6 +654,42 @@ void TermNav::label(int fi) {
             }
         }
     }
+}
+
+void TermNav::furniture(int ri, std::vector<NavThing>& out) const {
+    out.clear();
+    if (ri < 0 || ri >= (int)rooms.size()) return;
+    const NavRoom& r = rooms[ri];
+    if (!r.closed || r.cells.empty()) return;
+    const NavFloor& fl = floors[r.floor];
+    auto inRoom = [&](int x, int y) { return fl.in(x, y) && fl.room[y * fl.w + x] == (short)ri; };
+    int x0 = 1 << 30, y0 = 1 << 30;
+    for (int c : r.cells) { x0 = std::min(x0, c % fl.w); y0 = std::min(y0, c / fl.w); }
+    float farD = -1;
+    size_t far = 0;
+    for (int c : r.cells) {
+        int x = c % fl.w, y = c / fl.w;
+        if ((x - x0) % 3 != 1 || (y - y0) % 3 != 1) continue;
+        bool clear = true;
+        for (int dy = -1; dy <= 1 && clear; dy++)
+            for (int dx = -1; dx <= 1; dx++) if (!inRoom(x + dx, y + dy)) { clear = false; break; }
+        Vec2 m = fl.centre(c);
+        if (!clear || dist(m, r.door) < 3.0f) continue;
+        int kind = 3;
+        switch (r.type) {
+            case TZoneType::Cafe: case TZoneType::Restaurant: case TZoneType::Lounge: case TZoneType::StaffRoom: kind = 0; break;
+            case TZoneType::Shop: case TZoneType::DutyFree: kind = 1; break;
+            case TZoneType::WC: kind = 2; break;
+            case TZoneType::Storage: kind = 4; break;
+            default: break;
+        }
+        unsigned h = (unsigned)(r.zone * 131 + c);
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+        if (dist(m, r.door) > farD) { farD = dist(m, r.door); far = out.size(); }
+        out.push_back({m, kind, h});
+    }
+    // shops, cafes and the like get a counter with someone behind it, at the back of the room
+    if (roomRent(r.type) > 0 && !out.empty()) out[far].kind = 5;
 }
 
 void TermNav::buildRooms(const PolyArea& t, int fi) {
@@ -1239,8 +1386,9 @@ unsigned termHash(const PolyArea& t) {
     for (auto& p : t.pts) { h = mix(h, p.x); h = mix(h, p.y); }
     for (auto& f : t.floors) {
         h = mix(h, f.height);
+        for (auto& p : f.outline) { h = mix(h, p.x); h = mix(h, p.y); }
         for (auto& z : f.zones) { h = mix(h, (float)z.type); for (auto& p : z.pts) { h = mix(h, p.x); h = mix(h, p.y); } }
-        for (auto& w : f.walls) { h = mix(h, (float)w.kind + 7); for (auto& p : w.pts) { h = mix(h, p.x); h = mix(h, p.y); } }
+        for (auto& w : f.walls) { h = mix(h, (float)w.kind + 7 + 20 * (float)(w.svc + 1)); for (auto& p : w.pts) { h = mix(h, p.x); h = mix(h, p.y); } }
         for (auto& it : f.items) {
             h = mix(h, (float)it.type); h = mix(h, it.pos.x); h = mix(h, it.pos.y); h = mix(h, it.rot);
             h = mix(h, (float)(it.staff * 16 + it.airline + it.use * 64));
@@ -1262,4 +1410,14 @@ TermNav& navFor(const PolyArea& t, bool peek) {
     cache.push_back({t.id, h, std::unique_ptr<TermNav>(new TermNav())});
     cache.back().nav->build(t);
     return *cache.back().nav;
+}
+
+void bindQueueLines(PolyArea& t) {
+    bool any = false;
+    for (auto& f : t.floors) for (auto& w : f.walls) if (w.kind == WK_QUEUE) any = true;
+    if (!any) return;
+    for (auto& q : navFor(t).queues) {
+        if (q.wall < 0 || q.floor < 0 || q.floor >= (int)t.floors.size()) continue;
+        for (auto& w : t.floors[q.floor].walls) if (w.id == q.wall) w.svc = q.kind;
+    }
 }

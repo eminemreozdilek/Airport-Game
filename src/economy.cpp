@@ -5,6 +5,7 @@
 //   the aircraft they take, the equipment in the terminal by the piece. The prices are kept
 //   low enough against the fees that an extension pays for itself in days of operations, not years.
 #include "economy.h"
+#include "landside.h"
 #include <cmath>
 #include <cstdio>
 
@@ -84,7 +85,7 @@ double interiorPrice(const PolyArea& t) {
 
 const char* costCatName(int c) {
     static const char* const n[CC_COUNT] = {"RUNWAYS", "TAXIWAYS AND TAXI PATHS", "APRONS", "STANDS", "PASSENGER BRIDGES", "TERMINAL BUILDINGS",
-                                            "TERMINAL INTERIOR", "SERVICE ROADS", "VEHICLE PARKS", "FUEL DEPOTS", "ATC TOWERS"};
+                                            "TERMINAL INTERIOR", "SERVICE ROADS", "VEHICLE PARKS", "FUEL DEPOTS", "ATC TOWERS", "CAR PARKS AND STATIONS"};
     return c >= 0 && c < CC_COUNT ? n[c] : "?";
 }
 
@@ -99,7 +100,8 @@ double standPrice(const Stand& s) {
 double bridgePrice(const Stand& s) {
     if (s.boarding != Boarding::Jetway || s.use == 1) return 0;
     double one = 420000 * (0.6 + 0.4 * codeFactor(s.code));
-    return one + (s.gate2Id >= 0 ? one * 0.6 : 0);   // a second gate on another floor: a second level of bridge
+    // a second gate on another floor: a second level of bridge; a double bridge: a second tunnel and cab
+    return one + (s.gate2Id >= 0 ? one * 0.6 : 0) + (s.bridges == 2 ? one * 0.7 : 0);
 }
 
 double itemPrice(const TermItem& it) {
@@ -142,7 +144,24 @@ double itemPrice(const TermItem& it) {
     }
 }
 
-double terminalShellPrice(const PolyArea& t) { return polyM2(t.pts) * kShellM2 * (double)std::max<size_t>(1, t.floors.size()); }
+double landsidePrice(const PolyArea& p) {
+    const double m2 = polyM2(p.pts);
+    switch (p.kind) {
+        case FK_CARPARK: return m2 * 45;                                  // asphalt, lamps, barriers, pay machines
+        case FK_GARAGE: return m2 * (60 + 210.0 * garageLevels(p));
+        case FK_BUS: return m2 * 60 + 70000.0 * landLayout(p).bays.size();  // a shelter and a display for every stop
+        case FK_METRO: return 6500000 + m2 * 400;                         // the tunnel station below
+        case FK_TRAIN: return 5500000 + m2 * 320 + 2500000.0 * landLayout(p).tracks.size();
+        case FK_TAXI: return m2 * 70;
+        default: return 0;
+    }
+}
+
+double terminalShellPrice(const PolyArea& t) {
+    double m2 = polyM2(t.pts);   // every floor by its own size
+    for (size_t fi = 1; fi < t.floors.size(); fi++) m2 += floorArea(t, (int)fi);
+    return m2 * kShellM2;
+}
 
 BuildCost airportCost(const Airport& ap) {
     BuildCost c;
@@ -157,6 +176,7 @@ BuildCost airportCost(const Airport& ap) {
         if (isDepot(v.kind)) c.v[CC_DEPOT] += polyM2(v.pts) * kParkM2 + depotTanks(v.pts) * kDepotTank;
         else c.v[CC_VPARKS] += polyM2(v.pts) * kParkM2;
     }
+    for (auto& p : ap.freezones) c.v[CC_LANDSIDE] += landsidePrice(p);
     for (auto& t : ap.towers) c.v[CC_TOWER] += kTowerBase + kTowerM * t.height;
     return c;
 }
@@ -173,6 +193,7 @@ double entityPrice(const Airport& ap, EntType t, int id) {
         case EntType::VehiclePark:
             if (const PolyArea* p = ap.findPoly(t, id)) return polyM2(p->pts) * kParkM2 + (isDepot(p->kind) ? depotTanks(p->pts) * kDepotTank : 0.0);
             break;
+        case EntType::FreeZone: if (const PolyArea* p = ap.findPoly(t, id)) return landsidePrice(*p); break;
         case EntType::Tower: if (const PolyArea* p = ap.findPoly(t, id)) return kTowerBase + kTowerM * p->height; break;
         default: break;
     }

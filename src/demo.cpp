@@ -179,12 +179,14 @@ void DemoPlayer::runOps(CadEditor& cad, View3D& v3, Sim& sim, Airport& ap, bool 
                 for (auto& s : ap.stands) if (s.use == 0) stands++;
                 if (v3.standsInUse() >= stands) { next(); continue; }
                 if (++signRounds > 30) { fail("could not fill every stand with contracts"); next(); continue; }
-                int pick = -1;
+                int pick = -1;   // one whose card is on the screen now
                 for (size_t i = 0; i < sim.offers.size() && pick < 0; i++) {
                     if (sim.offers[i].active) continue;
                     int conf = 0;
-                    if (sim.offerProblem((int)i, &conf).empty() && conf == 0) pick = (int)i;
+                    if (sim.offerProblem((int)i, &conf).empty() && conf == 0 && uiFind(TextFormat("OFFER %d", (int)i), nullptr)) pick = (int)i;
                 }
+                if (pick < 0 && ++waitFrames < 20) { signRounds--; return; }   // (the cards are sorted anew after every signature)
+                waitFrames = 0;
                 if (pick < 0) { fail("no contract left that fills the last stands"); next(); continue; }
                 char lab[32];
                 snprintf(lab, sizeof lab, "OFFER %d", pick);
@@ -291,10 +293,33 @@ void DemoPlayer::beforeFrame(int state, CadEditor& cad, View3D& v3, Sim& sim, Ai
             break;
         }
         case 4:   // the end
-            if (phaseFrames == 1 && mode == Test) check(v3, sim, ap);
+            if (phaseFrames == 1 && mode == Test) {
+                check(v3, sim, ap);
+                // then over the real screens: save, open the list, load - and the airport is as it was
+                sim.paused = true;
+                savedNow = sim.now;
+                savedHandled = sim.handled;
+                ops = {{OP_MOVE_UI, 0, "SAVE GAME"}, {OP_PRESS, 0, ""}, {OP_WAIT, 12, ""}, {OP_MOVE_UI, 0, "LOAD GAME"}, {OP_PRESS, 0, ""}, {OP_WAIT, 12, ""},
+                       {OP_MOVE_UI, 0, "LOAD Full airport"}, {OP_PRESS, 0, ""}, {OP_WAIT, 40, ""}};
+                opi = 0;
+                opFrames = 0;
+                stepTitle = "SAVE AND LOAD";
+                phase = 5;
+                phaseFrames = 0;
+                break;
+            }
             if (phaseFrames > (mode == Test ? 1 : 90)) done = true;
             stepTitle = failed ? "SOMETHING WENT WRONG" : "A FULL AIRPORT";
             break;
+        case 5: {   // (the scripted test only)
+            runOps(cad, v3, sim, ap, true);
+            if (opi < ops.size() && phaseFrames < 900) break;
+            bool ok = state == 2 && !sim.paused && sim.handled == savedHandled && fabs(sim.now - savedNow) < 120 && ap.stands.size() == 8 && sim.opened;
+            report += std::string(ok ? "  ok    " : "  FAIL  ") + "saved and loaded over the menus: " + sim.clockText() + ", " + std::to_string(sim.handled) + " flights handled, " + std::to_string(sim.flights.size()) + " flights\n";
+            if (!ok) failed = true;
+            done = true;
+            break;
+        }
     }
     inject();
 }

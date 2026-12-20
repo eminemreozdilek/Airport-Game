@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "economy.h"
+#include "gfx.h"
 #include "mobile.h"
 #include "touchui.h"
 #include "ui.h"
@@ -43,13 +44,14 @@ MenuAction MainMenu::frame(bool canResume, bool canLoad) {
     if (mobileOn()) {   // phones and tablets: big buttons, two columns
         struct MItem { const char* label; const char* sub; MenuAction act; bool enabled; };
         MItem items[] = {
-            {"RESUME DESIGN", "BACK TO YOUR AIRPORT", MenuAction::Resume, canResume},
+            canResume ? MItem{"RESUME DESIGN", "BACK TO YOUR AIRPORT", MenuAction::Resume, true}
+                      : MItem{"CONTINUE", last.file.empty() ? "NO SAVED GAME YET" : last.title.c_str(), MenuAction::Continue, !last.file.empty()},
             {"TUTORIAL", "A SMALL AIRPORT, STEP BY STEP", MenuAction::Tutorial, true},
             {"TUTORIAL 2", "A FULL AIRPORT, THEN FLIGHTS", MenuAction::Tutorial2, true},
             {"NEW AIRPORT", "AN EMPTY DESIGN MAP", MenuAction::New, true},
-            {"LOAD AIRPORT", "THE SAVED ONE", MenuAction::Load, canLoad},
+            {"LOAD A GAME", "EVERY SAVED ONE", MenuAction::Load, canLoad},
             {"DEMO AIRPORT", "A READY-MADE LAYOUT", MenuAction::Demo, true},
-            {"EXIT", "CLOSE THE GAME", MenuAction::Quit, true},
+            canResume ? MItem{"SAVE THE GAME", "UNDER A NAME", MenuAction::Save, true} : MItem{"EXIT", "CLOSE THE GAME", MenuAction::Quit, true},
         };
         float T = tui::unit(), g = tui::pad();
         float cw = std::min(W * 0.31f, T * 4.6f), ch = T * 1.0f;
@@ -82,82 +84,75 @@ MenuAction MainMenu::frame(bool canResume, bool canLoad) {
         return act;
     }
 
-    // ---- overlay
-    // ---- overlay: the same DOS-CAD chrome as the design map (blue panels, text rows, inverse highlight)
-    DrawRectangleRec({0, 0, W, 16.0f * U}, cDosBlue);
-    txt("AERODROME", 6.0f * U, 3.0f * U, cDosYel);
-    const char* ver = "v0.5  design prototype";
-    txt(ver, W - txtW(ver) - 8.0f * U, 3.0f * U, cDosCyan);
-    DrawRectangleRec({0, H - 16.0f * U, W, 16.0f * U}, cDosBlue);
-    txt("Up/Down = select    Enter = open    mouse = click", 6.0f * U, H - 13.0f * U, WHITE);
-
-    float pw = 400.0f * U, ph = 304.0f * U;   // wide enough for the longest item at heading size
-    float px = 40.0f * U + mobileLeft(), py = fmaxf(30.0f * U, H * 0.5f - ph * 0.5f);
-    DrawRectangleRec({px + 6.0f * U, py + 6.0f * U, pw, ph}, Fade(BLACK, 0.6f));  // drop shadow
-    DrawRectangleRec({px, py, pw, ph}, cDosBlue);
-    DrawRectangleLinesEx({px + 3.0f * U, py + 3.0f * U, pw - 6.0f * U, ph - 6.0f * U}, (float)U, cDosCyan);
-    DrawRectangleLinesEx({px + 6.0f * U, py + 6.0f * U, pw - 12.0f * U, ph - 12.0f * U}, (float)U, cDosCyan);
-
-    float x = px + 22.0f * U, y = py + 20.0f * U;
-    txt("AERODROME", x, y, cDosYel, 4);
-    y += 44.0f * U;
-    txt("AIRPORT DESIGN & MANAGEMENT", x, y, cDosCyan);
-    y += 14.0f * U;
-    txt("* * * *", x, y, WHITE);
-    y += 20.0f * U;
-
-    struct Item { const char* label; const char* hint; MenuAction act; bool enabled; };
+    // ---- the panel at the left
+    gfx::begin(GetMousePosition());
+    const float pw = 396.0f * U, px = 34.0f * U;
+    struct Item { const char* label; const char* note; const char* hint; gfx::Ico icon; MenuAction act; bool enabled; };
     std::vector<Item> items;
-    if (pickBudget) {   // NEW AIRPORT: how much money it starts with (MenuAction::None + index = a budget, Load = back)
-        for (int i = 0; i < BUDGET_COUNT; i++) items.push_back({budgetName(i), budgetHint(i), MenuAction::New, true});
-        items.push_back({"BACK", "back to the menu", MenuAction::Quit, true});
+    using gfx::Ico;
+    if (pickBudget) {   // NEW AIRPORT: how much money it starts with
+        static const Ico ic[BUDGET_COUNT] = {Ico::Coins, Ico::Cash, Ico::Bank, Ico::Star};
+        for (int i = 0; i < BUDGET_COUNT; i++) items.push_back({budgetName(i), budgetName(i), budgetHint(i), ic[i], MenuAction::New, true});
+        items.push_back({"Back", "BACK", "back to the menu", Ico::Left, MenuAction::Quit, true});
     } else items = {
-        {"RESUME DESIGN", "back to the airport you are working on", MenuAction::Resume, canResume},
-        {"TUTORIAL", "build a small airport step by step - start here", MenuAction::Tutorial, true},
-        {"TUTORIAL 2: FULL AIRPORT", "2 runways, 4 jetway stands, 3 floors, 4 remote stands - then fill it with flights", MenuAction::Tutorial2, true},
-        {"NEW AIRPORT", "start from an empty design map", MenuAction::New, true},
-        {"LOAD AIRPORT", "open the saved airport", MenuAction::Load, canLoad},
-        {"DEMO AIRPORT", "explore a ready-made layout", MenuAction::Demo, true},
-        {"EXIT", "quit to desktop", MenuAction::Quit, true},
+        {"Resume", "RESUME DESIGN", "back to your airport", Ico::Play, MenuAction::Resume, canResume},
+        {"Continue", "CONTINUE", "the newest saved game", Ico::Play, MenuAction::Continue, !canResume && !last.file.empty()},
+        {"Save the game", "SAVE GAME", "under a name of its own", Ico::Save, MenuAction::Save, canResume},
+        {"Load a game", "LOAD AIRPORT", "every saved airport, with a picture", Ico::Folder, MenuAction::Load, canLoad},
+        {"New airport", "NEW AIRPORT", "an empty field and a budget", Ico::Plus, MenuAction::New, true},
+        {"Tutorial", "TUTORIAL", "a small airport, step by step: start here", Ico::Book, MenuAction::Tutorial, true},
+        {"Tutorial 2: a full airport", "TUTORIAL 2: FULL AIRPORT", "two runways, jetways, three floors, then flights", Ico::Trophy, MenuAction::Tutorial2, true},
+        {"Demo airport", "DEMO AIRPORT", "a ready-made one to look around", Ico::Cube, MenuAction::Demo, true},
+        {"Exit", "EXIT", "to the desktop", Ico::Cross, MenuAction::Quit, true},
     };
-    int n = (int)items.size();
-    if (hot < 0 || hot >= n || !items[hot].enabled) {
-        hot = 0;
-        while (hot < n && !items[hot].enabled) hot++;
-    }
-    auto step = [&](int d) {
-        for (int k = 0; k < n; k++) {
-            hot = (hot + d + n) % n;
-            if (items[hot].enabled) break;
-        }
-    };
-    if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) step(1);
-    if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) step(-1);
+    items.erase(std::remove_if(items.begin(), items.end(), [](const Item& i) { return !i.enabled; }), items.end());
+    const int n = (int)items.size();
+    const bool card = !pickBudget && !canResume && !last.file.empty();   // the newest game with its picture
+    const float bh = 44.0f * U, cardH = card ? 118.0f * U : 0.0f;
+    const float ph = 108.0f * U + cardH + (card ? n - 1 : n) * (bh + 4 * U) + 14 * U;
+    float py = std::max(20.0f * U, (H - ph) * 0.5f);
+    gfx::box({px + 5 * U, py + 7 * U, pw, ph}, 16, {0, 0, 0, 100});
+    gfx::box({px, py, pw, ph}, 16, {14, 21, 37, 236});
+    gfx::icon(Ico::Tower, px + 22 * U, py + 22 * U, 46, gfx::kBlue);
+    gfx::text("AERODROME", px + 82 * U, py + 24 * U, 30, gfx::kText);
+    gfx::text("Design it. Run it. Fly from it.", px + 84 * U, py + 60 * U, 13, gfx::kDim);
 
+    if (hot_ < 0 || hot_ >= n) hot_ = 0;
+    if (IsKeyPressed(KEY_DOWN)) hot_ = (hot_ + 1) % n;
+    if (IsKeyPressed(KEY_UP)) hot_ = (hot_ + n - 1) % n;
     MenuAction act = MenuAction::None;
-    Vector2 m = GetMousePosition();
     Vector2 md = GetMouseDelta();
-    float bw = pw - 44.0f * U, bh = 24.0f * U;
-    const char* hint = "";
+    float y = py + 98 * U;
     for (int i = 0; i < n; i++) {
-        Rectangle r = {x, y, bw, bh};
         const Item& it = items[i];
-        uiNote(it.label, r);
-        bool over = it.enabled && CheckCollisionPointRec(m, r);
-        if (over && (md.x != 0 || md.y != 0)) hot = i;
-        bool sel = hot == i && it.enabled;
-        Color c = !it.enabled ? Color{90, 90, 200, 255} : WHITE;
-        if (sel) { DrawRectangleRec(r, cDosCyan); c = BLACK; hint = it.hint; }
-        txt(it.label, x + 8.0f * U, y + 2.0f * U, c, 2);
-        if (over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { act = it.act; hot = i; }
-        y += bh + 2.0f * U;
+        bool big = it.act == MenuAction::Continue;
+        Rectangle r = {px + 14 * U, y, pw - 28 * U, big ? cardH - 6 * U : bh};
+        bool over = gfx::hot(r);
+        uiNote(it.note, r);
+        if (over && (md.x != 0 || md.y != 0)) hot_ = i;
+        bool sel = hot_ == i;
+        gfx::box(r, 10, sel ? Color{38, 70, 122, 255} : big ? gfx::kCard : Color{0, 0, 0, 0});
+        if (big) {
+            Rectangle pic = {r.x + 7 * U, r.y + 7 * U, 168 * U, r.height - 14 * U};
+            gfx::filePicture(last.file + TextFormat("%.0f", last.savedAt), last.picW, last.picH, last.pic, pic);
+            float x = pic.x + pic.width + 13 * U, w = r.x + r.width - 8 * U - x;
+            gfx::text("Continue", x, r.y + 13 * U, 17, gfx::kText);
+            gfx::text(gfx::cut(last.title, w, 12.5f), x, r.y + 38 * U, 12.5f, gfx::kDim);
+            if (!last.clock.empty()) gfx::chip(x, r.y + 60 * U, Ico::Clock, gfx::title(last.clock.substr(0, last.clock.size() - 3)), gfx::kBlue, 12);
+            gfx::chip(x, r.y + 80 * U, Ico::Coins, last.sandbox ? "Sandbox" : gfx::cash(last.money), last.money < 0 ? gfx::kRed : gfx::kYellow, 12);
+        } else {
+            gfx::icon(it.icon, r.x + 13 * U, r.y + 11 * U, 22, sel ? gfx::kText : gfx::kBlue);
+            gfx::text(pickBudget ? gfx::title(it.label) : it.label, r.x + 48 * U, r.y + 7 * U, 16, gfx::kText);
+            gfx::text(gfx::cut(gfx::say(it.hint), r.width - 58 * U, 11.5f), r.x + 48 * U, r.y + 27 * U, 11.5f, sel ? Color{200, 214, 238, 255} : gfx::kFaint);
+        }
+        if (over && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) { act = it.act; hot_ = i; }
+        y += r.height + 4 * U;
     }
-    if ((IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || IsKeyPressed(KEY_SPACE)) && hot < n && items[hot].enabled)
-        act = items[hot].act;
+    if ((IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) && act == MenuAction::None) act = items[hot_].act;
     if (pickBudget) {
-        if (IsKeyPressed(KEY_ESCAPE) || act == MenuAction::Quit) { pickBudget = false; hot = 3; act = MenuAction::None; }
-        else if (act == MenuAction::New) { budget = hot; pickBudget = false; hot = 3; }
-    } else if (act == MenuAction::New) { pickBudget = true; hot = BUDGET_STANDARD; act = MenuAction::None; }
-    txt(hint, W - txtW(hint) - 8.0f * U, H - 13.0f * U, cDosYel);
+        if (IsKeyPressed(KEY_ESCAPE) || act == MenuAction::Quit) { pickBudget = false; hot_ = 0; act = MenuAction::None; }
+        else if (act == MenuAction::New) { budget = hot_; pickBudget = false; hot_ = 0; }
+    } else if (act == MenuAction::New) { pickBudget = true; hot_ = BUDGET_STANDARD; act = MenuAction::None; }
+    gfx::end();
     return act;
 }

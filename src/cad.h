@@ -1,6 +1,7 @@
 // cad.h - the 2D design map: an old-school CAD style editor for the airport layout.
 #pragma once
 #include "airport.h"
+#include "landside.h"
 #include "raylib.h"
 #include "touchui.h"
 #include "tutorial.h"
@@ -18,10 +19,11 @@ struct Sel {
 // Result of snapping a cursor position.
 // Tools of the terminal-interior mode.
 // Room = give a wall-enclosed space a use, Link = say which stands a gate serves.
-enum class TTool { Select, Secured, Intl, Wall, Item, Jetway, Room, Link };
+// Plan = join an area to the floor's own outline, or cut one out of it (upper floors).
+enum class TTool { Select, Secured, Intl, Wall, Item, Jetway, Room, Plan };
 
 struct TSel {
-    int kind = 0;  // 0 none, 1 zone, 2 wall, 3 item
+    int kind = 0;  // 0 none, 1 zone, 2 wall, 3 item, 4 the outline of the floor
     int id = -1;
 };
 
@@ -49,15 +51,16 @@ class Sim;
 class CadEditor {
 public:
     friend class DemoPlayer;
-    enum class Result { Stay, Menu, View3D };
+    enum class Result { Stay, Menu, View3D, Operations, Finance, Staff, Save, Load };
 
-    void open(Airport* airport, const std::string& savePath);
+    void open(Airport* airport);
     // The operations: the cash the editor shows, and what may be built with it (nullptr = no money).
-    void setSim(const Sim* s) { sim = s; }
+    void setSim(Sim* s) { sim = s; navSim = s; }
+    void say1(const std::string& s);         // a line for the command area
+    void joinStands();                       // LINKSTANDS: a taxi path for every stand that has none
     Result frame();  // update + draw, call between BeginDrawing/EndDrawing
 
     bool dirty = false;
-    bool reloaded = false;   // LOAD put another airport in: its operations start from nothing (main.cpp clears it)
 
     // Starts a click-by-click tutorial: 1 builds a small airport (cad_tutorial.cpp), 2 a full one
     // with two runways, a three-floor terminal and remote stands (cad_tutorial2.cpp).
@@ -74,7 +77,8 @@ public:
 private:
     Airport* ap = nullptr;
     const Sim* sim = nullptr;
-    std::string savePath;
+    Sim* navSim = nullptr;                   // (the bar at the top: the cash, open and closed)
+    Rectangle linkBtn{};                     // JOIN THE STANDS, in the design guide
 
     // view
     Vec2 cam{0, 0};
@@ -100,9 +104,14 @@ private:
     float itemRot = 0;
     TSel tsel;
     int jetGate = -1;
+    bool planCut = false;    // TTool::Plan: cut the area out instead of adding it
+    bool dragRefused = false;   // this drag led somewhere it cannot go, and that was said
     float snapStep = 5;
     float rwyWidth = 45, pathWidth = 23, roadWidth = 8;
     int vparkKind = VP_GSE;  // kind given to the next vehicle park
+    int freeType = FK_PLAIN;   // what the next free zone is: plain ground, a car park, a station ... (landside.h)
+    void pickFreeKind(int kind);               // the tool for it, and what it does
+    bool freeKindTiles(float& y, int active, int* picked);   // their pictures in the side panel; true = one was clicked
     int wallKind = 0;        // terminal mode: 0 = wall, 1 = conveyor belt, 2 = queue line
     TZoneType roomType = TZoneType::Office;  // use given by the ROOM tool
     bool guideOn = true;     // step-by-step design guide panel (F2)
@@ -277,8 +286,6 @@ private:
     void createArea(std::vector<Vec2> pts);
     void createStand(Vec2 centre, float rot);
     void finishPath(const Anchor& endAnchor);
-    void doSave();
-    void doLoad();
     std::string promptText() const;
 
     // drawing
@@ -326,6 +333,10 @@ private:
     void termApplyDrag(Vec2 w);
     void termCreateZone(std::vector<Vec2> pts);
     void termFinishWall();
+    void termCreatePlan(std::vector<Vec2> pts);  // joins the area to the floor's outline / cuts it out
+    void termResetPlan();                        // the floor gets the ground floor's outline again
+    bool refuseUnder(const std::string& what, const std::string& floor);   // says that it cannot lie under that floor (floor "" = it does not)
+    void pavePaths(int pathId);                  // PAVE: taxiways under a taxi path (-1: under all) where it runs over grass
     void termLinkStand(int gateId, int standId);  // gate of this floor <-> stand: bridge, walk or bus
     void termMoveLinkEnds(const TermItem& before, const TermItem& now);   // the other ends of a stair follow it
     void linkFloors();                           // LINKFLOORS: every stair / escalator / lift gets its missing other end
@@ -365,6 +376,7 @@ public:
         dbgMouse = true;
         dbgMouseAt = mouse;
     }
+    void debugFinish() { onEnter(); }              // Enter: what is being drawn is finished
     void debugRulesSheet() { sheet = SH_HINTS; }   // phones: the RULES sheet open
     // tests: a typed command, and what it said
     std::string debugCommand(const std::string& c) { execCommand(c); return log.empty() ? std::string() : log.back(); }

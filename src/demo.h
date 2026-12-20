@@ -27,6 +27,8 @@ public:
     void beforeFrame(int state, CadEditor& cad, View3D& v3, Sim& sim, Airport& ap);
     // After the frame is drawn: pointer, captions, and the frame into the video.
     void afterFrame(int state);
+    double savedNow = 0;
+    int savedHandled = 0;
     bool finished() const { return done; }
     int exitCode() const { return failed ? 1 : 0; }
     std::string report;

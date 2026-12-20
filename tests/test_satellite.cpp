@@ -15,8 +15,8 @@ struct Sat {
     Tut2 k;
     int sat = -1, satGate = -1, connMain = -1, connSat = -1;
 };
-// Tutorial 2's airport with a satellite north of the remote apron: its ground gate takes the remote
-// stands (apron buses), a seating area each side, the connector in the middle. The main terminal's
+// Tutorial 2's airport with a satellite north of the remote apron: its ground gate is one more for the
+// flights on the remote stands (apron buses), a seating area each side, the connector in the middle. The main terminal's
 // connector stands in its secured ground floor, west end.
 Sat satellite() {
     Sat s;
@@ -30,7 +30,6 @@ Sat satellite() {
     item(ap, s.sat, 0, ItemType::SeatBlock, {525, 338}, 0);
     s.connSat = item(ap, s.sat, 0, ItemType::Connector, {500, 352}, 270);
     s.connMain = item(ap, s.k.term, 0, ItemType::Connector, {-140, 316}, 90);
-    for (int sid : s.k.remoteStands) link(ap, s.sat, 0, s.satGate, sid);
     return s;
 }
 int termIndex(const Airport& ap, int id) {
@@ -47,8 +46,7 @@ TEST(satellite_has_no_door_problem_and_its_stands_board_there) {
     for (auto& is : sn.issues) CHECK_MSG(is.kind != NI_NODOOR, is.text);   // a satellite needs no entrance
     int linked = 0;
     for (int sid : s.k.remoteStands) {
-        const TermItem* g = s.k.ap.gateOfStand(*s.k.ap.findStand(sid));
-        if (g && g->id == s.satGate) linked++;
+        for (auto& g : s.k.ap.groundGates(*s.k.ap.findStand(sid))) if (g.gate->id == s.satGate) linked++;
     }
     CHECK_EQ(linked, (int)s.k.remoteStands.size());
     // without its connector the satellite is a terminal without an entrance again

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 namespace {
 
@@ -22,23 +23,6 @@ float hash01(unsigned x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
     return (x & 0xffffff) / 16777216.0f;
 }
-
-// The airlines. The first eight are those of the first version (their contracts keep their names
-// in the save files); the others came with the bigger market. livery = the paint scheme.
-const Airline kAirlines[kAirlineCount] = {
-    {"BLUEWING", "BW", 0, CR_FULL}, {"REDLINE AIR", "RL", 1, CR_FULL}, {"ORANGE JET", "OJ", 2, CR_LOWCOST}, {"EMERALD", "EM", 3, CR_REGIONAL},
-    {"VIOLET AIR", "VA", 4, CR_LONGHAUL}, {"NORDSTAR", "NS", 5, CR_REGIONAL}, {"TEALSKY", "TS", 6, CR_FULL}, {"SUNWAYS", "SW", 7, CR_LEISURE},
-    {"CRESTLINE", "CR", 8, CR_FULL}, {"HALCYON AIR", "HA", 9, CR_FULL}, {"NORTHGATE", "NG", 10, CR_FULL}, {"AZURA", "AZ", 11, CR_FULL},
-    {"KESTREL AIRWAYS", "KE", 12, CR_FULL}, {"PALADIN AIR", "PD", 13, CR_FULL}, {"SOLANDER", "SO", 14, CR_FULL}, {"VANTAGE AIR", "VG", 15, CR_FULL},
-    {"ZIPJET", "ZJ", 16, CR_LOWCOST}, {"PENNYWING", "PW", 17, CR_LOWCOST}, {"SKYHOP", "SH", 18, CR_LOWCOST}, {"THRIFTAIR", "TA", 19, CR_LOWCOST},
-    {"FLYMINT", "FM", 20, CR_LOWCOST}, {"QUICKFARE", "QK", 21, CR_LOWCOST}, {"COINJET", "CJ", 22, CR_LOWCOST}, {"HOPSCOTCH AIR", "HS", 23, CR_LOWCOST},
-    {"ISLANDER LINK", "IL", 24, CR_REGIONAL}, {"VALLEY AIR", "VL", 25, CR_REGIONAL}, {"COASTAL CONNECT", "CC", 26, CR_REGIONAL}, {"HIGHLAND HOP", "HH", 27, CR_REGIONAL},
-    {"RIVERLINE", "RV", 28, CR_REGIONAL}, {"PINECREST AIR", "PC", 29, CR_REGIONAL}, {"FJORD AIR", "FJ", 30, CR_REGIONAL}, {"PRAIRIE WINGS", "PR", 31, CR_REGIONAL},
-    {"GLOBAL HORIZON", "GH", 32, CR_LONGHAUL}, {"EQUATOR AIRWAYS", "EQ", 33, CR_LONGHAUL}, {"CONTINENTA", "CT", 34, CR_LONGHAUL}, {"PACIFIC CROWN", "PK", 35, CR_LONGHAUL},
-    {"SILK ROUTE AIR", "SR", 36, CR_LONGHAUL}, {"POLARIS INTERNATIONAL", "PI", 37, CR_LONGHAUL}, {"ATLAS ORIENT", "AO", 38, CR_LONGHAUL}, {"SOUTHWIND INTL", "SI", 39, CR_LONGHAUL},
-    {"SUNCHASER", "SC", 40, CR_LEISURE}, {"HOLIDAYJET", "HJ", 41, CR_LEISURE}, {"CORAL AIR", "CA", 42, CR_LEISURE}, {"PALM BREEZE", "PB", 43, CR_LEISURE},
-    {"RIVIERA AIR", "RA", 44, CR_LEISURE}, {"TROPICANA AIR", "TR", 45, CR_LEISURE}, {"SNOWLINE CHARTER", "SN", 46, CR_LEISURE}, {"MEDITERRA", "MD", 47, CR_LEISURE},
-};
 
 // Destinations. The first twelve of each list are those of the first version.
 const char* const kNear[] = {"NORTHBAY", "PORT ALDER", "EASTHAVEN", "LAKEVIEW", "SILVERTON", "WESTMOOR", "HARBOUR CITY", "REDCLIFF",
@@ -59,14 +43,23 @@ const float kLoad = 0.86f;   // the share of the seats that is usually sold
 
 }  // namespace
 
+const std::vector<const char*>& destinationNames() {
+    static std::vector<const char*> all;
+    if (all.empty()) {
+        all.insert(all.end(), kNear, kNear + kNearN);
+        all.insert(all.end(), kMid, kMid + kMidN);
+        all.insert(all.end(), kFar, kFar + kFarN);
+    }
+    return all;
+}
+
 float taxiWidthNeed(char code) {
     switch (code) {
         case 'A': return 7.5f;
         case 'B': return 10.5f;
         case 'C': return 15.0f;
         case 'D': return 18.0f;
-        case 'E': return 23.0f;
-        default: return 25.0f;
+        default: return 23.0f;   // E and F: the same main gear width (ICAO), so one path takes both
     }
 }
 
@@ -81,13 +74,6 @@ float runwayWidthNeed(char code) {
 
 // ---------------------------------------------------------------- the offers
 
-const Airline& Sim::airline(int i) { return kAirlines[((i % kAirlineCount) + kAirlineCount) % kAirlineCount]; }
-
-const char* carrierName(int kind) {
-    static const char* const n[CR_KINDS] = {"FULL SERVICE", "LOW-COST", "REGIONAL", "LONG-HAUL", "LEISURE"};
-    return kind >= 0 && kind < CR_KINDS ? n[kind] : "?";
-}
-
 // Every type in service is offered first by the airline whose business it suits best (and the
 // popular ones by a second one): these are the offers of the first version, with the same names.
 // Then the other airlines of the kinds that fly such a type add their own routes with it - each its
@@ -96,13 +82,13 @@ void Sim::buildMarket() {
     std::vector<Offer> old = std::move(offers);
     offers.clear();
     // extra = a route of the bigger market (its own key, destinations from the whole lists)
-    auto add = [&](const AircraftInfo* ac, int airline, unsigned h, bool extra) {
-        int carrier = kAirlines[airline].kind;
+    auto add = [&](const AircraftInfo* ac, int al, unsigned h, bool extra) {
+        int carrier = airline(al).kind;
         bool wide = ac->kind == 'w', prop = ac->kind == 'p', sst = ac->kind == 's';
         bool rj = ac->kind == 'n' && ac->seats <= 130;
         bool narrow = ac->kind == 'n' && !rj;
         Offer o;
-        o.airline = airline;
+        o.airline = al;
         o.type = ac->id;
         // the cabin
         switch (carrier) {
@@ -158,7 +144,7 @@ void Sim::buildMarket() {
         static const float tariff[CR_KINDS] = {1.45f, 1.10f, 1.25f, 1.60f, 1.20f};
         o.maxTariff = tariff[carrier] + 0.35f * hash01(h ^ 0x5bd1e995u);
         static const char* const cab[] = {"D", "S", "2", "3"};
-        o.key = std::string(kAirlines[airline].code) + "-" + ac->id + "-" + cab[std::max(0, std::min(3, o.cabin))];
+        o.key = std::string(airline(al).code) + "-" + ac->id + "-" + cab[std::max(0, std::min(3, o.cabin))];
         if (extra) {
             std::string base = o.key;
             for (int n = 2; offerKeys_.count(o.key); n++) o.key = base + "-" + std::to_string(n);
@@ -190,7 +176,7 @@ void Sim::buildMarket() {
         // the popular types are flown by a second airline of another kind, with another cabin
         if (ac->base[0] || rj || ac->kind == 'p' || ac->kind == 's' || (h >> 7) % 5 >= 2) continue;
         int second;
-        if (ac->kind == 'n') second = kAirlines[first].kind == CR_FULL ? 2 : airbus ? 0 : boeing ? 1 : 6;
+        if (ac->kind == 'n') second = airline(first).kind == CR_FULL ? 2 : airbus ? 0 : boeing ? 1 : 6;
         else second = first == 4 ? 7 : 4;
         add(ac, second, h * 2654435761u + 977u, false);
     }
@@ -211,18 +197,69 @@ void Sim::buildMarket() {
         unsigned ht = hashStr(ac->id);
         for (int al = 0; al < kAirlineCount; al++) {
             unsigned h = ht * 2246822519u + (unsigned)al * 3266489917u + 374761393u;
-            if (hash01(h) >= take[kAirlines[al].kind] * variant) continue;
+            if (hash01(h) >= take[airline(al).kind] * variant) continue;
             int routes = 1 + ((h >> 9) % 3 == 0 ? 1 : 0);
             for (int r = 0; r < routes; r++) add(ac, al, h * 668265263u + (unsigned)r * 2654435761u + 12345u, true);
         }
     }
     std::stable_sort(offers.begin(), offers.end(), [](const Offer& a, const Offer& b) { return a.airline < b.airline; });
+    // Night stops: an airline that flies a type here by day may also leave one of them on a stand for
+    // the night - it comes in the evening, sleeps here and takes the first flight out. Then the routes
+    // an airline only flies from its hub: two or three busy ones and two aircraft based here for the
+    // night. (They come after the others, so that those keep their places in the list.)
+    {
+        size_t n0 = offers.size();
+        std::vector<std::vector<size_t>> own(kAirlineCount);
+        for (size_t i = 0; i < n0; i++) own[offers[i].airline].push_back(i);
+        auto push = [&](Offer o, const char* tag) {
+            std::string base = o.key + tag;
+            o.key = base;
+            for (int n = 2; offerKeys_.count(o.key); n++) o.key = base + std::to_string(n);
+            offerKeys_.insert(o.key);
+            o.active = false;
+            o.shift = 0;
+            offers.push_back(o);
+        };
+        auto night = [&](Offer o, unsigned h) {
+            int in = 1235 + (int)(h % 130), out = 340 + (int)((h >> 9) % 110);   // 20:35 to 22:45, 5:40 to 7:30
+            o.night = true;
+            o.perDay = 1;
+            o.firstMin = o.lastMin = in;
+            o.stayMin = round5((float)(out + 1440 - in));
+            return o;
+        };
+        for (int al = 0; al < kAirlineCount; al++) {
+            for (size_t i : own[al]) {
+                unsigned h = hashStr(offers[i].key.c_str());
+                if (hash01(h ^ 0x9e3779b9u) < 0.16f && aircraftById(offers[i].type)->kind != 's') push(night(offers[i], h * 2654435761u), "-N");
+            }
+            if (own[al].empty()) continue;
+            // its hub: types spread over what it flies, by size
+            unsigned ha = hashStr(airline(al).code) * 668265263u + 977u;
+            for (int k = 0; k < 5; k++) {
+                const Offer& b = offers[own[al][(ha / 7u + (unsigned)k * (unsigned)std::max<size_t>(1, own[al].size() / 5)) % own[al].size()]];
+                Offer o = k < 3 ? b : night(b, ha + (unsigned)k * 7919u);
+                if (k < 3) o.perDay = std::min(8, b.perDay + 2);
+                o.hubOnly = true;
+                o.maxTariff += 0.25f;
+                push(o, k < 3 ? "-H" : "-HN");
+            }
+        }
+    }
     // flight numbers: every airline counts its own offers
     int seq[kAirlineCount] = {};
-    for (auto& o : offers) o.num = 100 + 10 * seq[o.airline]++;
+    for (auto& o : offers) {
+        o.num = 100 + 10 * seq[o.airline]++;
+        // two in five are on the table on the first day; those of the first version always were
+        o.base = o.perDay;
+        o.open = !liveMarket || o.hubOnly || (o.airline < 8 && o.key.find('-', 8) == std::string::npos) || hash01(hashStr(o.key.c_str()) ^ 0x51ed270bu) < 0.42f;
+        o.open0 = o.open;
+    }
+    std::map<std::string, size_t> was;   // (thousands of them)
+    for (size_t i = 0; i < old.size(); i++) was[old[i].key] = i;
     for (auto& o : offers)
-        for (auto& p : old)
-            if (p.key == o.key) { o.active = p.active; o.shift = p.shift; }
+        if (auto it = was.find(o.key); it != was.end())
+            if (const Offer& p = old[it->second]; p.key == o.key) { o.active = p.active; o.shift = p.shift; o.visits = p.visits; o.open = p.open; o.perDay = p.perDay; o.trend = p.trend; o.changed = p.changed; o.ask = p.ask; o.askUntil = p.askUntil; }
     offerCache_.clear();
     planVer_++;
 }
@@ -258,12 +295,13 @@ void Sim::flightNumbers(Flight& f) const {
     if (!f.ac) return;
     unsigned h = (unsigned)f.id * 2654435761u + hashStr(f.call.c_str());
     bool depot = !depots_.empty();
+    const float sold = (float)demand();   // (happy passengers come back, and bring others)
     if (f.offer >= 0) {
         const Offer& o = offers[f.offer];
         int seats = cabinSeats(f.ac, o.cabin).total();
         f.cabin = o.cabin;
-        f.paxIn = std::max(1, (int)std::lround(seats * (0.72f + 0.26f * hash01(h + 1u))));
-        f.paxOut = std::max(1, (int)std::lround(seats * (0.72f + 0.26f * hash01(h + 2u))));
+        f.paxIn = std::max(1, (int)std::lround(seats * std::min(1.0f, sold * (0.72f + 0.26f * hash01(h + 1u)))));
+        f.paxOut = std::max(1, (int)std::lround(seats * std::min(1.0f, sold * (0.72f + 0.26f * hash01(h + 2u)))));
         f.fuelKg = depot ? fuelUplift(f.ac, (float)o.distKm) : 0.0f;
         f.rwyNeed = runwayNeed(f.ac, (float)o.distKm);
     } else {
@@ -335,6 +373,20 @@ std::string Sim::typeProblem(const AircraftInfo* ac, float distKm, int intl) con
     return "";
 }
 
+std::string Sim::offerBar(int i) const {
+    const Offer& o = offers[i];
+    if (o.hubOnly && hub[o.airline] != HUB_SIGNED && !o.active) return TextFormat("ONLY FROM A HUB: %s FLIES THIS WHEN YOUR AIRPORT IS ITS HUB", airline(o.airline).name);
+    std::string p = typeProblem(aircraftById(o.type), (float)o.distKm, o.intl ? 1 : 0);
+    if (!p.empty() || o.active) return p;
+    if (!o.open) return TextFormat("%s DOES NOT OFFER THIS AT THE MOMENT", airline(o.airline).name);
+    if (relations[o.airline].v < kRelRefuse)
+        return TextFormat("%s SIGNS NOTHING NEW HERE: THE RELATION IS DOWN TO %d %% (IT COMES BACK SLOWLY, OR WITH FLIGHTS ON TIME)", airline(o.airline).name, (int)relations[o.airline].v);
+    if (tariff > maxTariffOf(o) + 1e-4f)
+        return TextFormat("YOUR FEES ARE TOO HIGH FOR %s: IT PAYS UP TO %d %% OF THE LIST PRICES, YOU ASK %d %% (FINANCE: FEES)", airline(o.airline).name,
+                          (int)std::lround(maxTariffOf(o) * 100), (int)std::lround(tariff * 100));
+    return "";
+}
+
 // Can the offer be signed? First what its aircraft type needs of the airport (stand, taxi paths,
 // runway, fuel), then whether its flights find a stand: the signed contracts are planned for a whole
 // day once (each flight on the best free stand that fits, in the order of the slots), and the
@@ -350,11 +402,7 @@ std::string Sim::offerProblem(int i, int* conflicts, int* downgrades) const {
         c.ver = planVer_;
         c.conflicts = c.downgrades = 0;
         const Offer& o = offers[i];
-        const AircraftInfo* ac = aircraftById(o.type);
-        c.prob = typeProblem(ac, (float)o.distKm, o.intl ? 1 : 0);
-        if (c.prob.empty() && !o.active && tariff > o.maxTariff + 1e-4f)
-            c.prob = TextFormat("YOUR FEES ARE TOO HIGH FOR %s: IT PAYS UP TO %d %% OF THE LIST PRICES, YOU ASK %d %% (CFO: FEES)", airline(o.airline).name,
-                                (int)std::lround(o.maxTariff * 100), (int)std::lround(tariff * 100));
+        c.prob = offerBar(i);
         if (c.prob.empty()) {
             basePlan();
             if (o.active) {
@@ -421,7 +469,10 @@ int Sim::bestFreeStand(int offer, double a, double d, const std::vector<std::vec
     int best = -1;
     float bs = 1e18f;
     auto clash = [&](const std::vector<std::pair<double, double>>& v) {
-        for (auto& u : v) if (a - before < u.second + after && u.first - before < d + after) return true;
+        // every day is the same: who stays over midnight is in the way of the next morning's flights
+        for (auto& u : v)
+            for (double day : {-86400.0, 0.0, 86400.0})
+                if (a - before < u.second + day + after && u.first + day - before < d + after) return true;
         return false;
     };
     for (size_t si = 0; si < ap->stands.size(); si++) {
@@ -436,10 +487,11 @@ int Sim::bestFreeStand(int offer, double a, double d, const std::vector<std::vec
 }
 
 // An offer that is not signed: its flights fitted into the gaps the signed contracts leave.
-void Sim::fitOffer(int i, int* fail, int* down) const {
+void Sim::fitOffer(int i, int* fail, int* down, int shift) const {
     *fail = *down = 0;
     std::vector<std::vector<std::pair<double, double>>> mine(ap->stands.size());
-    const Offer& o = offers[i];
+    Offer o = offers[i];
+    if (shift != kOwnShift) o.shift = shift;
     for (int k = 0; k < o.perDay; k++) {
         double a = offerSlotMinute(o, i, k) * 60, d = a + o.stayMin * 60.0;
         int cls = -1;
@@ -452,7 +504,11 @@ void Sim::fitOffer(int i, int* fail, int* down) const {
 
 void Sim::setOffer(int i, bool on) {
     if (i < 0 || i >= (int)offers.size() || offers[i].active == on) return;
+    if (!on && offers[i].visits > 0) relate(offers[i].airline, offers[i].hubOnly ? -5 : -8, std::string("YOU ENDED ITS CONTRACT: ") + offers[i].type + " TO " + offers[i].dest);
     offers[i].active = on;
+    offers[i].visits = 0;
+    offers[i].ask = 0;
+    offers[i].open = true;
     starterDone = true;
     planVer_++;
     if (ap && opened) planFlights(now + 420);
@@ -495,11 +551,9 @@ std::vector<std::string> Sim::openChecklist(std::vector<int>* state) const {
     else if (!linked) line(2, "NO STAND HAS A TAXI PATH TO A RUNWAY - JOIN THE STAND ENTRANCES TO THE TAXI PATHS");
     else line(linked < stands ? 1 : 0, TextFormat("STANDS: %d OF %d HAVE A TAXI PATH TO A RUNWAY", linked, stands));
     int act = 0, perDay = 0, can = 0;
-    for (size_t i = 0; i < offers.size(); i++) {
-        if (offers[i].active) { act++; perDay += offers[i].perDay; }
-        else if (offerProblem((int)i).empty()) can++;
-    }
-    if (!act) line(can ? 1 : 2, can ? TextFormat("NO CONTRACT SIGNED YET: %d AIRLINE OFFERS FIT THIS AIRPORT (COO, KEY O)", can) : "NO AIRLINE OFFER FITS THIS AIRPORT YET (COO, KEY O, SAYS WHY)");
+    for (auto& o : offers) if (o.active) { act++; perDay += o.perDay; }
+    for (size_t i = 0; i < offers.size() && !act; i++) if (offerProblem((int)i).empty()) can++;
+    if (!act) line(can ? 1 : 2, can ? TextFormat("NO CONTRACT SIGNED YET: %d AIRLINE OFFERS FIT THIS AIRPORT (OPERATIONS, CONTRACTS)", can) : "NO AIRLINE OFFER FITS THIS AIRPORT YET (OPERATIONS, CONTRACTS SAYS WHY)");
     else line(0, TextFormat("CONTRACTS: %d SIGNED, %d FLIGHTS A DAY", act, perDay));
     if (bays_.empty()) line(1, "NO VEHICLE PARK: EVERY STAND KEEPS ITS OWN EQUIPMENT (DRAW A VEHICLE PARK TO RUN A FLEET)");
     else {

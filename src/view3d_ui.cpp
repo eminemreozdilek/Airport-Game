@@ -4,6 +4,7 @@
 // are in view3d_office.cpp. All in the DOS-CAD chrome of the design map.
 #include "view3d.h"
 #include "view3d_ui.h"
+#include "gfx.h"
 #include "mobile.h"
 #include "render3d.h"
 #include "sim.h"
@@ -96,6 +97,7 @@ Color phaseColor(const Flight& f) {
 }  // namespace hud
 
 using namespace hud;
+using gfx::Ico;
 
 namespace {
 
@@ -107,19 +109,6 @@ float segDist(Vector2 p, Vector2 a, Vector2 b) {
     float t = l2 > 1e-6f ? std::max(0.0f, std::min(1.0f, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0.0f;
     float ex = a.x + dx * t - p.x, ey = a.y + dy * t - p.y;
     return sqrtf(ex * ex + ey * ey);
-}
-
-// Height of the flight board: as tall as its rows need, at most the screen.
-float boardH(const Sim* sim, float H) {
-    if (!sim) return 0;
-    float h = 40.0f * U;
-    int next = 0;
-    for (auto& f : sim->flights) {
-        if (f.ph == Phase::Done || f.ph == Phase::Cancelled) continue;
-        if (f.ph == Phase::Scheduled) { if (next++ < 8) h += 12.0f * U; continue; }
-        h += (f.wait.empty() ? 12.0f : 22.0f) * U;
-    }
-    return std::max(60.0f * U, std::min(h, H - 62.0f * U));
 }
 
 }  // namespace
@@ -146,6 +135,9 @@ void View3D::open(const Airport* airport, Sim* operations, const std::string& sa
     }
     follow = false;
     page = 0;
+    fromMap = false;
+    toasts.clear();
+    newsSeen = sim ? sim->newsNo : 0;
     selPax = -1;
     pressed = false;
 }
@@ -162,6 +154,14 @@ void View3D::debugView(Vec2 tgt, float yawRad, float pitchRad, float dist, int c
 void View3D::debugSim(const std::string& what) {
     if (!sim) return;
     if (what == "simclosed") { debugView({-60, 380}, 0.35f, 0.42f, 420); return; }   // as a new airport starts: closed
+    if (what.rfind("simpage_", 0) == 0) {   // simpage_<office>_<tab>: a page of a loaded game as it is (office 0 = the airport)
+        int p = 0, t = 0;
+        sscanf(what.c_str(), "simpage_%d_%d", &p, &t);
+        page = std::max(0, std::min(p, 3));
+        office.tab[page] = t;
+        sim->paused = true;
+        return;
+    }
     if (!sim->opened) sim->setOpen(true, true);   // the pictures show a busy airport: every stand taken at once
     auto warp = [&](double maxSec, const std::function<const Flight*()>& stop) -> const Flight* {
         sim->speedIdx = 2;
@@ -295,7 +295,7 @@ void View3D::debugSim(const std::string& what) {
     else if (what == "simops1" || what == "simops2" || what == "simops3") {
         warp(1500, []() { return nullptr; });
         page = 1;
-        tab[1] = what.back() == '3' ? 4 : what.back() - '1';
+        office.tab[1] = what.back() == '3' ? OP_RULES : what.back() - '1';
     } else if (what.rfind("simcoo", 0) == 0 || what.rfind("simcfo", 0) == 0 || what.rfind("simhr", 0) == 0) {
         // the offices after a few busy hours: simcoo1..5, simcfo1..2, simhr, simhrshort (too few people hired)
         bool few = what == "simhrshort";
@@ -305,9 +305,9 @@ void View3D::debugSim(const std::string& what) {
         while (sim->now < end) sim->update(0.1f);
         sim->speedIdx = 0;
         page = what[3] == 'c' && what[4] == 'o' ? 1 : what[3] == 'c' ? 2 : 3;
-        if (page < 3 && what.size() > 6) tab[page] = what[6] - '1';
-        if (page == 1 && tab[1] == 1) {   // schedule: a flight that can still be changed
-            for (auto& f : sim->flights) if (f.ph == Phase::Scheduled && f.offer >= 0) { ofSel = f.id; break; }
+        if (page < 3 && what.size() > 6) office.tab[page] = what[6] == '0' ? 9 : what[6] - '1';   // (simcoo0 = private aircraft)
+        if (page == 1 && office.tab[1] == OP_SCHEDULE) {   // a flight that can still be changed
+            for (auto& f : sim->flights) if (f.ph == Phase::Scheduled && f.offer >= 0) { office.flight = f.id; break; }
         }
     } else if (what == "simsvc" || what == "simsvcshort") {
         // a parked aircraft with its list of services (simsvcshort: too few people and vehicles, so it waits)
@@ -384,26 +384,25 @@ std::vector<TutStep> View3D::tutSteps() {
         return st.back();
     };
     add("OPEN THE AIRPORT",
-        {"The airport is still closed: no aircraft", "come. The panel at the left says what is", "ready. Click OPEN THE AIRPORT: the first",
+        {"The airport is still closed: no aircraft", "come. The panel at the left says what is", "ready. Press its green button: the first",
          "aircraft arrive 45 minutes later, in the", "order of their schedule."},
         [this]() { return sim && sim->opened; })
         .demo = {{TA_UI, 0, "OPEN THE AIRPORT"}};
     add("OPERATIONS: THE COO",
-        {"Aircraft land, turn round on your stands", "and take off again. Flights come with", "contracts. Press O (or click O OPERATIONS,",
-         "top right): the office of the COO, the", "chief operating officer."},
+        {"Aircraft land, turn round on your stands", "and take off again. Flights come with", "contracts. Click OPERATIONS in the bar at", "the top (or press O)."},
         [this]() { return page == 1; })
         .demo = {{TA_UI, 0, "O  OPERATIONS"}};
     add("SIGN CONTRACTS UNTIL EVERY STAND IS USED",
-        {"Each line is an airline offering flights.", "Click an AVAILABLE line to sign it. The", "international ones (A20N, E190 ...) use the",
-         "gates of F2. Sign until every stand has", "flights:", TextFormat("NOW %d OF %d STANDS IN USE", used, stands)},
+        {"Each card is an airline offering flights:", "its aircraft, the route, what it pays.", "Press SIGN until every stand has flights",
+         "(or let FILL FREE STANDS do it):", TextFormat("NOW %d OF %d STANDS IN USE", used, stands)},
         [used, stands]() { return used >= stands && stands > 0; })
         .demo = {{TA_UI, 0, "1  CONTRACTS"}, {TA_SIGN, 0, ""}};
     add("BACK TO THE AIRPORT",
-        {"Every stand has flights: a full airport.", "Close the office: Esc (or ESC CLOSE)."},
+        {"Every stand has flights: a full airport.", "Back to it: click AIRPORT in the bar at", "the top (or press Esc)."},
         [this]() { return page == 0; })
         .demo = {{TA_UI, 0, "ESC  CLOSE"}};
     add("TIME RUNS FASTER",
-        {"+ makes the clock run faster, - slower,", "Space pauses. Speed it up to x15: click", "+ FASTER three times."},
+        {"The clock is at the top right: + makes it", "run faster, - slower, Space pauses. Click", "+ three times: x15."},
         [this]() { return sim && sim->speedIdx >= 3; })
         .demo = {{TA_UI, 0, "+  FASTER"}, {TA_WAIT, 10, ""}, {TA_UI, 0, "+  FASTER"}, {TA_WAIT, 10, ""}, {TA_UI, 0, "+  FASTER"}};
     add("LOOK INSIDE",
@@ -413,15 +412,15 @@ std::vector<TutStep> View3D::tutSteps() {
         .demo = {{TA_FASTFWD, 8 * 60 + 20, "FAST FORWARD TO 08:20"}, {TA_WAIT, 30, ""}, {TA_UI, 0, "C  CUTAWAY: OFF"}};
     add("YOUR AIRPORT",
         {"Two runways, a three-floor terminal,", "eight stands in use. B = the CFO (money),", "H = HR (staff), Tab = back to the design",
-         "map. When passengers cannot find a way,", "the DESIGN line at the top says why and", "what to build."},
+         "map. When something goes wrong, a card at", "the left says what, and what to do."},
         []() { return false; })
         .demo = {{TA_WAIT, 200, ""}, {TA_UI, 0, "C  CUTAWAY: ON"}, {TA_WAIT, 330, ""}};
     return st;
 }
 
-Rectangle View3D::tutRect(float W, float H) const { return {W - 314.0f * U, H - 20.0f * U - 132.0f * U, 310.0f * U, 132.0f * U}; }
+Rectangle View3D::tutRect(float W, float H) const { return {W - 352.0f * U, H - 10.0f * U - 152.0f * U, 342.0f * U, 152.0f * U}; }
 
-void View3D::tutFrame(float W, float H, Vector2 mp) {
+void View3D::tutFrame(float W, float H) {
     if (tut < 0) return;
     std::vector<TutStep> st = tutSteps();
     if (tut >= (int)st.size()) { tut = -1; return; }
@@ -429,32 +428,43 @@ void View3D::tutFrame(float W, float H, Vector2 mp) {
     else if (st[tut].done()) { tut++; if (tut >= (int)st.size()) { tut = -1; return; } }
     const TutStep& s = st[tut];
     Rectangle r = tutRect(W, H);
-    DrawRectangleRec({r.x + 4.0f * U, r.y + 4.0f * U, r.width, r.height}, Fade(BLACK, 0.5f));
-    DrawRectangleRec(r, cDosBlue);
-    DrawRectangleLinesEx(r, (float)U, cDosCyan);
-    float x = r.x + 10.0f * U, y = r.y + 8.0f * U, lh = 11.0f * U;
-    txt(TextFormat("TUTORIAL 2 - IN OPERATION   %d / %d", tut + 1, (int)st.size()), x, y, cDosCyan);
-    y += lh + 2.0f * U;
-    txt(s.title, x, y, cDosYel);
-    y += lh + 3.0f * U;
-    for (auto& l : s.text) { txt(l.c_str(), x, y, l.rfind("NOW ", 0) == 0 ? cOk : WHITE); y += lh; }
+    gfx::box({r.x + 3 * U, r.y + 4 * U, r.width, r.height}, 12, {0, 0, 0, 110});
+    gfx::box(r, 12, {30, 62, 118, 250});
+    float x = r.x + 15 * U, y = r.y + 12 * U;
+    gfx::icon(Ico::Trophy, x, y, 18, gfx::kYellow);
+    gfx::text(gfx::say(s.title), x + 26 * U, y + 2 * U, 14.5f, gfx::kText);
+    gfx::textR(TextFormat("%d / %d", tut + 1, (int)st.size()), r.x + r.width - 14 * U, y + 3 * U, 12, gfx::kDim);
+    y += 27 * U;
+    std::string now, all;   // the lines were broken for the old lettering: one text, broken anew
+    for (auto& l : s.text) { if (l.rfind("NOW ", 0) == 0) now = l; else all += (all.empty() ? "" : " ") + l; }
+    for (auto& l : gfx::wrap(all, r.width - 30 * U, 12.5f, 4)) { gfx::text(l, x, y, 12.5f, {222, 232, 250, 255}); y += 16 * U; }
+    if (!now.empty()) gfx::text(gfx::say(now), x, y + 1 * U, 13, gfx::kGreen);
     bool last = tut + 1 >= (int)st.size();
-    Rectangle b1 = {x, r.y + r.height - 20.0f * U, 90.0f * U, 13.0f * U};
-    if (button(b1, last ? "FINISH" : "SKIP STEP", false, mp)) { tut++; if (tut >= (int)st.size()) tut = -1; }
-    Rectangle b2 = {b1.x + b1.width + 6.0f * U, b1.y, 60.0f * U, b1.height};
-    if (!last && button(b2, "CLOSE", false, mp)) tut = -1;
+    Rectangle b = {x, r.y + r.height - 35 * U, 96 * U, 25 * U};
+    if (gfx::button(b, last ? "Finish" : "Skip step", last ? Ico::Check : Ico::Right, last ? gfx::Good : gfx::Plain, last ? "FINISH" : "SKIP STEP", 12)) { tut++; if (tut >= (int)st.size()) tut = -1; }
+    if (!last && gfx::button({b.x + b.width + 6 * U, b.y, 70 * U, b.height}, "Close", Ico::None, gfx::Ghost, "", 12)) tut = -1;
 }
 
-bool View3D::frame() {
+Nav View3D::frame() {
     float saveU = U;
     // phones: the 3D view's panels (flight board, details) no wider than the screen allows
     if (mobileOn()) U = std::min(U, (float)GetScreenWidth() / 900.0f);
-    bool back = frameMain();
+    Nav go = frameMain();
     U = saveU;
-    return back;
+    return go;
 }
 
-bool View3D::frameMain() {
+void View3D::toggleCut(const PolyArea* firstTerm) {
+    cut = !cut;
+    if (cut && firstTerm && distance > 300) {  // fly in so the interior is actually visible
+        target = polyCentroid(firstTerm->pts);
+        distance = 160;
+        pitch = std::max(pitch, 0.8f);
+        follow = false;
+    }
+}
+
+Nav View3D::frameMain() {
     float dt = GetFrameTime();
     float W = (float)GetScreenWidth(), H = (float)GetScreenHeight();
     Vector2 mp = GetMousePosition();
@@ -462,33 +472,35 @@ bool View3D::frameMain() {
     bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     bool phone = mobileOn();
     // phones: a bar of big buttons and a line of figures at the top, instead of the rows of small ones
-    topY = phone ? tui::unit() + 2 * tui::pad() + tui::smallPx() * 1.7f : 38.0f * U;
+    topY = phone ? tui::unit() + 2 * tui::pad() + tui::smallPx() * 1.7f : navH();
+    Nav go = Nav::None;
+    bool closing = false;   // an office was closed this frame
     if (phone && click && mp.y < topY) click = false;   // (the bar's)
 
     if (sim) {
         if (IsKeyPressed(KEY_SPACE)) sim->paused = !sim->paused;
         if (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD) || IsKeyPressed(KEY_PERIOD)) sim->faster();
         if (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT) || IsKeyPressed(KEY_COMMA)) sim->slower();
-        if (IsKeyPressed(KEY_O)) page = page == 1 ? 0 : 1;
-        if (IsKeyPressed(KEY_B)) page = page == 2 ? 0 : 2;
-        if (IsKeyPressed(KEY_H)) page = page == 3 ? 0 : 3;
+        auto office1 = [&](int p) { closing = page == p; page = closing ? 0 : p; };
+        if (IsKeyPressed(KEY_O)) office1(1);
+        if (IsKeyPressed(KEY_B)) office1(2);
+        if (IsKeyPressed(KEY_H)) office1(3);
         if (IsKeyPressed(KEY_F) && !page) board = !board;
         sim->update(dt);
     }
 
     // the panels own the mouse where they are
-    float bw = 480.0f * U;
-    Rectangle rBoard = {W - bw - 4.0f * U, topY + ((mobileOn() && sim) ? 16.0f : 2.0f) * U, bw, boardH(sim, H)};
-    Rectangle rDetail = detailRect(H);
+    Rectangle rBoard = boardRect(W, H), rDetail = detailRect(H);
+    Rectangle rTools = {0, topY, (cut ? 470.0f : 130.0f) * U, 46.0f * U}, rNotes = {10.0f * U + mobileLeft(), topY, 430.0f * U, notesH};
     const Flight* sf = sim ? sim->flightById(sel) : nullptr;
     // a closed airport: what is ready for the opening, in a panel at the left
     std::vector<std::string> openList;
     std::vector<int> openState;
     if (sim && !sim->opened) openList = sim->openChecklist(&openState);
-    Rectangle rOpen = {6.0f * U + mobileLeft(), 96.0f * U, 520.0f * U, (58.0f + 12.0f * openList.size()) * U};
+    Rectangle rOpen = {10.0f * U + mobileLeft(), topY + (phone ? 44.0f : 84.0f) * U, 480.0f * U, (102.0f + 21.0f * openList.size()) * U};
     if (page == 0) uiCanvas({0, topY, W, H - topY});   // touch: the 3D world, below the button row
     bool overUi = page != 0 || mp.y < topY || (sim && board && hit(rBoard, mp)) || ((sf || selPax >= 0) && hit(rDetail, mp)) ||
-                  (tut >= 0 && hit(tutRect(W, H), mp)) || (!openList.empty() && hit(rOpen, mp));
+                  (tut >= 0 && hit(tutRect(W, H), mp)) || (!openList.empty() && hit(rOpen, mp)) || (!phone && hit(rTools, mp)) || (sim && hit(rNotes, mp));
     // a click on the 3D world that is not a drag picks what is under the mouse
     bool pickNow = false;
     if (click) { pressed = !overUi; pressAt = mp; }
@@ -549,32 +561,21 @@ bool View3D::frameMain() {
         if (!firstTerm) firstTerm = &t;
         maxFloor = std::max(maxFloor, (int)t.floors.size() - 1);
     }
-    Rectangle bCut = {6.0f * U, 22.0f * U, 150.0f * U, 14.0f * U};
-    Rectangle bDn = {bCut.x + bCut.width + 4.0f * U, bCut.y, 60.0f * U, bCut.height};
-    Rectangle bUp = {bDn.x + bDn.width + 4.0f * U, bCut.y, 60.0f * U, bCut.height};
-    Rectangle bLab = {bUp.x + bUp.width + 4.0f * U, bCut.y, 96.0f * U, bCut.height};
-    if (phone) bCut = bDn = bUp = bLab = {-1e5f, -1e5f, 0, 0};   // (the bar has them)
     if (!page) {
-        if (IsKeyPressed(KEY_C) || (click && hit(bCut, mp))) {
-            cut = !cut;
-            if (cut && firstTerm && distance > 300) {  // fly in so the interior is actually visible
-                target = polyCentroid(firstTerm->pts);
-                distance = 160;
-                pitch = std::max(pitch, 0.8f);
-                follow = false;
-            }
-        }
-        if (cut && (IsKeyPressed(KEY_PAGE_UP) || (click && hit(bUp, mp)))) cutFloor++;
-        if (cut && (IsKeyPressed(KEY_PAGE_DOWN) || (click && hit(bDn, mp)))) cutFloor--;
-        if (cut && (IsKeyPressed(KEY_L) || (click && hit(bLab, mp)))) labels = !labels;
+        if (IsKeyPressed(KEY_C)) toggleCut(firstTerm);
+        if (cut && IsKeyPressed(KEY_PAGE_UP)) cutFloor++;
+        if (cut && IsKeyPressed(KEY_PAGE_DOWN)) cutFloor--;
+        if (cut && IsKeyPressed(KEY_L)) labels = !labels;
     }
     if (cut && follow && selPax >= 0 && paxFloor >= 0) cutFloor = paxFloor;   // stay with the passenger on the stairs
     cutFloor = std::max(0, std::min(cutFloor, maxFloor));
 
+    // the world is drawn under the offices only when they do not hide it
     Camera3D cam = orbitCamera(target, yaw, pitch, distance);
     cam.target.y += camAlt;
     cam.position.y += camAlt;
-    renderAirport3D(*ap, cam, target, distance, cut ? cutFloor : -1, nullptr, sim);
+    if (page) ClearBackground(gfx::kPage);
+    else renderAirport3D(*ap, cam, target, distance, cut ? cutFloor : -1, nullptr, sim);
     if (pickNow && !page) pick(cam, mp);
 
     Vector3 cf = {cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
@@ -625,334 +626,44 @@ bool View3D::frameMain() {
         }
     }
 
-    // HUD in the same DOS-CAD chrome as the design map
-    if (!phone) {
-    DrawRectangleRec({0, 0, W, 16.0f * U}, cDosBlue);
-    txt(TextFormat("3D VIEW   %s", ap->name.c_str()), 6.0f * U, 3.0f * U, WHITE);
-    const char* back = "Tab / Esc = back to design map";
-    txt(back, W - txtW(back) - 8.0f * U, 3.0f * U, cDosYel);
-    if (sim) {
-        float x = 250.0f * U;
-        std::string clock = sim->clockText();
-        txt(clock.c_str(), x, 3.0f * U, cDosCyan);
-        x += 150.0f * U;
-        const char* spd = sim->paused ? "PAUSED" : TextFormat("SPEED x%d", (int)sim->speed());
-        txt(spd, x, 3.0f * U, sim->paused ? cWarn : cDosYel);
-        x += 80.0f * U;
-        std::string cash = sim->sandbox ? std::string("SANDBOX") : std::string(money(sim->money));
-        txt(TextFormat("WIND %03d/%02d KT    %s IN USE    CASH %s    HANDLED %d   GO-AROUNDS %d   DIVERTED %d", (int)sim->windDir,
-                       (int)(sim->windSpd * 1.944f), sim->runwayName().c_str(), cash.c_str(), sim->handled, sim->goArounds, sim->diverted),
-            x, 3.0f * U, sim->money < 0 && !sim->sandbox ? cWarn : WHITE);
-    }
+    // ---- what lies over the world
+    if (page) notesH = 0;
     if (!page) {
-        button(bCut, cut ? "C  CUTAWAY: ON" : "C  CUTAWAY: OFF", cut, mp);
-        float nx = bCut.x + bCut.width + 4.0f * U;
-        if (cut) {
-            button(bDn, "FLOOR -", false, mp);
-            button(bUp, "FLOOR +", false, mp);
-            button(bLab, labels ? "L  NAMES: ON" : "L  NAMES: OFF", labels, mp);
-            const char* fl = "NO TERMINAL WITH FLOORS YET";
-            if (firstTerm) {
-                int fi = std::min(cutFloor, (int)firstTerm->floors.size() - 1);
-                fl = TextFormat("FLOOR F%d  %s  (PgUp/PgDn)", fi, firstTerm->floors[fi].label.c_str());
-            }
-            DrawRectangleRec({bLab.x + bLab.width + 4.0f * U, bCut.y, txtW(fl) + 12.0f * U, bCut.height}, Fade(BLACK, 0.55f));
-            txt(fl, bLab.x + bLab.width + 10.0f * U, bCut.y + 2.0f * U, WHITE);
-            nx = bLab.x + bLab.width + txtW(fl) + 22.0f * U;
-        }
+        gfx::begin(mp);
+        if (!phone) toolRow(W, firstTerm);
         if (sim) {
-            // open or close the airport: closed, no aircraft come (the ones under way still land)
-            Rectangle bo = {std::max(nx, W - 658.0f * U) - 134.0f * U, bCut.y, 130.0f * U, bCut.height};
-            if (sim->opened) {
-                if (button(bo, "CLOSE THE AIRPORT", false, mp)) sim->setOpen(false);
-            } else {
-                bool can = sim->openProblem().empty();
-                DrawRectangleRec({bo.x - 2.0f * U, bo.y - 2.0f * U, bo.width + 4.0f * U, bo.height + 4.0f * U}, can ? cOk : cWarn);
-                if (button(bo, "OPEN THE AIRPORT", true, mp) && can) sim->setOpen(true);
-            }
-            Rectangle b = {std::max(nx, W - 658.0f * U), bCut.y, 106.0f * U, bCut.height};
-            if (button(b, "O  OPERATIONS", false, mp)) page = 1;   // the three offices: COO, CFO, HR
-            b.x += b.width + 4.0f * U; b.width = 86.0f * U;
-            if (button(b, "B  FINANCE", false, mp)) page = 2;
-            b.x += b.width + 4.0f * U; b.width = 72.0f * U;
-            if (button(b, "H  STAFF", false, mp)) page = 3;
-            b.x += b.width + 4.0f * U; b.width = 96.0f * U;
-            if (button(b, board ? "F  FLIGHTS: ON" : "F  FLIGHTS: OFF", board, mp)) board = !board;
-            b.x += b.width + 4.0f * U; b.width = 110.0f * U;
-            if (button(b, sim->paused ? "SPACE  RESUME" : "SPACE  PAUSE", sim->paused, mp)) sim->paused = !sim->paused;
-            b.x += b.width + 4.0f * U; b.width = 76.0f * U;
-            if (button(b, "-  SLOWER", false, mp)) sim->slower();
-            b.x += b.width + 4.0f * U;
-            if (button(b, "+  FASTER", false, mp)) sim->faster();
+            notesH = noticeColumn(H) - topY;
+            flightPanels(W, H, mp, click, cam);
+            if (!openList.empty()) { rOpen.y = std::max(rOpen.y, topY + notesH + 4 * U); closedPanel(rOpen, openList, openState); }
+            newsToasts(W, H);
         }
+        if (ap->empty()) gfx::textC("Nothing is built yet: draw a runway on the design map.", {0, H / 2 - 20 * U, W, 40 * U}, 18, WHITE);
+        if (*r3dProblem()) gfx::text(r3dProblem(), 12 * U, H - 24 * U, 12, gfx::kRed);
+        if (sim) tutFrame(W, H);
+        gfx::end();
+    } else if (sim) {
+        if (phone) phoneOffice(W, H, mp);
+        else officePage(W, H, mp);
+        if (!page) closing = true;
+        if (page && tut >= 0) { gfx::begin(mp); tutFrame(W, H); gfx::end(); }
     }
-
-    }   // (!phone)
-    if (sim && !page) flightPanels(W, H, mp, click, cam);
-    if (sim && page) {
-        if (phone) phoneOffice(W, H, mp, click);
-        else officePage(W, H, mp, click);
-    }
-    if (sim) tutFrame(W, H, mp);
-
-    const char* hint = sim ? "Drag = orbit   Wheel = zoom   WASD = move   C = cutaway   CLICK AN AIRCRAFT OR A PASSENGER = what it is doing and waiting for   O = operations (COO)   B = finance (CFO)   H = staff (HR)   F = flight board   Space = pause   + - = speed"
-                           : "Drag = orbit    Wheel = zoom    WASD / middle-drag = move    Q E = rotate    C = cutaway (see inside the terminal)    L = object names";
-    if (!phone) {
-        DrawRectangleRec({0, H - 16.0f * U, W, 16.0f * U}, Fade(BLACK, 0.55f));
-        txt(hint, 6.0f * U, H - 13.0f * U, WHITE);
-    }
-    float noteY = topY;
-    if (sim && !page) {
-        // the terminal at a glance: people, lines, what the tenants pay, and what goes wrong
-        PaxCount pc = sim->paxCount();
-        int rent = (int)sim->rentPerDay();
-        const char* a = TextFormat("TERMINAL   %d PEOPLE   %d IN LINE   %d SEATED   %d STANDING   %d WALKING      RENT %d,%03d / DAY", pc.inside, pc.queuing,
-                                   pc.seated, pc.standing, pc.walking, rent / 1000, rent % 1000);
-        float aw = (float)txtW(a);
-        bool bad = sim->secBreaches + sim->borderBreaches + sim->missedPax + sim->trapped > 0;
-        const char* b = TextFormat("UNSCREENED %d   BORDER %d   LEFT BEHIND %d   TRAPPED %d", sim->secBreaches, sim->borderBreaches, sim->missedPax, sim->trapped);
-        DrawRectangleRec({0, noteY, aw + txtW(b) + 36.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-        txt(a, 6.0f * U, noteY + 2.0f * U, WHITE);
-        txt(b, aw + 24.0f * U, noteY + 2.0f * U, bad ? cWarn : cOk);
-        noteY += 14.0f * U;
-        std::string warn = sim->paxWarning();
-        if (!warn.empty()) {
-            float maxW = W - 500.0f * U;
-            std::vector<std::string> wl;
-            std::string all = "DESIGN: " + warn, line;
-            size_t adv = all.find(" DO THIS:");
-            for (size_t i = 0; i < all.size() && wl.size() < 3;) {
-                if (adv != std::string::npos && i == adv + 1 && !line.empty()) { wl.push_back(line); line.clear(); }
-                size_t j = all.find(' ', i);
-                if (j == std::string::npos) j = all.size();
-                std::string word = all.substr(i, j - i), trial = line.empty() ? word : line + " " + word;
-                if (!line.empty() && txtW(trial.c_str()) > maxW) { wl.push_back(line); line = word; }
-                else line = trial;
-                i = j + 1;
-            }
-            if (!line.empty() && wl.size() < 3) wl.push_back(line);
-            bool advice = false;
-            for (auto& l : wl) {
-                const char* w = fit(l, maxW);
-                if (l.rfind("DO THIS", 0) == 0) advice = true;
-                DrawRectangleRec({mobileLeft(), noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-                txt(w, 6.0f * U + mobileLeft(), noteY + 2.0f * U, advice ? cDosYel : cWarn);
-                noteY += 14.0f * U;
-            }
-        }
-        std::string ground = sim->separationWarning();
-        if (!ground.empty()) {
-            const char* w = fit("GROUND: " + ground, W - 500.0f * U);
-            DrawRectangleRec({mobileLeft(), noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-            txt(w, 6.0f * U + mobileLeft(), noteY + 2.0f * U, Color{255, 170, 60, 255});
-            noteY += 14.0f * U;
-        }
-        for (auto& [label, text] : {std::pair<const char*, std::string>{"STAFF (H): ", sim->staffWarning()},
-                                    {"VEHICLES (O, 6 FLEET): ", sim->fleetWarning()}, {"FUEL (B, 3 FUEL): ", sim->fuelWarning()}}) {
-            if (text.empty()) continue;
-            const char* w = fit(label + text, W - 500.0f * U);
-            DrawRectangleRec({mobileLeft(), noteY, txtW(w) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-            txt(w, 6.0f * U + mobileLeft(), noteY + 2.0f * U, cDosYel);
-            noteY += 14.0f * U;
-        }
-        if (!openList.empty()) {
-            // closed: the checklist, and the way to open
-            rOpen.y = std::max(rOpen.y, noteY + 6.0f * U);
-            DrawRectangleRec({rOpen.x + 4.0f * U, rOpen.y + 4.0f * U, rOpen.width, rOpen.height}, Fade(BLACK, 0.5f));
-            DrawRectangleRec(rOpen, cDosBlue);
-            DrawRectangleLinesEx(rOpen, (float)U, cDosCyan);
-            float x = rOpen.x + 10.0f * U, y = rOpen.y + 7.0f * U;
-            txt("THE AIRPORT IS CLOSED: NO AIRCRAFT COME UNTIL YOU OPEN IT", x, y, cDosYel);
-            y += 13.0f * U;
-            for (size_t i = 0; i < openList.size(); i++) {
-                int s = openState[i];
-                txt(s == 0 ? "[OK]" : s == 1 ? "[ ! ]" : "[NO]", x, y, s == 0 ? cOk : s == 1 ? cDosYel : cWarn);
-                txt(fit(openList[i], rOpen.width - 62.0f * U), x + 40.0f * U, y, WHITE);
-                y += 12.0f * U;
-            }
-            std::string why = sim->openProblem();
-            Rectangle bo = {x, y + 4.0f * U, 160.0f * U, 16.0f * U};
-            if (button(bo, "OPEN THE AIRPORT", why.empty(), mp) && why.empty()) sim->setOpen(true);
-            txt(why.empty() ? "THE FIRST AIRCRAFT ARRIVE 45 MIN AFTER OPENING, IN SCHEDULE ORDER" : "FIRST DO WHAT [NO] SAYS",
-                bo.x + bo.width + 10.0f * U, bo.y + 4.0f * U, why.empty() ? cOk : cWarn);
-        }
-    }
-    const char* prob = r3dProblem();
-    if (prob[0]) {
-        DrawRectangleRec({mobileLeft(), noteY, txtW(prob) + 12.0f * U, 14.0f * U}, Fade(BLACK, 0.7f));
-        txt(prob, 6.0f * U + mobileLeft(), noteY + 2.0f * U, cWarn);
-    }
-    if (ap->empty()) {
-        const char* e = "Nothing designed yet - draw a runway on the design map first.";
-        txt(e, W / 2 - txtW(e) / 2.0f, H / 2, WHITE);
-    }
-    bool toMap = false;
-    if (phone) toMap = phoneBar(W, H);
-    if (page && IsKeyPressed(KEY_ESCAPE)) { page = 0; return false; }
-    return toMap || IsKeyPressed(KEY_TAB) || IsKeyPressed(KEY_ESCAPE);
-}
-
-// ---------------------------------------------------------------- flight board, tags, flight detail
-
-void View3D::flightPanels(float W, float H, Vector2 mp, bool click, Camera3D cam) {
-    // call-sign tags over the aircraft; a click selects and follows
-    Vector3 cf = {cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
-    float bw = 480.0f * U;
-    Rectangle rBoard = {W - bw - 4.0f * U, topY + ((mobileOn() && sim) ? 16.0f : 2.0f) * U, bw, boardH(sim, H)};
-    for (auto& f : sim->flights) {
-        if (!sim->visible(f)) continue;
-        Vector3 wp = {f.pose.pos.x, f.pose.alt + f.ac->L * 0.22f + 6.0f, -f.pose.pos.y};
-        Vector3 dv = {wp.x - cam.position.x, wp.y - cam.position.y, wp.z - cam.position.z};
-        if (dv.x * cf.x + dv.y * cf.y + dv.z * cf.z <= 0) continue;
-        Vector2 s2 = GetWorldToScreen(wp, cam);
-        if (s2.x < 0 || s2.x > W || s2.y < topY + 2.0f * U || s2.y > H - 24.0f * U) continue;
-        if (board && hit(rBoard, s2)) continue;
-        const char* nm = f.call.c_str();
-        float tw = (float)txtW(nm);
-        Rectangle r = {s2.x - tw * 0.5f - 3.0f * U, s2.y - 6.0f * U, tw + 6.0f * U, 12.0f * U};
-        bool me = f.id == sel;
-        DrawRectangleRec(r, me ? cDosCyan : Fade(BLACK, 0.6f));
-        txt(nm, r.x + 3.0f * U, r.y + 1.0f * U, me ? BLACK : f.wait.empty() ? phaseColor(f) : cDosYel);
-        if (click && hit(r, mp)) { sel = f.id; selPax = -1; follow = true; }
-    }
-
-    // ---- the board
-    if (board) {
-        window(rBoard, "FLIGHTS");
-        float x0 = rBoard.x + 8.0f * U, y = rBoard.y + 14.0f * U;
-        const float cx[] = {0, 58, 100, 136, 174, 212};
-        const char* hd[] = {"FLIGHT", "TYPE", "STD", "ARR", "DEP", "STATUS  /  WAITING FOR"};
-        for (int i = 0; i < 6; i++) txt(hd[i], x0 + cx[i] * U, y, cDosCyan);
-        y += 12.0f * U;
-        DrawLineEx({rBoard.x + 6.0f * U, y - 1.0f * U}, {rBoard.x + rBoard.width - 6.0f * U, y - 1.0f * U}, 1, cDosCyan);
-        std::vector<const Flight*> list;
-        for (auto& f : sim->flights) if (f.ph != Phase::Done && f.ph != Phase::Cancelled && f.ph != Phase::Scheduled) list.push_back(&f);
-        std::stable_sort(list.begin(), list.end(), [](const Flight* a, const Flight* b) { return a->sdt < b->sdt; });
-        std::vector<const Flight*> next;
-        for (auto& f : sim->flights) if (f.ph == Phase::Scheduled) next.push_back(&f);
-        std::sort(next.begin(), next.end(), [](const Flight* a, const Flight* b) { return a->sta < b->sta; });
-        for (size_t i = 0; i < next.size() && i < 8; i++) list.push_back(next[i]);
-        uiScrollArea(rBoard);
-        if (hit(rBoard, mp)) scroll[0] = std::max(0.0f, scroll[0] - (GetMouseWheelMove() + mobileScroll()) * 3);
-        scroll[0] = std::min(scroll[0], std::max(0.0f, (float)list.size() - 6));
-        float yEnd = rBoard.y + rBoard.height - 10.0f * U;
-        if (list.empty()) txt(!sim->opened ? "NO FLIGHTS - THE AIRPORT IS CLOSED: OPEN IT (TOP RIGHT)" : "NO FLIGHTS - SIGN A CONTRACT IN OPERATIONS (O)", x0, y, cDosYel);
-        for (size_t i = (size_t)scroll[0]; i < list.size(); i++) {
-            const Flight& f = *list[i];
-            float rh = f.wait.empty() ? 11.0f * U : 21.0f * U;
-            if (y + rh > yEnd) break;
-            Rectangle r = {rBoard.x + 5.0f * U, y - 1.0f * U, rBoard.width - 10.0f * U, rh};
-            bool me = f.id == sel, hov = hit(r, mp);
-            if (me) DrawRectangleRec(r, Color{0, 90, 150, 255});
-            else if (hov) DrawRectangleRec(r, Color{0, 40, 150, 255});
-            if (hov && click) {
-                if (me && follow) follow = false;
-                else { sel = f.id; selPax = -1; follow = sim->visible(f); }
-            }
-            Color c = phaseColor(f);
-            const Stand* st = ap->findStand(f.stand);
-            txt(f.call.c_str(), x0 + cx[0] * U, y, c);
-            txt(f.ac->id, x0 + cx[1] * U, y, c);
-            txt(st ? st->name.c_str() : "-", x0 + cx[2] * U, y, c);
-            txt(Sim::hhmm(f.sta).c_str(), x0 + cx[3] * U, y, c);
-            txt(Sim::hhmm(f.sdt).c_str(), x0 + cx[4] * U, y, sim->now > f.sdt + 300 && f.ph <= Phase::PushWait ? cWarn : c);
-            txt(fit(f.status.empty() ? phaseName(f.ph) : f.status, rBoard.width - (cx[5] + 16) * U), x0 + cx[5] * U, y, c);
-            if (!f.wait.empty()) {
-                int ws = (int)(sim->now - f.waitSince);
-                txt(fit(std::string(TextFormat("WAITS %d:%02d  ", ws / 60, ws % 60)) + f.wait, rBoard.width - 40.0f * U), x0 + 24.0f * U, y + 10.0f * U,
-                    ws > 300 ? cWarn : cDosYel);
-            }
-            y += rh + 1.0f * U;
-        }
-    }
-
-    // ---- what was clicked: a passenger, or a flight
-    if (selPax >= 0) { paxPanel(W, H, mp, cam); return; }
-    const Flight* sf = sim->flightById(sel);
-    if (!sf) return;
-    const Flight& f = *sf;
-    Rectangle r = detailRect(H);
-    window(r, TextFormat("FLIGHT %s", f.call.c_str()));
-    float x = r.x + 10.0f * U, y = r.y + 14.0f * U, lh = 11.0f * U, mw = r.width - 20.0f * U;
-    const Stand* st = ap->findStand(f.stand);
-    const Color cOrange = {255, 170, 60, 255};
-    txt(fit(TextFormat("%s   %s   %d SEATS (FULL)   STAND %s   ARR %s   DEP %s", f.airline >= 0 ? Sim::airline(f.airline).name : "PRIVATE",
-                       f.ac->id, f.ac->seats, st ? st->name.c_str() : "NOT YET ASSIGNED", Sim::hhmm(f.sta).c_str(), Sim::hhmm(f.sdt).c_str()),
-            mw - 160.0f * U),
-        x, y, WHITE);
-    y += lh;
-    txt(fit(std::string(phaseName(f.ph)) + ":  " + f.status, mw), x, y, phaseColor(f));
-    y += lh;
-    if (f.wait.empty()) txt("WAITING FOR:  NOTHING", x, y, cOk);
+    if (phone) go = phoneBar(W, H);
     else {
-        int ws = (int)(sim->now - f.waitSince);
-        txt(fit(std::string("WAITING FOR:  ") + f.wait + TextFormat("   (%d:%02d)", ws / 60, ws % 60), mw), x, y, ws > 300 ? cWarn : cDosYel);
+        Nav here = page == 1 ? Nav::Operations : page == 2 ? Nav::Finance : page == 3 ? Nav::Staff : Nav::View3D;
+        Nav n = navBar(sim, ap, here, unsaved);
+        if (n == Nav::View3D) { page = 0; fromMap = false; }
+        else if (n == Nav::Operations) page = 1;
+        else if (n == Nav::Finance) page = 2;
+        else if (n == Nav::Staff) page = 3;
+        else go = n;
     }
-    y += lh;
-    {   // the stand: its class, what the airline asked for, and what this visit pays
-        std::string s = "STAND:  -";
-        Color c = cDosGray;
-        if (st && f.offer >= 0) {
-            const Offer& o = sim->offers[f.offer];
-            int cls = st->cls();
-            double pays = sim->offerIncome(f.offer) - sim->standFee(f.ac, o.want) + sim->standFee(f.ac, std::max(cls, o.want));
-            s = "STAND:  " + st->name + " = " + standClassName(cls) + ", AIRLINE ASKED FOR " + standClassName(o.want) + "    THIS VISIT PAYS " + money(pays);
-            c = WHITE;
-            if (cls > o.want) { s += std::string("    COMPENSATION FOR THE WORSE STAND -") + money(sim->downgradeFee(f.ac, cls - o.want)); c = cOrange; }
-        } else if (st) s = "STAND:  " + st->name + (f.airline < 0 ? "    PRIVATE AIRCRAFT: PAYS A PARKING FEE BY THE MINUTE" : "");
-        if (f.gWaited > 30) s += TextFormat("    WAITED %d MIN ON THE GROUND FOR IT", (int)(f.gWaited / 60 + 0.5f));
-        txt(fit(s, mw), x, y, c);
-        y += lh;
-    }
-    bool parked = f.ph == Phase::Parked || f.ph == Phase::PushWait;
-    if (!parked) {
-        txt(fit("ROUTE:  " + (f.plan.empty() ? std::string("-") : f.plan), mw), x, y, cDosCyan);
-        y += lh;
-    }
-    if (!f.note.empty()) txt(fit("NOTE:  " + f.note, mw), x, y, cOrange);
-    y += lh;
-    {
-        std::string px = sim->flightPax(f);   // where this flight's passengers are right now
-        txt(fit(px.empty() ? std::string("PASSENGERS:  -") : "PASSENGERS:  " + px, mw), x, y, px.empty() ? cDosGray : WHITE);
-        y += lh;
-    }
-    if (parked) {
-        // every service the aircraft needs, in the order things happen: done, going on, or what it waits for
-        std::vector<SvcLine> sl;
-        sim->flightServices(f, sl);
-        y += 2.0f * U;
-        DrawLineEx({x, y}, {x + mw, y}, 1, cDosCyan);
-        y += 3.0f * U;
-        txt("SERVICES      [X] DONE    [>] GOING ON    [ ] NOT DUE YET    [!] WAITING - THIS IS WHAT HOLDS THE AIRCRAFT UP", x, y, cDosCyan);
-        y += lh;
-        int rows = ((int)sl.size() + 1) / 2;
-        float cw = mw / 2;
-        for (size_t i = 0; i < sl.size(); i++) {
-            const SvcLine& l = sl[i];
-            float lx = x + cw * (float)(i / (size_t)std::max(1, rows)), ly = y + lh * (float)(i % (size_t)std::max(1, rows));
-            Color c = l.state == 2 ? cOk : l.state == 1 ? cDosYel : l.state == 3 ? cWarn : cDosGray;
-            txt(l.state == 2 ? "[X]" : l.state == 1 ? "[>]" : l.state == 3 ? "[!]" : "[ ]", lx, ly, c);
-            txt(l.name, lx + 20.0f * U, ly, c);
-            txt(fit(l.text, cw - 128.0f * U), lx + 122.0f * U, ly, l.state == 0 ? cDosGray : l.state == 2 ? cDosGray : c);
-        }
-    } else {
-        txt(TextFormat("SPEED %d KT    HEIGHT %d M    FLAPS %d%%    %s%s%s", (int)(f.v * 1.944f), (int)f.pose.alt, (int)(f.pose.flaps * 100),
-                       f.pose.gear ? "GEAR DOWN" : "GEAR UP", f.pose.spoilers > 0.5f ? "    SPOILERS" : "", f.pose.reversers > 0.5f ? "    REVERSE THRUST" : ""),
-            x, y, cDosGray);
-    }
-    Rectangle bF = {r.x + r.width - 152.0f * U, r.y + 13.0f * U, 96.0f * U, 12.0f * U};
-    if (button(bF, follow ? "G  FOLLOW: ON" : "G  FOLLOW: OFF", follow, mp)) follow = !follow;
-    Rectangle bX = {bF.x + bF.width + 4.0f * U, bF.y, 40.0f * U, bF.height};
-    if (button(bX, "CLOSE", false, mp)) { sel = -1; follow = false; }
-}
-
-// The panel at the bottom left: taller for a parked aircraft (its list of services).
-Rectangle View3D::detailRect(float H) const {
-    const Flight* f = sim ? sim->flightById(sel) : nullptr;
-    float h = 112.0f * U;
-    if (selPax < 0 && f && (f->ph == Phase::Parked || f->ph == Phase::PushWait)) h = 158.0f * U;
-    if (selPax >= 0) h = 103.0f * U;
-    return {4.0f * U + mobileLeft(), H - 20.0f * U - h, 720.0f * U, h};
+    if (page && IsKeyPressed(KEY_ESCAPE)) { page = 0; closing = true; }
+    else if (!page && !closing && IsKeyPressed(KEY_ESCAPE)) go = Nav::Design;
+    if (IsKeyPressed(KEY_TAB)) go = Nav::Design;
+    if ((IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_S)) go = Nav::Save;
+    if (closing && !page && fromMap) go = Nav::Design;   // it was opened on the design map
+    if (office.linkStands) go = Nav::Design;             // (the design map draws the paths)
+    return go;
 }
 
 // A click on the 3D world: the passenger under the mouse, otherwise the aircraft.
@@ -1000,54 +711,3 @@ void View3D::pick(Camera3D cam, Vector2 mp) {
     if (id >= 0) { sel = id; selPax = -1; follow = false; }
 }
 
-// The selected passenger: a marker over the head and the story in a panel.
-void View3D::paxPanel(float W, float H, Vector2 mp, Camera3D cam) {
-    (void)W;
-    std::vector<std::string> ln;
-    Vec2 pos;
-    int fl = 0, fid = -1;
-    float ph = 0;
-    if (!sim->paxInfo(selPax, selPaxSeed, ln, &pos, &fl, &ph, &fid)) { selPax = -1; return; }
-    bool shown = cut && cutFloor == fl;
-    // is this passenger outside (on the way from the kerb to the door)?
-    bool indoors = false;
-    for (auto& t : ap->terminals) if (pointInPoly(pos, t.pts)) indoors = true;
-    if (!indoors) shown = true;
-    if (shown) {
-        Vector3 wp = {pos.x, ph + 2.3f, -pos.y};
-        Vector3 cf = {cam.target.x - cam.position.x, cam.target.y - cam.position.y, cam.target.z - cam.position.z};
-        if ((wp.x - cam.position.x) * cf.x + (wp.y - cam.position.y) * cf.y + (wp.z - cam.position.z) * cf.z > 0) {
-            Vector2 s2 = GetWorldToScreen(wp, cam);
-            float k = 7.0f * U;
-            DrawTriangle({s2.x - k, s2.y - 2 * k}, {s2.x, s2.y}, {s2.x + k, s2.y - 2 * k}, cDosYel);
-            DrawTriangleLines({s2.x - k, s2.y - 2 * k}, {s2.x, s2.y}, {s2.x + k, s2.y - 2 * k}, BLACK);
-        }
-    }
-    Rectangle r = detailRect(H);
-    window(r, "PASSENGER");
-    float x = r.x + 10.0f * U, y = r.y + 14.0f * U, lh = 11.0f * U, mw = r.width - 20.0f * U;
-    for (size_t i = 0; i < ln.size() && i < 6; i++) {
-        bool bad = ln[i].find("NO FREE SEAT") != std::string::npos || ln[i].find("CANNOT FIND") != std::string::npos || ln[i].find("MISSED") != std::string::npos ||
-                   ln[i].find("LEFT WITHOUT") != std::string::npos;
-        bool advice = ln[i].rfind("DO THIS", 0) == 0;
-        Color c = i == 0 ? WHITE : advice ? cDosYel : i == 1 ? (bad ? cWarn : cDosYel) : bad ? cWarn : cDosGray;
-        txt(fit(ln[i], i == 0 ? mw - 250.0f * U : mw), x, y, c);
-        y += lh;
-    }
-    if (!shown) txt(fit(TextFormat("INSIDE THE TERMINAL ON FLOOR F%d - PRESS 'SHOW' TO CUT THE BUILDING OPEN THERE", fl), mw), x, y, cDosCyan);
-    Rectangle bX = {r.x + r.width - 52.0f * U, r.y + 13.0f * U, 40.0f * U, 12.0f * U};
-    if (button(bX, "CLOSE", false, mp)) { selPax = -1; follow = false; return; }
-    Rectangle bF = {bX.x - 100.0f * U, bX.y, 96.0f * U, bX.height};
-    if (button(bF, follow ? "G  FOLLOW: ON" : "G  FOLLOW: OFF", follow, mp)) follow = !follow;
-    Rectangle bS = {bF.x - 48.0f * U, bX.y, 44.0f * U, bX.height};
-    if (button(bS, "SHOW", false, mp)) {
-        cut = indoors;
-        cutFloor = fl;
-        target = pos;
-        distance = std::min(distance, 45.0f);
-        pitch = std::max(pitch, 0.6f);
-        follow = true;
-    }
-    Rectangle bFl = {bS.x - 56.0f * U, bX.y, 52.0f * U, bX.height};
-    if (fid >= 0 && sim->flightById(fid) && button(bFl, "FLIGHT", false, mp)) { sel = fid; selPax = -1; follow = false; }
-}

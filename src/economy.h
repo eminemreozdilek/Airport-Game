@@ -7,7 +7,7 @@
 #include <string>
 
 // What the bill is made of.
-enum CostCat { CC_RUNWAY = 0, CC_TAXI, CC_APRON, CC_STANDS, CC_BRIDGES, CC_TERMINAL, CC_INTERIOR, CC_ROADS, CC_VPARKS, CC_DEPOT, CC_TOWER, CC_COUNT };
+enum CostCat { CC_RUNWAY = 0, CC_TAXI, CC_APRON, CC_STANDS, CC_BRIDGES, CC_TERMINAL, CC_INTERIOR, CC_ROADS, CC_VPARKS, CC_DEPOT, CC_TOWER, CC_LANDSIDE, CC_COUNT };
 const char* costCatName(int c);
 struct BuildCost {
     double v[CC_COUNT] = {};
@@ -20,6 +20,7 @@ double runwayPrice(const Runway& r);
 double standPrice(const Stand& s);
 double bridgePrice(const Stand& s);            // its passenger bridge(s), 0 for a stand without one
 double itemPrice(const TermItem& it);           // one object inside a terminal
+double landsidePrice(const PolyArea& freeZone);  // a car park, garage or station (plain ground: nothing)
 double terminalShellPrice(const PolyArea& t);   // the building: floor area of every floor
 double entityPrice(const Airport& ap, EntType t, int id);   // what one thing on the design map cost (a terminal: with its interior)
 

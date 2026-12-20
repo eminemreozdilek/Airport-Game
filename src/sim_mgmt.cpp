@@ -19,19 +19,19 @@ const OpTimeDef kOpt[OT_COUNT] = {
     {"GROUND WAIT FOR A STAND", "AN ARRIVAL WHOSE STAND IS STILL OCCUPIED LANDS AND WAITS ON THE GROUND THIS LONG. THEN IT IS SENT TO ANOTHER FREE STAND.", 10, 0, 40, 1},
     {"STAND FREE BEFORE AN ARRIVAL", "THE PLANNER KEEPS A STAND FREE THIS LONG BEFORE THE NEXT AIRCRAFT IS DUE ON IT.", 8, 0, 30, 1},
     {"STAND FREE AFTER A DEPARTURE", "... AND THIS LONG AFTER THE AIRCRAFT BEFORE IT SHOULD HAVE LEFT. MORE = ROOM FOR DELAYS, FEWER FLIGHTS PER STAND.", 10, 0, 45, 1},
-    {"CHECK-IN OPENS", "SO LONG BEFORE DEPARTURE. EARLIER = DESKS (AND AGENTS) ARE BUSY LONGER, LINES ARE SHORTER.", 90, 60, 180, 5},
+    {"CHECK-IN OPENS", "SO LONG BEFORE DEPARTURE, AND THE FIRST PASSENGERS COME THEN. EARLIER = SHORTER LINES AND MORE TIME FOR SHOPS AND CAFES, BUT DESKS AND SEATS ARE NEEDED LONGER.", 130, 60, 180, 5},
     {"CHECK-IN CLOSES", "SO LONG BEFORE DEPARTURE. WHOEVER COMES LATER GOES STRAIGHT TO SECURITY.", 30, 15, 40, 5},
-    {"WAIT FOR LATE PASSENGERS", "AFTER ITS DEPARTURE TIME A FLIGHT WAITS THIS LONG FOR PASSENGERS WHO ARE NOT AT THE GATE YET.", 10, 0, 30, 1},
+    {"WAIT FOR LATE PASSENGERS", "AFTER ITS DEPARTURE TIME A FLIGHT WAITS THIS LONG FOR PASSENGERS WHO HAVE CHECKED IN AND ARE NOT AT THE GATE YET, TEN MINUTES AT MOST. WHO HAS NOT CHECKED IN IS NOT WAITED FOR. LEFT BEHIND = A PENALTY: 40 EACH, 90 WHEN CHECKED IN.", 10, 0, 10, 1},
     {"DIVERT AFTER", "AN ARRIVAL THAT CANNOT LAND AT ALL GIVES UP AFTER THIS LONG IN THE HOLD AND FLIES ELSEWHERE.", 25, 10, 60, 5},
 };
 
 const char* const kLedger[L_COUNT] = {
     "PASSENGER FEES", "STAND FEES", "PARKING (TIME ON STAND)", "GENERAL AVIATION", "RENT FROM SHOPS, CAFES ...",
     "FUEL SOLD INTO AIRCRAFT", "VEHICLES SOLD", "LANDING FEES", "GROUND HANDLING", "SHOPS AND CAFES: SHARE OF SALES",
-    "SALVAGE: WHAT WAS PULLED DOWN",
+    "SALVAGE: WHAT WAS PULLED DOWN", "OVERNIGHT AND LONG PARKING", "HUB AIRLINES: THEIR BASE HERE", "CAR PARKS, TAXIS, PUBLIC TRANSPORT",
     "WAGES", "UPKEEP: WHAT IS BUILT, VEHICLES, POWER", "FUEL: WHAT THE FUEL SOLD COST", "VEHICLES BOUGHT",
     "COMPENSATION: WORSE STAND THAN CONTRACTED", "COMPENSATION: PASSENGERS LEFT BEHIND",
-    "DIVERTED FLIGHTS", "SECURITY BREACH FINES", "CONSTRUCTION", "INTEREST TO THE BANK",
+    "DIVERTED FLIGHTS", "SECURITY BREACH FINES", "COMPENSATION: BAGS LEFT BEHIND", "CONSTRUCTION", "INTEREST TO THE BANK",
     "FUEL INTO STOCK (BOUGHT LESS USED)",
 };
 
@@ -54,6 +54,10 @@ const int kVehPrice[V_KINDS] = {20000, 60000, 50000, 25000, 40000};   // stairs,
 // The order of the ledger columns in files written before the fuel and the fleet were added (2), and
 // before building cost money (3).
 const int kLedgerV2[11] = {L_PAX, L_STAND, L_PARKING, L_GA, L_RENT, L_WAGES, L_UPKEEP, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH};
+const int kLedgerV5 = 11;   // version 5 had this many headings of income; two more came after them (6)
+const int kIncomeV6 = 13, kCountV6 = 24;   // version 6: this many of income, of all; then came the car parks, and the bags left behind (7)
+// The heading number i of a version 6 file.
+int from6(int i) { return i < kIncomeV6 ? i : i + 1 + (i + 1 >= L_PEN_BAGS ? 1 : 0); }
 const int kLedgerV3[15] = {L_PAX, L_STAND, L_PARKING, L_GA, L_RENT, L_FUEL, L_VEHSOLD,
                            L_WAGES, L_UPKEEP, L_FUELBUY, L_VEHBUY, L_PEN_STAND, L_PEN_MISSED, L_PEN_DIVERT, L_PEN_BREACH};
 
@@ -84,6 +88,7 @@ void DayBook::add(const DayBook& o) {
     delayMin += o.delayMin; groundWaitMin += o.groundWaitMin; skyHoldMin += o.skyHoldMin;
     for (int i = 0; i < V_KINDS; i++) vehWait[i] += o.vehWait[i];
     for (int i = 0; i < 2; i++) teamWait[i] += o.teamWait[i];
+    mood.add(o.mood);
 }
 
 const OpTimeDef& Sim::optDef(int i) { return kOpt[std::max(0, std::min(i, OT_COUNT - 1))]; }
@@ -127,6 +132,11 @@ float Sim::standFee(const AircraftInfo* ac, int cls) const {
 
 float Sim::downgradeFee(const AircraftInfo* ac, int steps) const { return ac ? 3.0f * (float)ac->seats * (float)std::max(0, steps) : 0.0f; }
 
+double Sim::missedPenalty(const Flight& f) {
+    // a new booking for everybody; one who had checked in is also looked after, and the bag comes off again
+    return 40.0 * f.paxNoShow + 90.0 * std::max(0, f.paxMissed - f.paxNoShow);
+}
+
 // The airline pays when its aircraft is pushed back (sim_money.cpp: the fees): landing, the
 // passengers, the stand - at the rate of the class it asked for, or of the cheaper class it got -
 // the time on it and the handling. A worse stand than contracted costs the airport a compensation on
@@ -142,6 +152,7 @@ void Sim::settle(Flight& f) {
     if (f.offer < 0) {
         Fees g = gaFees(f.ac, stayMin, 0);
         book(L_GA, g.landing + g.parking + g.handling);
+        if (stayMin >= 300) book(L_NIGHT, nightFee(f.ac, stayMin) * gaTariff);
         d.gaPax += 1;
         return;
     }
@@ -154,10 +165,11 @@ void Sim::settle(Flight& f) {
     Fees fe = turnFees(f.ac, o.cabin, f.paxIn, boarded, std::max(cls, o.want), o.stayMin, 0);
     in(L_LANDING, fe.landing);
     in(L_PAX, fe.pax);
-    in(L_STAND, fe.stand);
+    const bool twoDoors = si >= 0 && ap->stands[si].bridges == 2 && doorsFor(f, ap->stands[si]) > 1;
+    in(L_STAND, fe.stand * (twoDoors ? 1.0 + kDoubleBridgeFee : 1.0));   // a double bridge costs the airline more - and it likes it
     in(L_PARKING, fe.parking);
     in(L_HANDLING, fe.handling);
-    book(L_CONCESSION, boarded * concessionPerPax());
+    if (fe.night > 0) in(L_NIGHT, fe.night);
     bool worse = cls > o.want && f.debTotal > 0;   // an aircraft that only stood here overnight did not ask for anything
     if (worse) {
         double a = downgradeFee(f.ac, cls - o.want);
@@ -165,8 +177,16 @@ void Sim::settle(Flight& f) {
         pen += a;
         d.downgrades++;
     }
+    if (f.bagMiss > 0) {   // they are sent after their owners
+        double a = 45.0 * f.bagMiss;
+        book(L_PEN_BAGS, a);
+        pen += a;
+        float by[MR_COUNT] = {};
+        by[MR_BAGLOST] = -42;
+        for (int i = 0; i < f.bagMiss; i++) opinion(kMoodBase - 42, by);
+    }
     if (f.paxMissed > 0) {
-        double a = 40.0 * f.paxMissed;
+        double a = missedPenalty(f);
         book(L_PEN_MISSED, a);
         pen += a;
     }
@@ -177,6 +197,24 @@ void Sim::settle(Flight& f) {
     ab.delayMin += late;
     if (late > 15) ab.late++;
     if (worse) ab.downgrades++;
+    ab.missed += f.paxMissed;
+    offers[f.offer].visits++;
+    // what the airline thinks of this visit (the better it knows the airport, the less one more visit adds)
+    float up = 0, down = 0;
+    std::string why;
+    auto bad = [&](float v, const std::string& w) { down += v; why += (why.empty() ? "" : ", ") + w; };
+    if (late <= 5) up = 1.3f;
+    else if (late <= 15) up = 0.6f;
+    else bad(late <= 30 ? 1.0f : late <= 60 ? 2.5f : 5.0f, TextFormat("%d MIN LATE", (int)late));
+    if (f.paxMissed > 0) bad(std::min(5.0f, 0.4f + 0.12f * f.paxMissed), TextFormat("%d PASSENGERS LEFT BEHIND", f.paxMissed));
+    if (f.bagMiss > 0) bad(std::min(2.5f, 0.3f + 0.03f * f.bagMiss), TextFormat("%d BAGS LEFT BEHIND", f.bagMiss));
+    if (worse) bad(1.5f, std::string("A ") + standClassName(cls) + " STAND INSTEAD OF " + standClassName(o.want));
+    if (tariff > 1.2f) bad((tariff - 1.2f) * 2.0f, "HIGH FEES");
+    else if (tariff < 0.95f) up += (1.0f - tariff) * 1.5f;
+    if (twoDoors) up += 0.4f;
+    up *= 1.4f * std::max(0.0f, 1.0f - relations[o.airline].v / 110.0f);
+    relate(o.airline, up - down, why.empty() ? f.call + " LEFT ON TIME" : f.call + ": " + why);
+    hubCheck(o.airline);
 }
 
 double Sim::wagesPerDay() const {
@@ -194,7 +232,7 @@ int Sim::staffNeed(int role) const { return role >= 0 && role < SR_COUNT ? need_
 int Sim::teamsBusy(bool cleaning) const {
     int n = 0;
     for (auto& f : flights) {
-        if (f.airline < 0) continue;   // private aircraft are handled by their own crews
+        if (f.airline < 0 || f.rest) continue;   // private aircraft are handled by their own crews; at one that sleeps here nobody works
         if (cleaning) { if (f.cleanTeam) n++; }
         else if (f.ramp && f.ph >= Phase::Parked && f.ph <= Phase::Pushback) n++;
     }
@@ -240,8 +278,8 @@ const char* Sim::lackOf(int kind) const {
     static const char* none[V_KINDS] = {"NO FREE STAIR TRUCK", "NO FREE APRON BUS", "NO FREE FUEL TRUCK", "NO FREE BAGGAGE TRAIN", "NO FREE PUSHBACK TUG"};
     static const char* drv[V_KINDS] = {"NO FREE DRIVER FOR A STAIR TRUCK", "NO FREE DRIVER FOR AN APRON BUS", "NO FREE DRIVER FOR A FUEL TRUCK",
                                        "NO FREE DRIVER FOR A BAGGAGE TRAIN", "NO FREE DRIVER FOR A PUSHBACK TUG"};
-    static const char* own[V_KINDS] = {"THE AIRPORT OWNS NO STAIR TRUCK (COO: FLEET)", "THE AIRPORT OWNS NO APRON BUS (COO: FLEET)", "THE AIRPORT OWNS NO FUEL TRUCK (COO: FLEET)",
-                                       "THE AIRPORT OWNS NO BAGGAGE TRAIN (COO: FLEET)", "THE AIRPORT OWNS NO PUSHBACK TUG (COO: FLEET)"};
+    static const char* own[V_KINDS] = {"THE AIRPORT OWNS NO STAIR TRUCK (OPERATIONS: VEHICLES)", "THE AIRPORT OWNS NO APRON BUS (OPERATIONS: VEHICLES)", "THE AIRPORT OWNS NO FUEL TRUCK (OPERATIONS: VEHICLES)",
+                                       "THE AIRPORT OWNS NO BAGGAGE TRAIN (OPERATIONS: VEHICLES)", "THE AIRPORT OWNS NO PUSHBACK TUG (OPERATIONS: VEHICLES)"};
     kind = std::max(0, std::min(kind, V_KINDS - 1));
     int have = 0, idle = 0, fuelled = 0;
     for (auto& v : vehicles) {
@@ -253,7 +291,7 @@ const char* Sim::lackOf(int kind) const {
     }
     if (!have) return own[kind];
     if (kind == V_FUEL && fuelled == 0)
-        return fuelStock < 500 ? "NO FUEL: THE DEPOT IS EMPTY (CFO: BUY FUEL)" : idle ? "FUEL TRUCKS ARE EMPTY: THEY FILL UP AT THE DEPOT" : none[kind];
+        return fuelStock < 500 ? "NO FUEL: THE DEPOT IS EMPTY (FINANCE: FUEL)" : idle ? "FUEL TRUCKS ARE EMPTY: THEY FILL UP AT THE DEPOT" : none[kind];
     return idle > 0 ? drv[kind] : none[kind];
 }
 
@@ -280,11 +318,14 @@ void Sim::mgmtTick(float h, bool tick) {
     if (opened || !flights.empty()) {
         book(L_WAGES, wagesPerDay() * h / 86400.0);
         book(L_UPKEEP, upkeep_ * h / 86400.0);
+        for (int a = 0; a < kAirlineCount; a++) if (hub[a] == HUB_SIGNED) book(L_HUB, hubPay(a) * h / 86400.0);
     }
     moneyTick(h, tick);
     if (!tick) return;
+    bagTick();
     fleetTick();
     fuelTick();
+    if ((int)now % 600 == 0) marketTick();
     if (autoHire) for (int r = 0; r < SR_COUNT; r++) hired[r] = need_[r];
     int day = (int)(now / 86400);
     if (day != peakDay) { peakDay = day; for (int r = 0; r < SR_COUNT; r++) staffPeak[r] = 0; }
@@ -373,8 +414,13 @@ void Sim::flightServices(const Flight& f, std::vector<SvcLine>& out) const {
     const int paxIn = f.paxIn, paxOut = f.paxOut;
     bool ga = f.airline < 0, hand = ga || f.ac->seats <= 19;
     bool jet = st.boarding == Boarding::Jetway && jetGeom(*ap, st, f.ac).ok;
-    bool bus = !jet && st.boarding == Boarding::Bus;
+    bool bus = !jet && !ga && st.boarding == Boarding::Bus;
     bool own = !jet && (st.boarding == Boarding::Walk || ga || ownStairs(f.ac));
+    if (f.rest) {   // it sleeps: nothing to do until shortly before it leaves
+        out.push_back({"PARKED", 2, "EVERYTHING IS DONE: IT STAYS UNTIL " + hhmm(f.sdt), 1});
+        out.push_back({"THE CREWS COME BACK", 0, "AT " + hhmm(std::min(f.sdt, f.tBoardPlan > 0 ? f.tBoardPlan - 1500 : f.sdt)), 0});
+        return;
+    }
     bool debDone = f.deb >= paxIn && now >= f.tDebEnd && (!bus || f.debBase >= paxIn || paxIn == 0);
     bool agents = f.gateItem >= 0 && !ga;
     int booked = agents && f.paxInit ? f.paxDep - f.paxMissed : paxOut;
@@ -389,11 +435,16 @@ void Sim::flightServices(const Flight& f, std::vector<SvcLine>& out) const {
         else add(name, 3, lackOf(kind), frac);
     };
 
-    if (!ga) add("RAMP TEAM", f.ramp ? 2 : 3, f.ramp ? "AT THE AIRCRAFT" : "NO FREE RAMP TEAM (HR: HIRE RAMP AGENTS)", f.ramp ? 1.0f : 0.0f);
-    if (jet) add("JETWAY", f.doorsClosed ? 2 : f.connected ? 2 : 1, f.doorsClosed ? "RETRACTED" : f.connected ? "DOCKED" : "DOCKING", f.bridge);
+    if (!ga) add("RAMP TEAM", f.ramp ? 2 : 3, f.ramp ? "AT THE AIRCRAFT" : "NO FREE RAMP TEAM (STAFF: HIRE RAMP AGENTS)", f.ramp ? 1.0f : 0.0f);
+    if (jet) add(f.more.empty() ? "JETWAY" : "DOUBLE JETWAY", f.doorsClosed ? 2 : f.connected ? 2 : 1, f.doorsClosed ? "RETRACTED" : f.connected ? "DOCKED" : "DOCKING", f.bridge);
     else if (own) add("STAIRS", f.connected || f.doorsClosed ? 2 : 1, "THE AIRCRAFT'S OWN STAIRS", f.connected ? 1.0f : 0.0f);
     else if (f.doorsClosed) add("STAIR TRUCK", 2, "DRIVEN AWAY", 1);
-    else if (f.connected) add("STAIR TRUCK", 2, "AT THE DOOR", 1);
+    else if (f.connected) {
+        int at = 1, coming = 0;
+        for (auto& d : f.more) { if (d.up) at++; else if (d.vStairs >= 0) coming++; }
+        snprintf(b, sizeof b, at + coming > 1 ? "%d AT THE DOORS%s" : "AT THE DOOR", at, coming ? TextFormat(", %d ON THE WAY", coming) : "");
+        add(at + coming > 1 ? "STAIR TRUCKS" : "STAIR TRUCK", 2, b, 1);
+    }
     else if (f.vStairs >= 0) add("STAIR TRUCK", 1, "ON ITS WAY", 0.3f);
     else add("STAIR TRUCK", f.ramp || ga ? 3 : 0, f.ramp || ga ? lackOf(V_STAIRS) : "AFTER THE RAMP TEAM", 0);
 
@@ -402,8 +453,10 @@ void Sim::flightServices(const Flight& f, std::vector<SvcLine>& out) const {
     if (f.debTotal == 0) add("PASSENGERS OFF", 2, "IT STOOD HERE OVERNIGHT, EMPTY", 1);
     else if (debDone) { snprintf(b, sizeof b, "ALL %d OFF", paxIn); add("PASSENGERS OFF", 2, b, 1); }
     else if (bus) {
-        int load = std::min(loadsIn, f.debBase / kBusSeats + 1);
-        if (f.streamDeb >= 0) { snprintf(b, sizeof b, "%d / %d OFF - BUS %d OF %d IS LOADING (%d SEATS A BUS)", (int)f.deb, paxIn, load, loadsIn, kBusSeats); add("PASSENGERS OFF", 1, b, debFrac); }
+        int load = std::min(loadsIn, f.debBase / kBusSeats + 1), loading = f.streamDeb >= 0 ? 1 : 0;
+        for (auto& d : f.more) if (d.stream >= 0) loading++;
+        if (loading > 1) { snprintf(b, sizeof b, "%d / %d OFF - %d BUSES ARE LOADING (%d LOADS IN ALL)", (int)f.deb, paxIn, loading, loadsIn); add("PASSENGERS OFF", 1, b, debFrac); }
+        else if (loading) { snprintf(b, sizeof b, "%d / %d OFF - BUS %d OF %d IS LOADING (%d SEATS A BUS)", (int)f.deb, paxIn, load, loadsIn, kBusSeats); add("PASSENGERS OFF", 1, b, debFrac); }
         else if (f.debBase >= paxIn) add("PASSENGERS OFF", 1, "THE LAST BUS IS LEAVING", 1);
         else if (f.vBus < 0) { snprintf(b, sizeof b, "%d / %d OFF - %s", (int)f.deb, paxIn, lackOf(V_BUS)); add("PASSENGERS OFF", 3, b, debFrac); }
         else if (!f.connected) add("PASSENGERS OFF", 0, "WHEN THE STAIRS ARE IN PLACE", debFrac);
@@ -428,7 +481,7 @@ void Sim::flightServices(const Flight& f, std::vector<SvcLine>& out) const {
     if (f.clean >= 1) add("CABIN CLEANING", 2, "DONE", 1);
     else if (!debDone) add("CABIN CLEANING", 0, "WHEN EVERYBODY IS OFF", 0);
     else if (f.cleanTeam || ga) { snprintf(b, sizeof b, "CLEANERS ABOARD  %d%%", (int)(f.clean * 100)); add("CABIN CLEANING", 1, b, f.clean); }
-    else add("CABIN CLEANING", 3, "NO FREE CLEANING TEAM (HR: HIRE CLEANERS)", f.clean);
+    else add("CABIN CLEANING", 3, "NO FREE CLEANING TEAM (STAFF: HIRE CLEANERS)", f.clean);
 
     bool busBusy = f.vBus >= 0;
     for (auto& t : f.busTrips) if (t.board) busBusy = true;
@@ -449,13 +502,21 @@ void Sim::flightServices(const Flight& f, std::vector<SvcLine>& out) const {
         else { snprintf(b, sizeof b, "%d / %d ABOARD - BUS ON ITS WAY (%d SEATS A BUS, %d LOADS)", (int)f.brd, booked, kBusSeats, loadsOut); add("BOARDING", 1, b, frac); }
     } else {
         bool slow = agents && now > f.sdt - 240 && f.paxGate < booked;
-        snprintf(b, sizeof b, "%d / %d ABOARD%s", (int)f.brd, booked, slow ? " - PASSENGERS STILL ON THEIR WAY TO THE GATE" : "");
+        snprintf(b, sizeof b, "%d / %d ABOARD%s", (int)f.brd, booked, !slow ? "" : f.cutDone ? " - THE LAST ONES ARE AT THE GATE" : TextFormat(" - %d STILL ON THEIR WAY (IT WAITS UNTIL %s)", booked - f.paxGate, hhmm(paxWaitUntil(f)).c_str()));
         add("BOARDING", slow ? 3 : 1, b, booked > 0 ? f.brd / booked : 0.0f);
     }
 
     if (hand) add("BAGGAGE ON", f.brdOpen ? 2 : 0, f.brdOpen ? "CARRIED BY HAND" : "WITH BOARDING", f.bagOn);
-    else veh("BAGGAGE ON", f.bagOn < 1 && f.bagOff >= 1 ? f.vBags : -1, V_BAGS, f.bagOn, f.bagOn >= 1, f.bagOff >= 1 && now >= f.tBoardPlan - 240 && f.tBoardPlan > 0, "LOADED",
-             "4 MIN BEFORE BOARDING");
+    else {
+        const bool due = f.bagOff >= 1 && now >= f.tBoardPlan - 420 && f.tBoardPlan > 0, known = agents && f.paxInit;
+        const int all = known ? f.bagChk : (int)(paxOut * kBagShare), ready = known ? (int)f.bagSort : all, in = f.bagLoad + (int)f.bagMove;
+        if (f.bagOn >= 1) add("BAGGAGE ON", f.bagMiss ? 3 : 2, f.bagMiss ? TextFormat("%d BAGS LOADED, %d LEFT BEHIND", f.bagLoad, f.bagMiss) : TextFormat("ALL %d BAGS LOADED", f.bagLoad), 1);
+        else if (f.vBags >= 0 && f.bagOff >= 1)
+            add("BAGGAGE ON", 1, TextFormat(vehicles[f.vBags].state == 2 ? "%d / %d BAGS LOADED" : vehicles[f.vBags].atPause ? "%d / %d BAGS - THE TRAIN LOADS AT THE BAGGAGE HALL" : "%d / %d BAGS - THE TRAIN IS ON ITS WAY", in, all), f.bagOn);
+        else if (!due) add("BAGGAGE ON", 0, known && all ? TextFormat("%d CHECKED IN, %d SORTED", all, ready) : "7 MIN BEFORE BOARDING", f.bagOn);
+        else if (ready > f.bagLoad && ready >= all) add("BAGGAGE ON", 3, TextFormat("%d / %d BAGS - %s", in, all, lackOf(V_BAGS)), f.bagOn);
+        else add("BAGGAGE ON", now > f.sdt - 300 && ready < all ? 3 : 1, TextFormat("%d / %d BAGS LOADED, %d ARE STILL BEING SORTED", in, all, std::max(0, all - ready)), f.bagOn);
+    }
 
     if (f.vTug >= 0) add("PUSHBACK TUG", vehicles[f.vTug].state == 2 ? 2 : 1, vehicles[f.vTug].state == 2 ? "COUPLED TO THE NOSE GEAR" : "ON ITS WAY", vehicles[f.vTug].state == 2 ? 1.0f : 0.4f);
     else if (f.ph == Phase::PushWait || (f.brdOpen && now >= f.sdt - 420)) add("PUSHBACK TUG", 3, lackOf(V_TUG), 0);
@@ -478,21 +539,34 @@ const char* Sim::vehicleName(int kind) { return vehName(kind); }
 // What the stands ask for: enough that a full apron is served without waiting.
 int Sim::fleetNeed(int kind) const {
     if (!ap) return 0;
-    int air = 0, stair = 0, remote = 0;
+    int air = 0, stair = 0, buses = 0, big = 0;
     for (auto& s : ap->stands) {
         if (s.use != 0) continue;
         air++;
-        if (s.boarding == Boarding::StairCar || s.boarding == Boarding::Bus) stair++;
-        if (s.boarding == Boarding::Bus) remote++;
+        int g = sizeGroup(standCodeForSize(s.width, s.length));
+        if (s.boarding == Boarding::StairCar || s.boarding == Boarding::Bus) stair += svcStairs[g];
+        if (s.boarding == Boarding::Bus) { buses += svcBuses[g]; if (g) big += svcBuses[g]; }
     }
     if (!air) return 0;
     switch (kind) {
         case V_STAIRS: return stair ? (stair * 3 + 3) / 4 + 1 : 0;
-        case V_BUS: return remote ? std::min(12, remote * 2) : 0;
+        case V_BUS: return buses ? std::min(buses, std::max({6 * svcBuses[0], big, (int)(buses * 0.45 + 0.5)})) : 0;   // not every stand is at it at the same time
         case V_FUEL: return depots_.empty() ? 0 : (air + 2) / 3 + 1;
         case V_BAGS: return (air * 2 + 2) / 3 + 1;
         default: return (air * 2 + 2) / 3 + 1;
     }
+}
+
+std::string Sim::setService(int g, int stairs, int buses) {
+    g = std::max(0, std::min(g, 2));
+    svcStairs[g] = std::max(1, std::min(stairs, maxStairs(g)));
+    svcBuses[g] = std::max(1, std::min(buses, kMaxBuses));
+    static const char* const who[3] = {"AIRCRAFT UP TO CODE C", "WIDE-BODIES (CODE D, E)", "GIANTS (CODE F)"};
+    std::string r = TextFormat("%s: UP TO %d STAIR TRUCK%s AND %d BUS%s AT A TIME", who[g], svcStairs[g], svcStairs[g] > 1 ? "S" : "", svcBuses[g], svcBuses[g] > 1 ? "ES" : "");
+    if (svcBuses[g] < svcStairs[g]) r += " - FEWER BUSES THAN STAIRS: ON REMOTE STANDS SOME STAIRS WILL WAIT";
+    for (int k : {V_STAIRS, V_BUS}) if (!bays_.empty() && fleetParked(k) < fleetNeed(k)) r += std::string(". THE STANDS NEED ") + std::to_string(fleetNeed(k) - fleetParked(k)) + " MORE " + vehName(k) + (autoFleet ? " (THEY ARE BOUGHT BY AND BY)" : "");
+    saveState();
+    return r;
 }
 
 int Sim::fleetParked(int kind) const {
@@ -545,14 +619,14 @@ std::string Sim::fleetWarning() const {
             return b;
         }
         if (need > 0 && have == 0) {
-            snprintf(b, sizeof b, "THE AIRPORT OWNS NO %s: AIRCRAFT WILL WAIT (COO: FLEET - BUY ONE)", vehName(k));
+            snprintf(b, sizeof b, "THE AIRPORT OWNS NO %s: AIRCRAFT WILL WAIT (OPERATIONS: VEHICLES)", vehName(k));
             return b;
         }
     }
     for (int k = 0; k < V_KINDS; k++) {
         int have = fleetParked(k), need = fleetNeed(k);
         if (have * 2 < need) {
-            snprintf(b, sizeof b, "ONLY %d %s FOR STANDS THAT ASK FOR %d: AIRCRAFT WILL WAIT WHEN IT GETS BUSY (COO: FLEET)", have, vehName(k), need);
+            snprintf(b, sizeof b, "ONLY %d %s FOR STANDS THAT ASK FOR %d: AIRCRAFT WILL WAIT WHEN IT GETS BUSY (OPERATIONS: VEHICLES)", have, vehName(k), need);
             return b;
         }
     }
@@ -581,7 +655,8 @@ double Sim::fuelCapacity() const {
 }
 
 // The price moves from day to day, 15 % either side of the usual.
-double Sim::fuelPrice() const { return kFuelBase * (0.85 + 0.30 * hashDay((int)(now / 86400), 77u)); }
+double Sim::fuelPriceOn(int day) { return kFuelBase * (0.85 + 0.30 * hashDay(day, 77u)); }
+double Sim::fuelPrice() const { return fuelPriceOn((int)(now / 86400)); }
 double Sim::fuelSellPrice() const { return fuelPrice() + kIntoPlane; }
 
 // Fuel out of a truck into an aircraft (already taken from the truck): the sale, and what it was
@@ -616,8 +691,8 @@ std::string Sim::buyFuel(double kg) {
 std::string Sim::fuelWarning() const {
     if (depots_.empty()) return "";
     double cap = fuelCapacity();
-    if (fuelStock < 500) return "THE FUEL DEPOT IS EMPTY: AIRCRAFT WAIT FOR FUEL (CFO: BUY FUEL)";
-    if (fuelStock < cap * 0.10) return TextFormat("THE FUEL DEPOT IS NEARLY EMPTY: %.0f T LEFT (CFO: BUY FUEL)", fuelStock / 1000);
+    if (fuelStock < 500) return "THE FUEL DEPOT IS EMPTY: AIRCRAFT WAIT FOR FUEL (FINANCE: FUEL)";
+    if (fuelStock < cap * 0.10) return TextFormat("THE FUEL DEPOT IS NEARLY EMPTY: %.0f T LEFT (FINANCE: FUEL)", fuelStock / 1000);
     return "";
 }
 
@@ -649,7 +724,8 @@ void Sim::saveState() const {
     if (savePath_.empty()) return;
     std::ofstream o(savePath_);
     if (!o) return;
-    o << "OPS 5\n";
+    o << "OPS 7\n";
+    o << "MOOD " << paxMood << "\n";
     o << "BANK " << (long long)loan << " " << (long long)paidValue << " " << (sandbox ? 1 : 0) << "\n";
     o << "TARIFF " << tariff << " " << gaTariff << "\n";
     o << "MONEY " << (long long)money << "\n";
@@ -658,7 +734,7 @@ void Sim::saveState() const {
     o << "OPEN " << (opened ? 1 : 0) << "\n";
     o << "YEAR " << year << "\n";
     for (auto& of : offers)
-        if (of.active || of.shift) o << "CONTRACT " << of.key << " " << (of.active ? 1 : 0) << " " << of.shift << "\n";
+        if (of.active || of.shift) o << "CONTRACT " << of.key << " " << (of.active ? 1 : 0) << " " << of.shift << " " << of.perDay << "\n";
     o << "TIMES";
     for (int i = 0; i < OT_COUNT; i++) o << " " << opt[i];
     o << "\n";
@@ -707,6 +783,7 @@ void Sim::loadState() {
             if (ls >> t) tariff = std::max(0.5f, std::min(2.5f, t));
             if (ls >> g) gaTariff = std::max(0.5f, std::min(3.0f, g));
         }
+        else if (key == "MOOD") { float v; if (ls >> v) paxMood = std::max(0.0f, std::min(100.0f, v)); }
         else if (key == "COUNT") ls >> handled >> goArounds >> diverted;
         // a file from before the aircraft market: its contracts are numbers of a list that is gone,
         // so the first airlines sign again, and the airport waits to be opened
@@ -718,9 +795,11 @@ void Sim::loadState() {
             int a = 0, sh = 0;
             if (!(ls >> k >> a >> sh)) continue;
             int i = offerByKey(k);
-            if (i >= 0) { offers[i].active = a != 0; offers[i].shift = std::max(-180, std::min(180, sh)); }
+            int n = 0;
+            ls >> n;   // (since the market moves: the flights a day as agreed)
+            if (i >= 0) { offers[i].active = a != 0; offers[i].open = true; offers[i].shift = std::max(-180, std::min(180, sh)); if (n > 0) offers[i].perDay = std::min(12, n); }
         }
-        else if (key == "TIMES") { int v; for (int i = 0; i < OT_COUNT && (ls >> v); i++) opt[i] = std::max(kOpt[i].mn, std::min(kOpt[i].mx, v)); }
+        else if (key == "TIMES") { int v; for (int i = 0; i < OT_COUNT && (ls >> v); i++) opt[i] = std::max(kOpt[i].mn, std::min(kOpt[i].mx, version < 7 && i == OT_CIOPEN && v == 90 ? kOpt[i].def : v)); }
         else if (key == "STAFF") {
             int v;
             if (ls >> v) { autoHire = v != 0; hrInit = true; }
@@ -742,8 +821,13 @@ void Sim::loadState() {
             DayBook b;
             long long x;
             ls >> b.day;
-            if (version >= 5) { for (int i = 0; i < L_COUNT && (ls >> x); i++) b.v[i] = (double)x; }
-            else if (version == 4) { for (int i = 0; i < L_FUELSTOCK && (ls >> x); i++) b.v[i] = (double)x; }
+            auto from5 = [](int i) { return from6(i < kLedgerV5 ? i : i + (kIncomeV6 - kLedgerV5)); };
+            if (version == 6) { for (int i = 0; i < kCountV6 && (ls >> x); i++) b.v[from6(i)] = (double)x; }
+            else if (version >= 7) { for (int i = 0; i < L_COUNT && (ls >> x); i++) b.v[i] = (double)x; }
+            else if (version >= 4) {   // (version 4 had no fuel stock, the last column)
+                int n = kCountV6 - (kIncomeV6 - kLedgerV5) - (version == 4 ? 1 : 0);
+                for (int i = 0; i < n && (ls >> x); i++) b.v[from5(i)] = (double)x;
+            }
             else if (version == 3) { for (int i = 0; i < 15 && (ls >> x); i++) b.v[kLedgerV3[i]] = (double)x; }
             else for (int i = 0; i < 11 && (ls >> x); i++) b.v[kLedgerV2[i]] = (double)x;
             ls >> b.flights >> b.late >> b.standChanges >> b.downgrades >> b.groundWaits >> b.skyHolds;
